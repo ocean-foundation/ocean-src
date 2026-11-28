@@ -51,7 +51,10 @@ func TestHTTPSAndCancellation(t *testing.T) {
     resultRequest := NewRequestWithCancel(&cancel, "GET", "https://example.com", "");
     if (resultRequest.hasError() || !cancel.Canceled()) t.Fatal("cancellation helper");
     client.Timeout = -1;
-    if (!client.Do(NewRequest("GET", "https://example.com", "").unwrap()).hasError()) t.Fatal("negative timeout");
+    defer func() {
+        if (recover() != "http: negative timeout") t.Error("negative timeout did not panic");
+    }();
+    client.Do(request);
 }
 func TestIncrementalFraming(t *testing.T) {
     prefix := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";

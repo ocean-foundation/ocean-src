@@ -10,15 +10,17 @@ struct Scanner {
     version int;
 }
 
+// NewScanner panics unless source is an open, readable text file.
+// Scanner methods panic if the scanner is uninitialized or its source is closed.
 func NewScanner(source os.File) Scanner {
     if (!source.CanRead()) return panic "scanner requires a readable stream";
     if (source.IsBinary()) return panic "scanner cannot read a binary file";
     return Scanner{source, []i8{}, 0, false, source.SeekVersion()};
 }
 
-func (scanner *Scanner) checkSource() string {
-    if (!scanner.source.CanRead()) return "scanner source is closed";
-    if (scanner.source.IsBinary()) return "scanner cannot read a binary file";
+func (scanner *Scanner) checkSource() {
+    if (!scanner.source.CanRead()) return panic "scanner source is closed";
+    if (scanner.source.IsBinary()) return panic "scanner cannot read a binary file";
     current := scanner.source.SeekVersion();
     if (scanner.version != current) {
         scanner.bytes = {};
@@ -26,7 +28,6 @@ func (scanner *Scanner) checkSource() string {
         scanner.ended = false;
         scanner.version = current;
     }
-    return "";
 }
 func whitespace(character i8) bool {
     return character == 32 || (character >= 9 && character <= 13);
@@ -62,8 +63,7 @@ func (scanner *Scanner) nextByte() (i8, bool, string) {
 }
 
 func (scanner *Scanner) scanUntil(delimiter i8, spaces bool) Result<string> {
-    error := scanner.checkSource();
-    if (error != "") return Result<string>.error(error);
+    forward panic scanner.checkSource();
     result := []i8{};
     for (;;) {
         character, present, failure := scanner.nextByte();
@@ -75,14 +75,13 @@ func (scanner *Scanner) scanUntil(delimiter i8, spaces bool) Result<string> {
     return Result<string>.value(result -> string);
 }
 
-func (scanner *Scanner) Scan() Result<string> { return scanner.scanUntil(0->i8, true); }
-func (scanner *Scanner) Scanln() Result<string> { return scanner.scanUntil('\n', false); }
-func (scanner *Scanner) Scanc(character i8) Result<string> { return scanner.scanUntil(character, false); }
+func (scanner *Scanner) Scan() Result<string> { forward panic return scanner.scanUntil(0->i8, true); }
+func (scanner *Scanner) Scanln() Result<string> { forward panic return scanner.scanUntil('\n', false); }
+func (scanner *Scanner) Scanc(character i8) Result<string> { forward panic return scanner.scanUntil(character, false); }
 
 func (scanner *Scanner) Scann(n int) Result<ScanResult> {
     if (n < 0) return panic "invalid scan size";
-    error := scanner.checkSource();
-    if (error != "") return Result<ScanResult>.error(error);
+    forward panic scanner.checkSource();
     result := []i8{};
     for (i := 0; i < n; i++) {
         character, present, failure := scanner.nextByte();
@@ -94,8 +93,7 @@ func (scanner *Scanner) Scann(n int) Result<ScanResult> {
 }
 
 func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
-    error := scanner.checkSource();
-    if (error != "") return Result<bool>.error(error);
+    forward panic scanner.checkSource();
     checked := scanner.position;
     for (;;) {
         for (; checked < len(scanner.bytes); checked++) {
@@ -113,9 +111,9 @@ func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
         if (scanner.position < oldPosition) checked -= oldPosition;
     }
 }
-func (scanner *Scanner) HasNext() Result<bool> { return scanner.hasDelimiter(0->i8, true); }
-func (scanner *Scanner) HasNextln() Result<bool> { return scanner.hasDelimiter('\n', false); }
-func (scanner *Scanner) HasNextc(character i8) Result<bool> { return scanner.hasDelimiter(character, false); }
+func (scanner *Scanner) HasNext() Result<bool> { forward panic return scanner.hasDelimiter(0->i8, true); }
+func (scanner *Scanner) HasNextln() Result<bool> { forward panic return scanner.hasDelimiter('\n', false); }
+func (scanner *Scanner) HasNextc(character i8) Result<bool> { forward panic return scanner.hasDelimiter(character, false); }
 
 stdinScanner: Scanner;
 stdinInitialized := false;
@@ -124,7 +122,7 @@ func stdinError() string {
         opened := os.Stdin();
         if (opened == Result<os.File>.error) return opened.(Result<os.File>.error);
         stdinScanner = NewScanner(opened.unwrap()); stdinInitialized = true;
-    }
+    } else if (!stdinScanner.source.CanRead()) return "scanner source is closed";
     return "";
 }
 func Scan() Result<string> {

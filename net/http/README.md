@@ -52,7 +52,8 @@ private CA. Windows uses the OS trust store with libcurl 7.71+ when no private C
 apply to the built-in native transport; custom transports configure their own.
 
 Timeout is a nonnegative nanosecond budget; use `time.Second` and
-`time.Millisecond`. Zero means no deadline. It spans request preparation, DNS,
+`time.Millisecond`. Zero means no deadline. A negative Timeout panics.
+An elapsed deadline returns an error. The budget spans request preparation, DNS,
 TCP connect, TLS handshake, upload, and response reading. Polling checks deadlines
 and cancellation at intervals of at most 10 ms. Upload retries borrow chunks
 of at most 64 KiB from the existing body buffer without copying the unsent body.

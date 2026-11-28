@@ -82,14 +82,16 @@ func Get(url string) Result<Response> { client: Client; return client.Get(url); 
 func Post(url string, contentType string, body string) Result<Response> { client: Client; return client.Post(url, contentType, body); }
 func (c Client) Get(url string) Result<Response> {
     r := NewRequest("GET", url, ""); if (r.hasError()) return Result<Response>.error(r.error());
-    return c.Do(r.unwrap());
+    forward panic return c.Do(r.unwrap());
 }
 func (c Client) Post(url string, contentType string, body string) Result<Response> {
     r := NewRequest("POST", url, body); if (r.hasError()) return Result<Response>.error(r.error());
-    request := r.unwrap(); request.Header.Set("Content-Type", contentType); return c.Do(request);
+    request := r.unwrap(); request.Header.Set("Content-Type", contentType);
+    forward panic return c.Do(request);
 }
+// Do panics if the client timeout is negative.
 func (c Client) Do(request Request) Result<Response> {
-    if (c.Timeout < 0) return Result<Response>.error("http: negative timeout");
+    if (c.Timeout < 0) return panic "http: negative timeout";
     deadline := deadlineFor(c.Timeout);
     if (request.Deadline > 0 && (deadline == 0 || request.Deadline < deadline)) deadline = request.Deadline;
     request.Deadline = deadline;

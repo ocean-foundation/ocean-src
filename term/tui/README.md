@@ -65,7 +65,7 @@ Run the complete [counter example](examples/counter/main.oc) with
 | API | Behavior |
 | --- | --- |
 | `NewProgram(model Model, options ...Options) Program` | Construct a single-use program; accepts zero or one Options value. |
-| `(*Program).Run() Result<Model>` | Run until Quit and return the final model; terminal/I/O failures and command panics return errors. |
+| `(*Program).Run() Result<Model>` | Run until Quit and return the final model. A second call panics, even if the first is still running. Terminal/I/O failures and command panics return errors. |
 | `(*Program).Send(message Msg) bool` | Thread-safe FIFO enqueue; works before Run, returns false after shutdown. |
 | `(*Program).Quit() bool` | Thread-safe enqueue of QuitMsg. |
 

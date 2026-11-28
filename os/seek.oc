@@ -101,8 +101,9 @@ func seekFile(handle int, offset int, origin int) Result<int> {
     return Result<int>.value(result);
 }
 
+// Size panics if the file is closed.
 func (file File) Size() Result<int> {
-    if (!file.IsOpen()) return Result<int>.error("file is closed");
+    if (!file.IsOpen()) return panic "file is closed";
     handle := file.NativeHandle();
     result := -4096;
     asm x86_64/windows {

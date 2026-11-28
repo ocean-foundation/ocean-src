@@ -58,7 +58,7 @@ struct processState {
 }
 
 func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Result<string> {
-    if (c.used) return Result<string>.error("exec: command already started");
+    if (c.used) return panic "exec: command already started";
     c.used = true;
     c.ExitCode = -1;
     if (c.Path == "" || !clean(c.Path)) return Result<string>.error("exec: invalid executable");
@@ -130,13 +130,13 @@ func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Res
 // the result to collect the exit status and release the process.
 func (c *Cmd) Start() Result<Process> {
     process: Process;
-    started := c.execute(false, false, Optional<*Process>.value(&process));
+    forward panic started := c.execute(false, false, Optional<*Process>.value(&process));
     if (started.hasError()) return Result<Process>.error(started.error());
     return Result<Process>.value(process);
 }
 
 func (p *Process) collect() Result<bool> {
-    if (!p.state.hasValue()) return Result<bool>.error("exec: process was not started");
+    if (!p.state.hasValue()) return panic "exec: process was not started";
     state := p.state.unwrap();
     state.mutex.Lock();
     defer state.mutex.Unlock();
@@ -158,7 +158,7 @@ func (p *Process) collect() Result<bool> {
 // returns the same outcome.
 func (p *Process) Wait() Result<int> {
     for (;;) {
-        collected := p.collect();
+        forward panic collected := p.collect();
         if (collected.hasError()) return Result<int>.error(collected.error());
         if (collected.unwrap()) break;
         // Release the native-handle lock between polls so Kill can run.
@@ -172,13 +172,13 @@ func (p *Process) Wait() Result<int> {
 
 // Poll reports whether the process has exited, without blocking. Once it
 // returns true, ExitCode and Signal are set and Wait returns immediately.
-func (p *Process) Poll() Result<bool> { return p.collect(); }
+func (p *Process) Poll() Result<bool> { forward panic return p.collect(); }
 
 // Kill ends the process immediately (SIGKILL, or TerminateProcess on
 // Windows). Call Wait afterwards to release it. Killing a process that has
 // already been waited for is an error.
 func (p *Process) Kill() Result<bool> {
-    if (!p.state.hasValue()) return Result<bool>.error("exec: process was not started");
+    if (!p.state.hasValue()) return panic "exec: process was not started";
     state := p.state.unwrap();
     state.mutex.Lock();
     defer state.mutex.Unlock();
@@ -195,12 +195,12 @@ func decimal(n int) string {
 }
 
 func (c *Cmd) Run() Result<int> {
-    result := c.execute(false, false, Optional<*Process>.none);
+    forward panic result := c.execute(false, false, Optional<*Process>.none);
     if (result.hasError()) return Result<int>.error(result.error());
     return Result<int>.value(c.ExitCode);
 }
-func (c *Cmd) Output() Result<string> { return c.execute(true, false, Optional<*Process>.none); }
-func (c *Cmd) CombinedOutput() Result<string> { return c.execute(true, true, Optional<*Process>.none); }
+func (c *Cmd) Output() Result<string> { forward panic return c.execute(true, false, Optional<*Process>.none); }
+func (c *Cmd) CombinedOutput() Result<string> { forward panic return c.execute(true, true, Optional<*Process>.none); }
 
 func LookPath(name string) Result<string> {
     if (name == "" || !clean(name)) return Result<string>.error("exec: invalid executable");

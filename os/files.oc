@@ -89,6 +89,7 @@ func windowsCreateFile(data *void, access int, creation int, flags int) int {
 }
 
 // Write truncates, ReadWrite creates without truncating, and append modes create.
+// An invalid FileMode panics.
 func Open(path string, mode FileMode) Result<File> {
     binary := false;
     if (mode == FileMode.Binary) { mode = FileMode.Read; binary = true; }
@@ -96,9 +97,6 @@ func Open(path string, mode FileMode) Result<File> {
     else if (mode == FileMode.BinaryReadWrite) { mode = FileMode.ReadWrite; binary = true; }
     else if (mode == FileMode.BinaryAppend) { mode = FileMode.Append; binary = true; }
     else if (mode == FileMode.BinaryReadAppend) { mode = FileMode.ReadAppend; binary = true; }
-    for (i := 0; i < len(path); i++) {
-        if (path[i] == 0) return Result<File>.error("file path contains NUL");
-    }
     readable := false;
     writable := false;
     linuxFlags := 524288; // O_CLOEXEC
@@ -128,7 +126,10 @@ func Open(path string, mode FileMode) Result<File> {
         darwinFlags |= readable ? 522 : 521;
         access = readable ? 2147483652 : 1048580; // FILE_APPEND_DATA; synchronous access
         creation = 4;
-    } else return Result<File>.error("invalid file mode");
+    } else return panic "invalid file mode";
+    for (i := 0; i < len(path); i++) {
+        if (path[i] == 0) return Result<File>.error("file path contains NUL");
+    }
     access |= 128; // FILE_READ_ATTRIBUTES permits Size() on writable Windows handles.
     bytes := path -> []i8;
     if (nativeWindows()) {
