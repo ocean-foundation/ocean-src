@@ -63,6 +63,14 @@ func Search(n int, found func(int) bool) int {
     return lo;
 }
 
+// linear search function than can be used on unsorted arrays
+// returns the smallest index i for which found(i) is true
+// returns -1 when found is never true
+func LinearSearch(n int, found func(int) bool) int {
+    for (i := 0; i < n; i++) if (found(i)) return i;
+    return -1;
+}
+
 func lessInt(a int, b int) bool { return a < b; }
 func lessFloat(a float, b float) bool { return a < b; }
 func lessString(a string, b string) bool { return a < b; }
