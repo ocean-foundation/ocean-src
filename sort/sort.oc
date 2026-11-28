@@ -51,7 +51,7 @@ func IsSorted<T>(items []T, less func(T, T) bool) bool {
 }
 
 // Search returns the smallest index i in [0, n) for which found(i) is true,
-// assuming found is false and then true over that range; it returns n when
+// assuming found is false and then true over that range; it returns -1 when
 // found is never true.
 func Search(n int, found func(int) bool) int {
     lo := 0;
@@ -60,7 +60,15 @@ func Search(n int, found func(int) bool) int {
         mid := lo + (hi - lo) / 2;
         if (found(mid)) hi = mid; else lo = mid + 1;
     }
-    return lo;
+    return -1;
+}
+
+// linear search function than can be used on unsorted arrays
+// returns the smallest index i for which found(i) is true
+// returns -1 when found is never true
+func LinearSearch(n int, found func(int) bool) int {
+    for (i := 0; i < n; i++) if (found(i)) return i;
+    return -1;
 }
 
 func lessInt(a int, b int) bool { return a < b; }
