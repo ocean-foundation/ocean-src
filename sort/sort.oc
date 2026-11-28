@@ -51,7 +51,7 @@ func IsSorted<T>(items []T, less func(T, T) bool) bool {
 }
 
 // Search returns the smallest index i in [0, n) for which found(i) is true,
-// assuming found is false and then true over that range; it returns -1 when
+// assuming found is false and then true over that range; it returns n when
 // found is never true.
 func Search(n int, found func(int) bool) int {
     lo := 0;
