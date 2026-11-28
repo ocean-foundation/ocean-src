@@ -4,6 +4,10 @@ import "io";
 import "term";
 
 func require(value bool) { if (!value) panic "terminal assertion failed"; }
+func requireRestorePanic(file os.File, message string) {
+    defer func() { require(recover() == message); }();
+    term.Restore(file);
+}
 func main() {
     file := os.Stdin().unwrap();
     mode := os.Args()[1];
@@ -17,7 +21,7 @@ func main() {
         require(term.IsTerminal(file) == Result<bool>.error);
         require(term.GetSize(file) == Result<term.Size>.error);
         require(term.MakeRaw(file) == Result<bool>.error);
-        require(term.Restore(file) == Result<bool>.error);
+        requireRestorePanic(file, "file is closed");
         require(term.ReadPassword(file) == Result<string>.error);
         io.Println("OK").unwrap();
         return;
@@ -27,7 +31,7 @@ func main() {
         require(term.GetSize(file) == Result<term.Size>.error);
         require(term.MakeRaw(file) == Result<bool>.error);
         require(term.ReadPassword(file) == Result<string>.error);
-        require(term.Restore(file) == Result<bool>.error);
+        requireRestorePanic(file, "no saved terminal settings");
         io.Println("OK").unwrap();
         return;
     }
@@ -42,7 +46,7 @@ func main() {
         io.Println("OK").unwrap();
         return;
     }
-    require(term.Restore(file) == Result<bool>.error);
+    requireRestorePanic(file, "no saved terminal settings");
     size := term.GetSize(file).unwrap();
     require(size.Width == 101 && size.Height == 37);
     term.MakeRaw(file).unwrap();

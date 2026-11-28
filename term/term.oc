@@ -101,10 +101,11 @@ func MakeRaw(file os.File) Result<bool> {
     return changed;
 }
 
+// Restore panics if the file is closed or has no saved settings from MakeRaw.
 func Restore(file os.File) Result<bool> {
-    if (!file.IsOpen()) return Result<bool>.error("file is closed");
+    if (!file.IsOpen()) return panic "file is closed";
     index := savedIndex(file);
-    if (index < 0) return Result<bool>.error("no saved terminal settings");
+    if (index < 0) return panic "no saved terminal settings";
     result := setSettings(file, saved[index].state);
     if (result == Result<bool>.value) saved[index].active = false;
     return result;

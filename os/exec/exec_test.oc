@@ -3,11 +3,17 @@ import "os";
 import "testing";
 import "time";
 func windows() bool { return os.OS() == "windows"; }
+func expectPanic(t *testing.T, message string, call func()) {
+    defer func() {
+        if (recover() != message) t.Errorf("expected panic: {}", message);
+    }();
+    call();
+}
 func TestOutput(t *testing.T) {
     if (windows()) { t.Skip("POSIX utility fixture; native Windows coverage below"); return; }
     c := Command("printf", "%s|%s", "a b", "$(echo injected)");
     if (c.Output().unwrap() != "a b|$(echo injected)" || c.ExitCode != 0) t.Fatal("argument preservation");
-    if (!c.Run().hasError()) t.Fatal("command reused");
+    expectPanic(t, "exec: command already started", func() { c.Run(); });
 }
 func TestCombinedOutput(t *testing.T) {
     if (windows()) { t.Skip("POSIX utility fixture; native Windows coverage below"); return; }
@@ -77,7 +83,7 @@ func TestWindowsNativeProcess(t *testing.T) {
     path := nativeFixture(t);
     command := Command(path, "output");
     if (diagnosticOutput(t, "native output", &command) != "native-output" || command.ExitCode != 0) t.Fatal("native output");
-    if (!diagnosticRun(t, "reuse rejection", &command).hasError()) t.Fatal("command reused");
+    expectPanic(t, "exec: command already started", func() { command.Run(); });
     failed := Command(path, "exit");
     if (!diagnosticRun(t, "exit 7", &failed).hasError() || failed.ExitCode != 7) t.Fatal("native exit code");
     large := Command(path, "large");
@@ -136,7 +142,7 @@ func TestStartWaitKill(t *testing.T) {
     if (!process.Wait().hasError() || process.ExitCode != 3) t.Fatal("second Wait");
     if (!copy.Kill().hasError() || !copy.Poll().unwrap() || copy.ExitCode != 3 || !copy.Wait().hasError())
         t.Fatal("copied Process must use the collected result");
-    if (!quick.Run().hasError()) t.Fatal("started command reused");
+    expectPanic(t, "exec: command already started", func() { quick.Run(); });
 
     ok := Command("/bin/sh", "-c", "exit 0");
     success := ok.Start().unwrap();
@@ -157,6 +163,13 @@ func TestStartWaitKill(t *testing.T) {
 
     missing := Command("/definitely/no/executable");
     if (!missing.Start().hasError()) t.Fatal("Start of a missing executable");
+    expectPanic(t, "exec: command already started", func() { missing.Start(); });
+}
+
+func TestUnstartedProcess(t *testing.T) {
     unstarted: Process;
-    if (!unstarted.Wait().hasError() || !unstarted.Kill().hasError()) t.Fatal("zero Process");
+    message := "exec: process was not started";
+    expectPanic(t, message, func() { unstarted.Wait(); });
+    expectPanic(t, message, func() { unstarted.Poll(); });
+    expectPanic(t, message, func() { unstarted.Kill(); });
 }

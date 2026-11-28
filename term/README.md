@@ -13,8 +13,9 @@ not close the supplied file.
 | `Restore(file os.File)` | `Result<bool>`; restores settings saved by `MakeRaw` |
 
 Successful mode changes return `true`. Repeated `MakeRaw` calls preserve the
-first saved state; one `Restore` restores it. Restoring without a saved state
-returns an error. Restore before closing the file. Copies of a file share its
+first saved state; one `Restore` restores it. `Restore` panics if the file is
+closed or has no saved settings. Native restoration failures return errors.
+Restore before closing the file. Copies of a file share its
 native terminal and saved settings. Calls that change the same terminal must
 be coordinated by the caller.
 

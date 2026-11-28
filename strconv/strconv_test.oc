@@ -20,10 +20,23 @@ func TestParse(t *testing.T) {
     for (_, bad := range []string{"", "+", "-", " 1", "1 ", "12a", "9223372036854775808", "-9223372036854775809", "0x10"}) {
         if (!strconv.Atoi(bad).hasError()) t.Errorf("Atoi({}) should fail", strconv.Quote(bad));
     }
-    if (!strconv.ParseInt("2", 2).hasError() || !strconv.ParseInt("1", 37).hasError()) t.Error("ParseInt digit/base checks");
+    if (!strconv.ParseInt("2", 2).hasError()) t.Error("ParseInt invalid digit");
     if (strconv.ParseUint("18446744073709551615", 10).unwrap() != 18446744073709551615 -> uint) t.Error("ParseUint max");
     if (!strconv.ParseUint("18446744073709551616", 10).hasError() || !strconv.ParseUint("-1", 10).hasError()) t.Error("ParseUint errors");
     if (!strconv.ParseBool("true").unwrap() || strconv.ParseBool("false").unwrap() || !strconv.ParseBool("yes").hasError()) t.Error("ParseBool");
+}
+
+func TestInvalidBase(t *testing.T) {
+    func() {
+        defer func() {
+            if (recover() == null) t.Error("ParseInt accepted base 37");
+        }();
+        strconv.ParseInt("1", 37);
+    }();
+    defer func() {
+        if (recover() == null) t.Error("ParseUint accepted base 1");
+    }();
+    strconv.ParseUint("1", 1);
 }
 
 func TestQuote(t *testing.T) {

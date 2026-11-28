@@ -36,8 +36,11 @@ output = command.CombinedOutput().unwrap();
   signal exit `ExitCode` is -1 and `Signal` holds the number (POSIX only).
   Copies share the process and its completion result. Each copy updates its
   result fields when its own `Wait` or `Poll` observes completion.
+  `Wait`, `Poll`, and `Kill` panic on an uninitialized `Process`. `Kill`
+  returns an error if the process has already finished and been collected.
 
-A command may be executed once. Missing executables, invalid NUL-containing
+A command may be executed once. A second execution attempt panics, even if
+the first attempt failed. Missing executables, invalid NUL-containing
 arguments/paths/environment entries, spawn failures, wait failures, and nonzero
 or signal exits return errors. ExitCode is -1 before completion or on a signal,
 otherwise the process's exit code. Output methods return an error on a nonzero

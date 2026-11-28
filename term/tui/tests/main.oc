@@ -155,5 +155,6 @@ func main() {
     final := result.unwrap();
     if (mode == "async" || mode == "send") require(final.(testModel).count == 15);
     require(!program.Send(dataMsg{1}));
-    require(program.Run() == Result<tui.Model>.error);
+    defer func() { require(recover() == "tui Program may only run once"); }();
+    program.Run();
 }
