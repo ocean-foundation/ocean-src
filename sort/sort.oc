@@ -60,7 +60,7 @@ func Search(n int, found func(int) bool) int {
         mid := lo + (hi - lo) / 2;
         if (found(mid)) hi = mid; else lo = mid + 1;
     }
-    return -1;
+    return lo;
 }
 
 // linear search function than can be used on unsorted arrays
