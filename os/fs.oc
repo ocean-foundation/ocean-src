@@ -579,7 +579,7 @@ func ReadFile(path string) Result<string> {
     defer file.Close();
     data := file.Readall();
     if (data.hasError()) return Result<string>.error("os: read " + path + ": " + data.error());
-    return Result<string>.value(data.unwrap()[:] -> string);
+    return Result<string>.value(data.unwrap() -> string);
 }
 
 // WriteFile creates or truncates the file at path and writes text to it,
