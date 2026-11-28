@@ -53,8 +53,9 @@ func Atoi(text string) Result<int> { return ParseInt(text, 10); }
 // ParseInt parses the whole of text as a signed integer in the given base,
 // with an optional leading '+' or '-'. It does not accept prefixes such as
 // "0x", digit separators, or surrounding spaces. Out-of-range values are errors.
+// A base outside 2–36 panics.
 func ParseInt(text string, base int) Result<int> {
-    if (base < 2 || base > 36) return Result<int>.error("strconv: base must be from 2 to 36");
+    checkBase(base);
     i := 0;
     negative := false;
     if (len(text) > 0 && (text[0] == '+' || text[0] == '-')) { negative = text[0] == '-'; i = 1; }
@@ -76,9 +77,9 @@ func ParseInt(text string, base int) Result<int> {
 }
 
 // ParseUint parses the whole of text as an unsigned integer in the given base.
-// No sign is accepted.
+// No sign is accepted. A base outside 2–36 panics.
 func ParseUint(text string, base int) Result<uint> {
-    if (base < 2 || base > 36) return Result<uint>.error("strconv: base must be from 2 to 36");
+    checkBase(base);
     if (len(text) == 0) return Result<uint>.error("strconv: invalid syntax: \"\"");
     b := base -> uint;
     max := 18446744073709551615 -> uint;

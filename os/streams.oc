@@ -115,9 +115,10 @@ func Stderr() Result<File> {
 }
 
 // Read at most n bytes. Empty success means EOF; native failures are errors.
+// Readchunk panics if the count is out of range or the file is closed or lacks read access.
 func (file File) Readchunk(n int) Result<[]i8> {
     if (n < 0 || n > 2147483647) return panic "invalid read size";
-    if (!file.CanRead()) return Result<[]i8>.error("stream is not readable");
+    if (!file.CanRead()) return panic "stream is not readable";
     if (n == 0) return Result<[]i8>.value([]i8{});
     bytes := [n]i8;
     data: *void = bytes.data;
@@ -258,8 +259,9 @@ struct pollTimeout { seconds int; nanoseconds int; }
 
 // Zero means not ready. A positive value is a safe suggested read size.
 // EOF/hangup is also ready, so a subsequent Read can discover EOF without waiting.
+// PollRead panics if the file is closed or lacks read access.
 func (file File) PollRead() Result<int> {
-    if (!file.CanRead()) return Result<int>.error("stream is not readable");
+    if (!file.CanRead()) return panic "stream is not readable";
     handle := file.NativeHandle();
     result := -1;
     asm x86_64/windows {
@@ -600,8 +602,9 @@ func consoleAvailable(handle int) Result<int> {
 }
 
 // Write all bytes, retrying interrupted Unix writes and handling partial writes.
+// Write panics if the file is closed or lacks write access.
 func (file File) Write(text string) Result<int> {
-    if (!file.CanWrite()) return Result<int>.error("stream is not writable");
+    if (!file.CanWrite()) return panic "stream is not writable";
     handle := file.NativeHandle();
     bytes := text -> []i8;
     offset := 0;

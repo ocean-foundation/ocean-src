@@ -130,13 +130,14 @@ func leaveMouse(output os.File) { output.Write("\x1b[?1002l\x1b[?1006l").unwrap(
 func leaveScreen(output os.File, alternate bool) {
     output.Write("\x1b[?2026l"+(alternate ? "\x1b[?25h\x1b[?1049l" : "\x1b[?25h\r\n")).unwrap();
 }
-// Run is single-use. Init, Update, and View run serially on the calling thread.
+// Run panics if the program has already started. Init, Update, and View run
+// serially on the calling thread.
 // All workers are cancelled and joined before returning or unwinding a panic.
 func (program *Program) Run() Result<Model> {
     program.gate.Lock();
     if (program.running || program.finished) {
         program.gate.Unlock();
-        return Result<Model>.error("tui Program may only run once");
+        return panic "tui Program may only run once";
     }
     program.running = true;
     program.gate.Unlock();

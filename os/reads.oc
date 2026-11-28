@@ -15,8 +15,9 @@ func (file File) SeekVersion() int {
     return files[index].seekVersion;
 }
 
+// Read panics if the file is closed, lacks read access, or has already reported EOF.
 func (file File) Read() Result<int> {
-    if (!file.CanRead()) return Result<int>.error("stream is not readable");
+    if (!file.CanRead()) return panic "stream is not readable";
     index := file.slot;
     if (files[index].readEnded) return panic "read past EOF";
     read := file.Readchunk(1);
@@ -26,9 +27,10 @@ func (file File) Read() Result<int> {
 }
 
 // Short EOF is a successful ReadResult with an n-slot zero-padded array.
+// A negative count, closed file, or file without read access panics.
 func (file File) Readn(n int) Result<ReadResult> {
     if (n < 0) return panic "invalid read size";
-    if (!file.CanRead()) return Result<ReadResult>.error("stream is not readable");
+    if (!file.CanRead()) return panic "stream is not readable";
     result: [n]i8;
     position := 0;
     for (; position < n;) {
@@ -44,31 +46,30 @@ func (file File) Readn(n int) Result<ReadResult> {
     return Result<ReadResult>.value(ReadResult{result, false});
 }
 
-func (file File) Readend() Result<array<i8>> {
-    if (!file.CanRead()) return Result<array<i8>>.error("stream is not readable");
+// Readend panics if the file is closed or lacks read access.
+func (file File) Readend() Result<[]i8> {
+    if (!file.CanRead()) return panic "stream is not readable";
     bytes := []i8{};
     for (;;) {
         read := file.Readchunk(4096);
-        if (read == Result<[]i8>.error) return Result<array<i8>>.error(read.(Result<[]i8>.error));
+        if (read == Result<[]i8>.error) return read;
         chunk := read.unwrap();
         if (len(chunk) == 0) break;
-        for (i := 0; i < len(chunk); i++) bytes.append(chunk[i]);
+        bytes.append(chunk...);
     }
-    length := len(bytes);
-    result: [length]i8;
-    for (i := 0; i < length; i++) result[i] = bytes[i];
-    return Result<array<i8>>.value(result);
+    return Result<[]i8>.value(bytes);
 }
 
-func (file File) Readall() Result<array<i8>> {
-    if (!file.CanRead()) return Result<array<i8>>.error("stream is not readable");
+// Readall panics if the file is closed or lacks read access.
+func (file File) Readall() Result<[]i8> {
+    if (!file.CanRead()) return panic "stream is not readable";
     handle := file.NativeHandle();
     saved := seekFile(handle, 0, 1);
-    if (saved == Result<int>.error) return Result<array<i8>>.error(saved.(Result<int>.error));
+    if (saved == Result<int>.error) return Result<[]i8>.error(saved.(Result<int>.error));
     index := file.slot;
     savedEnd := files[index].readEnded;
     start := seekFile(handle, 0, 0);
-    if (start == Result<int>.error) return Result<array<i8>>.error(start.(Result<int>.error));
+    if (start == Result<int>.error) return Result<[]i8>.error(start.(Result<int>.error));
     bytes := file.Readend();
     // Restore even if the read failed; do not leave a failed Readall at EOF.
     restored := seekFile(handle, saved.unwrap(), 0);
@@ -76,7 +77,7 @@ func (file File) Readall() Result<array<i8>> {
         files[index].readEnded = false;
         if (files[index].seekVersion == 9223372036854775807) return panic "file seek version exhausted";
         files[index].seekVersion++;
-        return Result<array<i8>>.error("restoring file position: " + restored.(Result<int>.error));
+        return Result<[]i8>.error("restoring file position: " + restored.(Result<int>.error));
     }
     files[index].readEnded = savedEnd;
     return bytes;

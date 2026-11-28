@@ -127,8 +127,8 @@ another reader can consume data before a subsequent scan.
 | --- | --- |
 | `Read()` | `Result<int>`: unsigned byte 0–255, or -1 at EOF |
 | `Readn(n)` | `Result<os.ReadResult>`: `Bytes array<i8>` of length n, `End bool` for early EOF; unused bytes are zero-filled |
-| `Readend()` | `Result<array<i8>>`: current position through EOF, advances cursor |
-| `Readall()` | `Result<array<i8>>`: entire file, preserves cursor and previous EOF state |
+| `Readend()` | `Result<[]i8>`: current position through EOF, advances cursor |
+| `Readall()` | `Result<[]i8>`: entire file, preserves cursor and previous EOF state |
 | `Readchunk(n)` | `Result<[]i8>`: up to n bytes; successful empty buffer at EOF |
 | `Size()` | `Result<int>`: size in bytes, requires a seekable file |
 | `PollRead()` | `Result<int>`: OS readiness information without blocking |
@@ -150,8 +150,10 @@ Read, Readn and Readend advance the shared position. Readall attempts to restore
 the cursor even after a read failure; restoration failure returns an error and
 invalidates buffered scanner state. Setpos also invalidates scanner buffers.
 Another Read after EOF has already been reported panics. Negative sizes panic.
-Ordinary access errors, closed files and native I/O errors return error Results,
-not EOF. Failed operations can have consumed bytes or written part of the output.
+Read, Readn, Readend, Readall, Readchunk and PollRead panic on a closed file or
+one without read access; Write panics without write access, and Size panics on a
+closed file. Native I/O errors return error Results, not EOF. Failed operations
+can have consumed bytes or written part of the output.
 Close failures are not retried because the OS may already have released the handle.
 
 `File.IsOpen()`, `CanRead()`, `CanWrite()`, and `IsBinary()` return bool.
@@ -162,7 +164,8 @@ buffered reads with direct reads or writes.
 
 `io.Print`, `Println`, `Printf`, and `Printfln` return `Result<int>` containing
 the emitted byte count, including a newline where applicable. `io.Sprintf`
-returns `Result<string>` and reports argument-count mismatches as errors.
+returns `Result<string>`; an argument-count mismatch such as `Sprintf("{}")`
+panics in `Sprintf`, `Printf`, and `Printfln` rather than returning an error.
 `io.Sprint` remains a plain string conversion. Unix writes retry interruptions;
 other native output failures return errors.
 
