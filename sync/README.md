@@ -2,7 +2,9 @@
 
 `import "sync";` provides zero-value mutexes and wait groups for native threads.
 Keep these values at stable addresses and do not copy them after first use.
-Methods have pointer receivers. Shared state becomes visible to a thread after
+Methods have pointer receivers. A closure passed to `threads.Spawn` copies
+what it captures, so capture a pointer to a mutex or wait group (`lockp :=
+&lock;`), not the value itself. Shared state becomes visible to a thread after
 it acquires a mutex or returns from the corresponding wait.
 
 | Type | Methods |

@@ -163,15 +163,17 @@ func main() {
         mutex: sync.Mutex;
         done: sync.WaitGroup;
         done.Add(12);
+        // Spawned closures escape and own copies, so shared state goes through pointers.
+        countp := &count; mutexp := &mutex; donep := &done;
         ids := []int{};
         for (i := 0; i < 12; i++) {
             id := threads.Spawn(func() {
-                defer done.Done();
+                defer donep.Done();
                 require(threads.CurrentID() > 0);
                 for (j := 0; j < 2000; j++) {
-                    mutex.Lock();
-                    count++;
-                    mutex.Unlock();
+                    mutexp.Lock();
+                    *countp = *countp + 1;
+                    mutexp.Unlock();
                 }
             });
             require(id > 0);
@@ -191,25 +193,27 @@ func main() {
         require(!mutex.TryLock());
         mutex.Unlock();
         mutex.Lock();
-        unlocked := threads.Spawn(func() { mutex.Unlock(); });
+        unlocked := threads.Spawn(func() { mutexp.Unlock(); });
         threads.Await(unlocked);
         require(mutex.TryLock()); mutex.Unlock();
         mutex.Destroy();
         done.Add(1);
-        id := threads.Spawn(func() { done.Done(); });
+        id := threads.Spawn(func() { donep.Done(); });
         done.Wait(); threads.Await(id);
         done.Destroy();
     }
     if (mode == "return") {
         done: sync.WaitGroup;
         done.Add(9);
-        id := threads.Spawn(func() { returned(&done, 8); });
+        donep := &done;
+        id := threads.Spawn(func() { returned(donep, 8); });
         done.Wait(); threads.Await(id);
     }
     if (mode == "return-defer") {
         done: sync.WaitGroup;
         done.Add(1);
-        id := threads.Spawn(func() { returnFromDefer(&done); panic "deferred Return resumed"; });
+        donep := &done;
+        id := threads.Spawn(func() { returnFromDefer(donep); panic "deferred Return resumed"; });
         threads.Await(id); done.Wait();
     }
     if (mode == "kill" || mode == "kill-goto") {
@@ -218,11 +222,12 @@ func main() {
         finished: sync.WaitGroup;
         finished.Add(1);
         mutex: sync.Mutex;
+        readyp := &ready; finishedp := &finished; mutexp := &mutex;
         id := threads.Spawn(func() {
-            defer finished.Done();
-            mutex.Lock();
-            defer mutex.Unlock();
-            ready.Done();
+            defer finishedp.Done();
+            mutexp.Lock();
+            defer mutexp.Unlock();
+            readyp.Done();
             if (mode == "kill-goto") {
                 again: goto again;
             }
@@ -237,7 +242,8 @@ func main() {
         gate.Lock();
         ready: sync.WaitGroup;
         ready.Add(1);
-        id := threads.Spawn(func() { ready.Done(); gate.Lock(); gate.Unlock(); threads.Yield(); });
+        readyp := &ready; gatep := &gate;
+        id := threads.Spawn(func() { readyp.Done(); gatep.Lock(); gatep.Unlock(); threads.Yield(); });
         ready.Wait();
         threads.Wake(id); // guaranteed running or waiting on gate, never yielded
         gate.Unlock();
@@ -259,13 +265,15 @@ func main() {
         mutex.Lock();
         blocked: sync.WaitGroup;
         blocked.Add(1);
-        target := threads.Spawn(func() { blocked.Wait(); });
+        mutexp := &mutex; blockedp := &blocked;
+        target := threads.Spawn(func() { blockedp.Wait(); });
         ready: sync.WaitGroup;
         ready.Add(1);
+        readyp := &ready;
         id := threads.Spawn(func() {
-            ready.Done();
-            if (mode == "kill-lock") { mutex.Lock(); mutex.Unlock(); }
-            if (mode == "kill-group") blocked.Wait();
+            readyp.Done();
+            if (mode == "kill-lock") { mutexp.Lock(); mutexp.Unlock(); }
+            if (mode == "kill-group") blockedp.Wait();
             if (mode == "kill-await") threads.Await(target);
         });
         ready.Wait(); pause(); threads.Kill(id); threads.Await(id);
@@ -276,9 +284,10 @@ func main() {
         gate.Add(1);
         mu: sync.Mutex;
         succeeded := 0;
-        target := threads.Spawn(func() { gate.Wait(); });
+        gatep := &gate; mup := &mu; succeededp := &succeeded;
+        target := threads.Spawn(func() { gatep.Wait(); });
         ids := []int{};
-        for (i := 0; i < 8; i++) ids.append(threads.Spawn(func() { awaitTarget(target, &mu, &succeeded); }));
+        for (i := 0; i < 8; i++) ids.append(threads.Spawn(func() { awaitTarget(target, mup, succeededp); }));
         gate.Done();
         for (index, id := range ids) threads.Await(id);
         require(succeeded == 8);

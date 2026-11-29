@@ -32,8 +32,11 @@ Wake yielded workers before returning from main. Return or Kill of ID 0 stops
 main while letting workers continue. `os.Exit(code)` immediately exits the whole
 process and all threads without defers or cleanup.
 
-Closures share captured variables. Protect shared mutation with `sync` and
-await workers before borrowed pointers go out of scope. Other standard-library
+`Spawn` gives the worker an escaping copy of the closure: it owns deep copies
+of the variables it captured, released when the thread finishes, and its writes
+are not seen by the spawning function. Share state by capturing pointers
+(`countp := &count;`, `lockp := &lock;`), protect shared mutation with `sync`,
+and await workers before the pointees go out of scope. Other standard-library
 registries such as `os.File` state also require caller synchronization.
 
 The native runtime is compiled into the program support object and cached.
