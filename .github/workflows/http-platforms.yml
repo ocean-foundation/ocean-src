@@ -7,22 +7,36 @@ on:
     branches: ['**'] # Snapshot tags are verified by the compiler release workflow.
     paths: ['**/*.oc', '**/tests/**', '.github/workflows/http-platforms.yml', '.github/scripts/**']
   workflow_dispatch:
-    inputs:
-      compiler_ref:
-        description: 'Ocean compiler revision to build and test'
-        default: 8beb5ae5b071b73f541cffcef799aed0473effcc
-        required: true
 
 env:
   PYTHONUTF8: "1"
-  BOOTSTRAP_REPO: ocean-foundation/ocean-c
-  BOOTSTRAP_TAG: nightly-2026.11.22
+  OCEAN_REPO: ocean-foundation/ocean
 
 permissions:
   contents: read
 
 jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      bootstrap_tag: ${{ steps.resolve.outputs.bootstrap_tag }}
+    steps:
+      - name: Resolve Ocean main and latest published bootstrap
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$OCEAN_REPO/commits/main" --jq .sha)
+          bootstrap_tag=$(gh api --paginate "repos/$OCEAN_REPO/releases?per_page=100" |
+            jq -ser '[.[][] | select(.draft == false and .published_at != null)] |
+              max_by(.published_at).tag_name // error("No published Ocean compiler release")')
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "bootstrap_tag=$bootstrap_tag" >> "$GITHUB_OUTPUT"
+
   native:
+    needs: compiler
     strategy:
       fail-fast: false
       matrix:
@@ -43,8 +57,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          repository: ocean-foundation/ocean
-          ref: ${{ inputs.compiler_ref || '8beb5ae5b071b73f541cffcef799aed0473effcc' }}
+          repository: ${{ env.OCEAN_REPO }}
+          ref: ${{ needs.compiler.outputs.ref }}
           path: ocean
       - uses: actions/setup-python@v5
         with:
@@ -54,7 +68,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python .github/scripts/release.py bootstrap --repo "$BOOTSTRAP_REPO" --tag "$BOOTSTRAP_TAG" --target "${{ matrix.arch }}-${{ matrix.os }}"
+          BOOTSTRAP_TAG: ${{ needs.compiler.outputs.bootstrap_tag }}
+        run: python .github/scripts/release.py bootstrap --repo "$OCEAN_REPO" --tag "$BOOTSTRAP_TAG" --target "${{ matrix.arch }}-${{ matrix.os }}"
       - if: matrix.os == 'linux'
         name: Linux dependencies
         run: |
@@ -91,18 +106,18 @@ jobs:
           clang --version
           llvm-ar --version
           export OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src"
-          make -C ocean OCEAN=build/bootstrap/ocean
-          ocean/build/ocean test ocean-src/... --notty --timeout 30s
-          python3 ocean-src/net/http/tests/integration.py ocean/build/ocean
-          python3 ocean-src/net/http/tests/integration.py ocean/build/ocean --cache "$RUNNER_TEMP/http-cache"
-          export OCEAN="$PWD/ocean/build/ocean"
+          make -C ocean selfhost OCEAN=build/bootstrap/ocean
+          ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 30s
+          python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
+          python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2 --cache "$RUNNER_TEMP/http-cache"
+          export OCEAN="$PWD/ocean/build/ocean-stage2"
           python3 ocean-src/os/signal/tests/test_signal.py
           python3 ocean-src/term/tests/test_term.py
           python3 ocean-src/term/tui/tests/test_tui.py
           python3 ocean-src/threads/tests/test_threads.py
           python3 ocean-src/time/tests/test_time.py
-          python3 ocean-src/os/tests/remove_all/test_remove_all.py ocean/build/ocean
-          python3 ocean-src/net/http/tests/linking.py ocean/build/ocean
+          python3 ocean-src/os/tests/remove_all/test_remove_all.py ocean/build/ocean-stage2
+          python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
       - if: matrix.os == 'windows'
         name: Build and test Windows
         shell: msys2 {0}
@@ -114,14 +129,15 @@ jobs:
           if [[ ! -f "$MINGW_PREFIX/bin/pkg-config.exe" ]]; then
             cp "$MINGW_PREFIX/bin/pkgconf.exe" "$MINGW_PREFIX/bin/pkg-config.exe"
           fi
-          make -C ocean OCEAN=build/bootstrap/ocean.exe
-          ocean/build/ocean.exe check ocean-src/testing/internal/display
-          ocean/build/ocean.exe test ocean-src/... --notty --timeout 30s
-          python ocean-src/os/exec/tests/integration.py ocean/build/ocean.exe
-          python ocean-src/net/http/tests/integration.py ocean/build/ocean.exe
-          python ocean-src/net/http/tests/integration.py ocean/build/ocean.exe --cache "$(cygpath -m "$RUNNER_TEMP/http-cache")"
-          python ocean-src/net/http/tests/linking.py ocean/build/ocean.exe
+          make -C ocean selfhost OCEAN=build/bootstrap/ocean.exe
+          ocean/build/ocean-stage2.exe check ocean-src/testing/internal/display
+          ocean/build/ocean-stage2.exe test ocean-src/... --notty --timeout 30s
+          python ocean-src/os/exec/tests/integration.py ocean/build/ocean-stage2.exe
+          python ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2.exe
+          python ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2.exe --cache "$(cygpath -m "$RUNNER_TEMP/http-cache")"
+          python ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2.exe
   wasm:
+    needs: compiler
     runs-on: ubuntu-24.04
     name: JavaScript-Wasm and foreign assembly
     steps:
@@ -132,8 +148,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          repository: ocean-foundation/ocean
-          ref: ${{ inputs.compiler_ref || '8beb5ae5b071b73f541cffcef799aed0473effcc' }}
+          repository: ${{ env.OCEAN_REPO }}
+          ref: ${{ needs.compiler.outputs.ref }}
           path: ocean
       - uses: actions/setup-node@v4
         with:
@@ -147,17 +163,19 @@ jobs:
         working-directory: ocean
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release.py bootstrap --repo "$BOOTSTRAP_REPO" --tag "$BOOTSTRAP_TAG" --target x86_64-linux
+          BOOTSTRAP_TAG: ${{ needs.compiler.outputs.bootstrap_tag }}
+        run: python3 .github/scripts/release.py bootstrap --repo "$OCEAN_REPO" --tag "$BOOTSTRAP_TAG" --target x86_64-linux
       - name: Compile and execute Wasm smoke tests
         run: |
           set -euo pipefail
           clang --version
           llvm-ar --version
           export OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src"
-          make -C ocean OCEAN=build/bootstrap/ocean
-          python3 ocean-src/net/http/tests/wasm.py ocean/build/ocean
-          python3 ocean-src/net/http/tests/assembly.py ocean/build/ocean "$(command -v clang)"
+          make -C ocean selfhost OCEAN=build/bootstrap/ocean
+          python3 ocean-src/net/http/tests/wasm.py ocean/build/ocean-stage2
+          python3 ocean-src/net/http/tests/assembly.py ocean/build/ocean-stage2 "$(command -v clang)"
   riscv64:
+    needs: compiler
     runs-on: ubuntu-24.04
     name: linux-riscv64 (QEMU)
     steps:
@@ -168,14 +186,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          repository: ocean-foundation/ocean
-          ref: ${{ inputs.compiler_ref || '8beb5ae5b071b73f541cffcef799aed0473effcc' }}
+          repository: ${{ env.OCEAN_REPO }}
+          ref: ${{ needs.compiler.outputs.ref }}
           path: ocean
       - name: Download RISC-V bootstrap compiler
         working-directory: ocean
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release.py bootstrap --repo "$BOOTSTRAP_REPO" --tag "$BOOTSTRAP_TAG" --target riscv64-linux
+          BOOTSTRAP_TAG: ${{ needs.compiler.outputs.bootstrap_tag }}
+        run: python3 .github/scripts/release.py bootstrap --repo "$OCEAN_REPO" --tag "$BOOTSTRAP_TAG" --target riscv64-linux
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: riscv64
@@ -196,7 +215,7 @@ jobs:
             export OCEAN_HTTP_BUILD_TIMEOUT=900
             clang --version
             export OCEAN_SRC="$PWD/ocean-src"
-            make -C ocean OCEAN=build/bootstrap/ocean
-            ocean/build/ocean test ocean-src/... --notty --timeout 60s
-            OCEAN_HTTP_TIMING_SCALE=5 python3 ocean-src/net/http/tests/integration.py ocean/build/ocean
-            python3 ocean-src/net/http/tests/linking.py ocean/build/ocean
+            make -C ocean selfhost OCEAN=build/bootstrap/ocean
+            ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 60s
+            OCEAN_HTTP_TIMING_SCALE=5 python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
+            python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
