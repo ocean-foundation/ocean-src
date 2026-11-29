@@ -73,7 +73,9 @@ func cancellationFixture(t *testing.T, name string) {
     url := fixture(t, name); scale := fixtureScale();
     cancel: Cancellation; canceledAt := 0;
     request := NewRequestWithCancel(&cancel, "GET", url, "").unwrap();
-    worker := threads.Spawn(func() { time.Sleep(100 * scale * time.Millisecond); canceledAt = time.Monotonic(); cancel.Cancel(); });
+    // the worker owns a copy of its captures: share cancel and canceledAt through pointers
+    cancelp := &cancel; canceledAtp := &canceledAt;
+    worker := threads.Spawn(func() { time.Sleep(100 * scale * time.Millisecond); *canceledAtp = time.Monotonic(); cancelp.Cancel(); });
     awaited := false;
     defer awaitPending(worker, &awaited);
     client: Client; client.Timeout = 2 * scale * time.Second;
@@ -94,7 +96,8 @@ func uploadFixture(t *testing.T, name string, canceled bool) {
     request := NewRequestWithCancel(&cancel, "POST", url, payload).unwrap();
     if (canceled) {
         client.Timeout = 2 * scale * time.Second;
-        worker = threads.Spawn(func() { time.Sleep(300 * scale * time.Millisecond); canceledAt = time.Monotonic(); cancel.Cancel(); });
+        cancelp := &cancel; canceledAtp := &canceledAt;
+        worker = threads.Spawn(func() { time.Sleep(300 * scale * time.Millisecond); *canceledAtp = time.Monotonic(); cancelp.Cancel(); });
         defer awaitPending(worker, &awaited);
     }
     start := time.Monotonic(); result := client.Do(request); finishedAt := time.Monotonic();
@@ -159,13 +162,14 @@ func TestHTTPTruncatedResponse(t *testing.T) {
 func TestHTTPConcurrentRequests(t *testing.T) {
     url := fixture(t, "CONCURRENT"); scale := fixtureScale();
     results: [4]bool; workers := []int{};
+    resultsp := &results;
     defer awaitWorkers(&workers);
     for (i := 0; i < 4; i++) {
         slot := i;
         worker := threads.Spawn(func() {
             client: Client; client.Timeout = 3 * scale * time.Second;
             result := client.Get(url);
-            results[slot] = !result.hasError() && result.unwrap().Body == "OK";
+            (*resultsp)[slot] = !result.hasError() && result.unwrap().Body == "OK";
         });
         workers.append(worker);
     }

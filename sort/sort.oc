@@ -88,12 +88,15 @@ func Strings(items *[]string) { Slice<string>(items, lessString); }
 // SearchInts returns the index of value in sorted items, or where it would
 // be inserted to keep items sorted.
 func SearchInts(items []int, value int) int {
-    return Search(len(items), func(i int) bool { return items[i] >= value; });
+    // capture a pointer so the escaping predicate does not copy items
+    p := &items;
+    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
 }
 
 // SearchStrings is SearchInts for sorted strings.
 func SearchStrings(items []string, value string) int {
-    return Search(len(items), func(i int) bool { return items[i] >= value; });
+    p := &items;
+    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
 }
 
 // Reverse reverses items in place.
