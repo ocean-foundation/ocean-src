@@ -26,7 +26,9 @@ so thread termination does not leave unfinished work.
 
 Native state is lazily initialized. Call `Destroy()` or `Close()` after all
 threads have finished using the object. Closing an already closed object or
-calling another operation on it panics. Process shutdown cleans up any
+calling another operation on it panics with `synchronization object is
+closed`. Closing also wakes any thread blocked in `Lock` or `Wait`, and that
+call raises the same panic. The panic is recoverable. Process shutdown cleans up any
 objects that are still open. Linux and macOS use pthreads. Windows uses
 Win32 synchronization. Wasm compilation fails. Mutex
 and wait-group waits can be interrupted by threads.Kill, which runs deferred
