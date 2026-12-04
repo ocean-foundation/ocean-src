@@ -72,14 +72,14 @@ func LinearSearch(n int, found func(int) bool) int {
 }
 
 func lessInt(a int, b int) bool { return a < b; }
-func lessFloat(a float, b float) bool { return a < b; }
+// NaN orders before every other value, so the order stays total.
+func lessFloat(a float, b float) bool { return a < b || (a != a && b == b); }
 func lessString(a string, b string) bool { return a < b; }
 
 // Ints sorts integers in increasing order.
 func Ints(items *[]int) { Slice<int>(items, lessInt); }
 
-// Floats sorts floats in increasing order. NaNs compare false with
-// everything, so their final positions are unspecified.
+// Floats sorts floats in increasing order, with any NaNs first.
 func Floats(items *[]float) { Slice<float>(items, lessFloat); }
 
 // Strings sorts strings by unsigned byte order.

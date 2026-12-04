@@ -13,6 +13,12 @@ func TestBuiltinTypes(t *testing.T) {
     floats := []float{2.5, -1.0, 0.0, 3.25};
     sort.Floats(&floats);
     if (floats[0] != -1.0 || floats[3] != 3.25) t.Error("Floats");
+    zero := 0.0;
+    nan := zero / zero;
+    withNaN := []float{3.0, nan, 1.0, 2.0, nan, -4.0};
+    sort.Floats(&withNaN);
+    if (withNaN[0] == withNaN[0] || withNaN[1] == withNaN[1]) t.Error("Floats did not put NaNs first");
+    if (withNaN[2] != -4.0 || withNaN[3] != 1.0 || withNaN[4] != 2.0 || withNaN[5] != 3.0) t.Errorf("Floats with NaN = {}", withNaN);
     words := []string{"pear", "Apple", "banana", "apple", ""};
     sort.Strings(&words);
     expected := []string{"", "Apple", "apple", "banana", "pear"};
