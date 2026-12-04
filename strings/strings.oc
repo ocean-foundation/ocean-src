@@ -191,9 +191,12 @@ func Join(parts []string, sep string) string {
     return builder.String();
 }
 
-// Repeat returns count copies of text. A negative count panics.
+// Repeat returns count copies of text. A negative count, or a result too
+// long to represent, panics.
 func Repeat(text string, count int) string {
     if (count < 0) panic "strings: negative Repeat count";
+    if (count == 0 || len(text) == 0) return "";
+    if (count > 9223372036854775807 / len(text)) panic "strings: Repeat output length overflow";
     builder: Builder;
     for (i := 0; i < count; i++) builder.WriteString(text);
     return builder.String();

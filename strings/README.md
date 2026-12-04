@@ -11,7 +11,7 @@ ASCII-only; use `unicode` for other characters.
   An empty separator splits into UTF-8 characters; `Split("", sep)` is `[""]`.
 - Trimming: `TrimSpace`, `Trim`, `TrimLeft`, `TrimRight`, `TrimPrefix`, `TrimSuffix`.
 - Changing: `Replace(text, old, new, limit)` (negative limit replaces all),
-  `ReplaceAll`, `Repeat` (panics on a negative count), `ToLower`, `ToUpper`.
+  `ReplaceAll`, `Repeat` (panics on a negative count or a result length that overflows `int`), `ToLower`, `ToUpper`.
 - Comparing: `EqualFold`, `Compare`.
 
 `Builder` accumulates text without repeated copying: `WriteString`, `WriteByte`,

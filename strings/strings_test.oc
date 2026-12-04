@@ -50,6 +50,7 @@ func TestSplit(t *testing.T) {
 
 func TestTransform(t *testing.T) {
     if (strings.Repeat("ab", 3) != "ababab" || strings.Repeat("x", 0) != "") t.Error("Repeat");
+    if (strings.Repeat("", 9223372036854775807) != "") t.Error("Repeat of empty text");
     if (strings.ReplaceAll("a.b.c", ".", "::") != "a::b::c") t.Error("ReplaceAll");
     if (strings.Replace("aaaa", "a", "b", 2) != "bbaa") t.Error("Replace limit");
     if (strings.Replace("ab", "", "-", -1) != "-a-b-") t.Error("Replace empty old");
@@ -76,4 +77,16 @@ func TestBuilder(t *testing.T) {
     if (builder.String() != "x=") t.Error("Truncate");
     builder.Reset();
     if (builder.Len() != 0 || builder.String() != "") t.Error("Reset");
+}
+
+func TestRepeatOverflow(t *testing.T) {
+    message := "";
+    func() {
+        defer func() {
+            value := recover();
+            if (value != null) message = value.(string);
+        }();
+        strings.Repeat("ab", 4611686018427387904);
+    }();
+    if (message != "strings: Repeat output length overflow") t.Errorf("Repeat overflow recovered '{}'", message);
 }
