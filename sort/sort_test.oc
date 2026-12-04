@@ -78,3 +78,34 @@ func TestSearchAndReverse(t *testing.T) {
     sort.Reverse<int>(&items);
     if (items[0] != 7 || items[3] != 1) t.Error("Reverse");
 }
+
+func TestUnstable(t *testing.T) {
+    less := func(a int, b int) bool { return a < b; };
+    for (size := 0; size < 80; size++) {
+        items := []int{};
+        seed := size + 1;
+        for (i := 0; i < size; i++) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            items.append(seed % 17 - 8);
+        }
+        expected := items[:];
+        sort.Slice<int>(&expected, less);
+        sort.Unstable<int>(&items, less);
+        for (i := 0; i < size; i++) { if (items[i] != expected[i]) t.Fatalf("Unstable size {} differs at {}", size, i); }
+    }
+    people := []person{};
+    seed := 99;
+    for (i := 0; i < 1000; i++) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        people.append(person{"p" + strconv.Itoa(i), seed % 50});
+    }
+    byAge := func(a person, b person) bool { return a.age < b.age; };
+    sort.Unstable<person>(&people, byAge);
+    if (len(people) != 1000 || !sort.IsSorted<person>(people, byAge)) t.Error("Unstable on structs");
+    seen := [1000]bool;
+    for (_, entry := range people) {
+        id := order(entry.name);
+        if (seen[id]) t.Fatalf("Unstable repeated {}", entry.name);
+        seen[id] = true;
+    }
+}

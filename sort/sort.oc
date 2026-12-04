@@ -44,6 +44,39 @@ func Slice<T>(items *[]T, less func(T, T) bool) {
     }
 }
 
+// Unstable sorts items in place by less, like Slice, but without allocating.
+// Equal elements may not keep their original order. It is a heapsort, so it
+// is O(n log n) in every case.
+func Unstable<T>(items *[]T, less func(T, T) bool) {
+    // Each step sifts one root down within [0, end): first every parent from
+    // the bottom up to build a max-heap, then the root after each extraction.
+    // The sift is inlined so less is not passed to a helper on every step.
+    next := len(*items) / 2;
+    end := len(*items);
+    for (end > 1) {
+        root := 0;
+        if (next > 0) {
+            next--;
+            root = next;
+        } else {
+            end--;
+            top := (*items)[0];
+            (*items)[0] = (*items)[end];
+            (*items)[end] = top;
+        }
+        for (;;) {
+            child := 2 * root + 1;
+            if (child >= end) break;
+            if (child + 1 < end && less((*items)[child], (*items)[child + 1])) child++;
+            if (!less((*items)[root], (*items)[child])) break;
+            swap := (*items)[root];
+            (*items)[root] = (*items)[child];
+            (*items)[child] = swap;
+            root = child;
+        }
+    }
+}
+
 // IsSorted reports whether items is already sorted by less.
 func IsSorted<T>(items []T, less func(T, T) bool) bool {
     for (i := 1; i < len(items); i++) { if (less(items[i], items[i - 1])) return false; }
