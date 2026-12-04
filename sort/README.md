@@ -10,6 +10,8 @@ heapsort, and binary search.
 - `Unstable<T>(&items, less)` sorts like `Slice` but in place, without the
   temporary copy; equal elements may change order.
 - `IsSorted<T>(items, less)`, `Reverse<T>(&items)`.
+- `LinearSearch(n, found)` returns the first index in `[0, n)` where `found`
+  is true, or -1, and works on unsorted data.
 - `Search(n, found)` returns the first index in `[0, n)` where `found` is true
   (or `n`), assuming false-then-true. `SearchSlice<T>(items, value, less)`
   returns the index of `value` in data sorted by `less`, or its insertion

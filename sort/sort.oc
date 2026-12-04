@@ -96,9 +96,9 @@ func Search(n int, found func(int) bool) int {
     return lo;
 }
 
-// linear search function than can be used on unsorted arrays
-// returns the smallest index i for which found(i) is true
-// returns -1 when found is never true
+// LinearSearch returns the smallest index i in [0, n) for which found(i) is
+// true, or -1 when it is never true. Unlike Search, it makes no assumption
+// about order, so it works on unsorted data, in O(n) time.
 func LinearSearch(n int, found func(int) bool) int {
     for (i := 0; i < n; i++) if (found(i)) return i;
     return -1;
