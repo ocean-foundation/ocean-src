@@ -107,6 +107,9 @@ func searchIn<T>(items *[]T, value T, less func(T, T) bool) int {
 // be inserted to keep items sorted.
 func SearchInts(items []int, value int) int { return searchIn<int>(&items, value, lessInt); }
 
+// SearchFloats is SearchInts for floats sorted by Floats, with NaNs first.
+func SearchFloats(items []float, value float) int { return searchIn<float>(&items, value, lessFloat); }
+
 // SearchStrings is SearchInts for sorted strings.
 func SearchStrings(items []string, value string) int { return searchIn<string>(&items, value, lessString); }
 

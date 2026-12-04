@@ -70,6 +70,11 @@ func TestSearchAndReverse(t *testing.T) {
     if (sort.SearchSlice<person>(people, person{"", 5}, byAge) != 0 || sort.SearchSlice<person>(people, person{"", 40}, byAge) != 4) t.Error("SearchSlice ends");
     if (sort.SearchSlice<int>([]int{}, 1, func(a int, b int) bool { return a < b; }) != 0) t.Error("SearchSlice empty");
     if (sort.SearchInts([]int{2, 2, 2}, 2) != 0 || sort.SearchStrings([]string{"a", "b", "b"}, "b") != 1) t.Error("Search first of equals");
+    zero := 0.0;
+    nan := zero / zero;
+    floats := []float{nan, -1.5, 0.0, 2.5, 2.5};
+    if (sort.SearchFloats(floats, 2.5) != 3 || sort.SearchFloats(floats, 1.0) != 3 || sort.SearchFloats(floats, 9.0) != 5) t.Error("SearchFloats");
+    if (sort.SearchFloats(floats, -1.5) != 1 || sort.SearchFloats(floats, nan) != 0) t.Error("SearchFloats with NaN");
     sort.Reverse<int>(&items);
     if (items[0] != 7 || items[3] != 1) t.Error("Reverse");
 }
