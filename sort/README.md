@@ -8,7 +8,8 @@ Stable O(n log n) merge sorts of dynamic arrays in place, and binary search.
   calls need explicit type arguments.
 - `IsSorted<T>(items, less)`, `Reverse<T>(&items)`.
 - `Search(n, found)` returns the first index in `[0, n)` where `found` is true
-  (or `n`), assuming false-then-true. `SearchInts` and `SearchStrings` return
-  the index of a value in sorted data, or its insertion point.
+  (or `n`), assuming false-then-true. `SearchSlice<T>(items, value, less)`
+  returns the index of `value` in data sorted by `less`, or its insertion
+  point; `SearchInts` and `SearchStrings` do the same for ints and strings.
 
 Sorting allocates one temporary copy of the array. Run `ocean test sort`.

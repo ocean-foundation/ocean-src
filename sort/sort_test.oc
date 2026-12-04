@@ -63,6 +63,13 @@ func TestSearchAndReverse(t *testing.T) {
     if (sort.SearchInts(items, 5) != 2 || sort.SearchInts(items, 4) != 2 || sort.SearchInts(items, 0) != 0 || sort.SearchInts(items, 9) != 4) t.Error("SearchInts");
     if (sort.SearchStrings([]string{"a", "c"}, "b") != 1) t.Error("SearchStrings");
     if (sort.Search(100, func(i int) bool { return i * i >= 50; }) != 8) t.Error("Search");
+    byAge := func(a person, b person) bool { return a.age < b.age; };
+    people := []person{person{"a", 10}, person{"b", 20}, person{"c", 20}, person{"d", 30}};
+    if (sort.SearchSlice<person>(people, person{"", 20}, byAge) != 1) t.Error("SearchSlice first equal");
+    if (sort.SearchSlice<person>(people, person{"", 25}, byAge) != 3) t.Error("SearchSlice insertion point");
+    if (sort.SearchSlice<person>(people, person{"", 5}, byAge) != 0 || sort.SearchSlice<person>(people, person{"", 40}, byAge) != 4) t.Error("SearchSlice ends");
+    if (sort.SearchSlice<int>([]int{}, 1, func(a int, b int) bool { return a < b; }) != 0) t.Error("SearchSlice empty");
+    if (sort.SearchInts([]int{2, 2, 2}, 2) != 0 || sort.SearchStrings([]string{"a", "b", "b"}, "b") != 1) t.Error("Search first of equals");
     sort.Reverse<int>(&items);
     if (items[0] != 7 || items[3] != 1) t.Error("Reverse");
 }

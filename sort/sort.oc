@@ -85,19 +85,30 @@ func Floats(items *[]float) { Slice<float>(items, lessFloat); }
 // Strings sorts strings by unsigned byte order.
 func Strings(items *[]string) { Slice<string>(items, lessString); }
 
-// SearchInts returns the index of value in sorted items, or where it would
-// be inserted to keep items sorted.
-func SearchInts(items []int, value int) int {
-    // capture a pointer so the escaping predicate does not copy items
-    p := &items;
-    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
+// SearchSlice returns the index of the first element of items, sorted by
+// less, that is not less than value: the position of value if present, or
+// where it would be inserted to keep items sorted.
+func SearchSlice<T>(items []T, value T, less func(T, T) bool) int {
+    return searchIn<T>(&items, value, less);
 }
 
-// SearchStrings is SearchInts for sorted strings.
-func SearchStrings(items []string, value string) int {
-    p := &items;
-    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
+// searchIn is SearchSlice through a pointer, so callers do not copy items again.
+func searchIn<T>(items *[]T, value T, less func(T, T) bool) int {
+    lo := 0;
+    hi := len(*items);
+    for (lo < hi) {
+        mid := lo + (hi - lo) / 2;
+        if (less((*items)[mid], value)) lo = mid + 1; else hi = mid;
+    }
+    return lo;
 }
+
+// SearchInts returns the index of value in sorted items, or where it would
+// be inserted to keep items sorted.
+func SearchInts(items []int, value int) int { return searchIn<int>(&items, value, lessInt); }
+
+// SearchStrings is SearchInts for sorted strings.
+func SearchStrings(items []string, value string) int { return searchIn<string>(&items, value, lessString); }
 
 // Reverse reverses items in place.
 func Reverse<T>(items *[]T) {
