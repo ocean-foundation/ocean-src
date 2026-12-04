@@ -258,16 +258,18 @@ func Replace(text string, old string, replacement string, limit int) string {
         }
         return builder.String();
     }
-    for (i < len(text)) {
-        if ((limit < 0 || done < limit) && i + len(old) <= len(text) && matchesAt(&text, &old, i)) {
-            builder.WriteString(replacement);
-            i += len(old);
-            done++;
-        } else {
-            builder.WriteByte(text[i]);
-            i++;
-        }
+    // Copy each unmatched run in one piece; return text as is when nothing matches.
+    start := 0;
+    for (limit < 0 || done < limit) {
+        i = indexFrom(&text, &old, start);
+        if (i < 0) break;
+        builder.WriteString(text[start:i]);
+        builder.WriteString(replacement);
+        start = i + len(old);
+        done++;
     }
+    if (done == 0) return text;
+    builder.WriteString(text[start:]);
     return builder.String();
 }
 
