@@ -33,3 +33,18 @@ func TestElementary(t *testing.T) {
     if (!near(cmplx.Tan(z), s / c)) t.Error("Tan");
     if (!near(cmplx.Log10(complex(100.0, 0.0)), complex(2.0, 0.0))) t.Error("Log10");
 }
+
+func close(a float, b float) bool { return math.Abs(a - b) <= 1e-12 * math.Abs(b); }
+
+// Results that fit in binary64 do not overflow in intermediate steps.
+func TestLargeArguments(t *testing.T) {
+    root := cmplx.Sqrt(complex(1e308, 1.0));
+    if (!close(real(root), 1e154) || !close(imag(root), 5e-155)) t.Error("Sqrt of a large value");
+    if (!close(real(cmplx.Log(complex(1.7e308, 1.7e308))), math.Log(1.7e308) + math.Ln2 / 2)) t.Error("Log of a large value");
+    e := cmplx.Exp(complex(710.0, math.Pi / 4));
+    if (math.IsInf(real(e), 0) || !close(real(e), imag(e))) t.Error("Exp near overflow");
+    s := cmplx.Sin(complex(0.0, 710.0));
+    if (real(s) != 0 || math.IsInf(imag(s), 0) || !close(imag(s), 1.1169973830808557e308)) t.Error("Sin near overflow");
+    p := cmplx.Pow(complex(-2.0, 0.0), complex(2048.0, 452.0));
+    if (cmplx.IsNaN(p) || !close(cmplx.Abs(p), math.Exp(2048 * math.Ln2 - 452 * math.Pi))) t.Error("Pow with offsetting factors");
+}

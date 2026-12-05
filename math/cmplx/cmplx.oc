@@ -38,13 +38,20 @@ func IsNaN(z complex128) bool {
 
 // Exp returns e^z.
 func Exp(z complex128) complex128 {
-    r := math.Exp(real(z));
-    if (imag(z) == 0) return complex(r, imag(z));
-    return complex(r * math.Cos(imag(z)), r * math.Sin(imag(z)));
+    if (imag(z) == 0) return complex(math.Exp(real(z)), imag(z));
+    // e^x can overflow where e^x * cos(y) does not: scale by e^(x/2) twice.
+    half := math.Exp(real(z) / 2);
+    return complex((half * math.Cos(imag(z))) * half, (half * math.Sin(imag(z))) * half);
 }
 
 // Log returns the natural logarithm of z.
-func Log(z complex128) complex128 { return complex(math.Log(Abs(z)), Phase(z)); }
+func Log(z complex128) complex128 {
+    magnitude := Abs(z);
+    // |z| can overflow for finite parts; log|z| = log|z/2| + log 2.
+    if (math.IsInf(magnitude, 1) && !IsInf(z))
+        return complex(math.Log(math.Hypot(real(z) / 2, imag(z) / 2)) + math.Ln2, Phase(z));
+    return complex(math.Log(magnitude), Phase(z));
+}
 
 // Log10 returns the base-10 logarithm of z.
 func Log10(z complex128) complex128 {
@@ -62,7 +69,8 @@ func Sqrt(z complex128) complex128 {
         return complex(0.0, math.Copysign(math.Sqrt(-x), y));
     }
     if (math.IsInf(y, 0)) return complex(math.Inf(1), y);
-    t := math.Sqrt((Abs(z) + math.Abs(x)) / 2);
+    // Halve before adding, so the sum cannot overflow.
+    t := math.Sqrt(Abs(z) / 2 + math.Abs(x) / 2);
     if (x >= 0) return complex(t, y / (2 * t));
     return complex(math.Abs(y) / (2 * t), math.Copysign(t, y));
 }
@@ -75,15 +83,13 @@ func Pow(x complex128, y complex128) complex128 {
         if (real(y) > 0) return complex(0.0, 0.0);
         return Inf();
     }
-    modulus := Abs(x);
     theta := Phase(x);
-    r := math.Pow(modulus, real(y));
-    angle := theta * real(y);
-    if (imag(y) != 0) {
-        r *= math.Exp(-imag(y) * theta);
-        angle += imag(y) * math.Log(modulus);
-    }
-    return Rect(r, angle);
+    if (imag(y) == 0) return Rect(math.Pow(Abs(x), real(y)), theta * real(y));
+    // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
+    // while their product is finite, so combine them as logarithms.
+    logModulus := real(Log(x));
+    r := math.Exp(real(y) * logModulus - imag(y) * theta);
+    return Rect(r, theta * real(y) + imag(y) * logModulus);
 }
 
 // coshSinh returns cosh(x) and sinh(x), keeping sinh accurate near zero.
@@ -92,6 +98,12 @@ func coshSinh(x float) (float, float) {
         square := x * x;
         sinh := x * (1 + square / 6 * (1 + square / 20 * (1 + square / 42 * (1 + square / 72))));
         return math.Sqrt(1 + sinh * sinh), sinh;
+    }
+    if (math.Abs(x) > 20) {
+        // e^|x| can overflow where e^|x|/2 does not.
+        half := math.Exp(math.Abs(x) / 2);
+        large := (half / 2) * half;
+        return large, math.Copysign(large, x);
     }
     e := math.Exp(x);
     return (e + 1 / e) / 2, (e - 1 / e) / 2;
