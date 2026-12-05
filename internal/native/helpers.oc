@@ -32,24 +32,34 @@ func ReadU16(address int) int { return (*(address -> (*u16))) -> int; }
 func ReadU32(address int) int { return (*(address -> (*u32))) -> int; }
 func ReadI64(address int) int { return *(address -> (*int)); }
 
-// Errno returns the calling thread's C errno value (0 if unavailable).
-func Errno() int {
-    location := ErrnoLocation();
-    if (location == 0 || location == -1) return 0;
-    return ReadI32(location);
+target native {
+    // The calling thread's errno. C declares errno as a macro over these
+    // functions, so it cannot be an extern variable.
+    func errnoPointer() *i32 {
+        target linux { return extern.__errno_location(); }
+        target macos { return extern.__error(); }
+        target windows { return extern._errno(); }
+    }
 }
 
-// SetErrno sets the calling thread's C errno value, when available.
+// Errno returns the calling thread's C errno value (0 on Wasm).
+func Errno() int {
+    target native { return (*errnoPointer()) -> int; }
+    return 0;
+}
+
+// SetErrno sets the calling thread's C errno value, where there is one.
 func SetErrno(code int) {
-    location := ErrnoLocation();
-    if (location != 0 && location != -1) *(location -> (*i32)) = code -> i32;
+    target native { *errnoPointer() = code -> i32; }
 }
 
 // ErrorText describes a C errno value, for example "No such file or directory".
 func ErrorText(code int) string {
-    text := Strerror(code);
-    if (text == 0 || text == -1) return "error " + decimal(code);
-    return FromC(text);
+    target native {
+        text := extern.strerror(code -> i32);
+        if ((text -> int) != 0) return FromC(text -> int);
+    }
+    return "error " + decimal(code);
 }
 
 // LastError describes errno after a failed C call.

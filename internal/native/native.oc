@@ -180,17 +180,3 @@ target windows {
     export extern void GetSystemTimePreciseAsFileTime(*Filetime time);
     export extern i32 CompareStringOrdinal(buffer<const u16> a, i32 aLength, buffer<const u16> b, i32 bLength, i32 ignoreCase);
 }
-
-// errno's address and strerror's result as addresses, or -1 where the
-// target has neither.
-
-func ErrnoLocation() int {
-    target linux { return extern.__errno_location() -> int; }
-    target macos { return extern.__error() -> int; }
-    target windows { return extern._errno() -> int; }
-    return -1;
-}
-func Strerror(a0 int) int {
-    target native { return extern.strerror(a0 -> i32) -> int; }
-    return -1;
-}
