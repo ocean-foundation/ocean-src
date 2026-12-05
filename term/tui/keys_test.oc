@@ -1,0 +1,179 @@
+package tui;
+
+import "testing";
+import "term";
+
+func decodeAll(input string, end bool) mixed []Msg {
+    program: Program;
+    decoder := keyDecoder{pending: input -> []i8};
+    decoder.dispatch(&program, end);
+    messages := mixed []Msg{};
+    for (;;) {
+        message, ok := program.pop();
+        if (!ok) break;
+        messages.append(message);
+    }
+    return messages;
+}
+
+func TestBracketedPaste(t *testing.T) {
+    messages := decodeAll("a\x1b[200~line 1\nq\x1b[A\x1b[201~b", false);
+    if (len(messages) != 3) t.Fatalf("expected 3 messages, got {}", len(messages));
+    if (messages[0] != KeyMsg{"rune", "a", false}) t.Fatal("key before paste");
+    if (messages[1] != PasteMsg{"line 1\nq\x1b[A"}) t.Fatal("paste text must be delivered verbatim");
+    if (messages[2] != KeyMsg{"rune", "b", false}) t.Fatal("key after paste");
+}
+
+func TestSplitPaste(t *testing.T) {
+    // Every read boundary, including inside both markers, yields one paste.
+    input := "\x1b[200~hello\x1b[201~x" -> []i8;
+    for (split := 1; split < len(input); split++) {
+        program: Program;
+        decoder := keyDecoder{pending: input[:split]};
+        decoder.dispatch(&program, false);
+        for (i := split; i < len(input); i++) decoder.pending.append(input[i]);
+        decoder.dispatch(&program, false);
+        message, ok := program.pop();
+        if (!ok || message != PasteMsg{"hello"}) t.Fatalf("split paste at {}", split);
+        message, ok = program.pop();
+        if (!ok || message != KeyMsg{"rune", "x", false}) t.Fatalf("key after split paste at {}", split);
+        _, ok = program.pop();
+        if (ok) t.Fatalf("extra message at {}", split);
+    }
+}
+
+func TestPasteOpenerSurvivesIdlePolls(t *testing.T) {
+    // The read loop may dispatch many times before the rest of the opener
+    // arrives; the partial opener must not time out into keys.
+    for (cut := 1; cut < 5; cut++) {
+        input := "\x1b[200~q\x1b[201~" -> []i8;
+        program: Program;
+        decoder := keyDecoder{pending: input[:cut + 1]};
+        for (poll := 0; poll < 20; poll++) decoder.dispatch(&program, false);
+        for (i := cut + 1; i < len(input); i++) decoder.pending.append(input[i]);
+        decoder.dispatch(&program, false);
+        message, ok := program.pop();
+        if (!ok || message != PasteMsg{"q"}) t.Fatalf("paste opener cut after {} bytes", cut + 1);
+        _, ok = program.pop();
+        if (ok) t.Fatalf("extra message after a cut at {}", cut + 1);
+    }
+    // A lone Escape still times out.
+    program: Program;
+    decoder := keyDecoder{pending: "\x1b" -> []i8};
+    for (poll := 0; poll < 20; poll++) decoder.dispatch(&program, false);
+    message, ok := program.pop();
+    if (!ok || message != KeyMsg{"esc", "", false}) t.Fatal("lone Escape");
+}
+
+func TestUnterminatedPasteAtEnd(t *testing.T) {
+    messages := decodeAll("\x1b[200~partial", true);
+    if (len(messages) != 1 || messages[0] != PasteMsg{"partial"}) t.Fatal("input ending inside a paste");
+}
+
+func TestFocusReports(t *testing.T) {
+    messages := decodeAll("\x1b[I\x1b[O", false);
+    if (len(messages) != 2 || messages[0] != FocusMsg{true} || messages[1] != FocusMsg{false}) t.Fatal("focus reports");
+}
+
+struct keyCase { input string; expected KeyMsg; }
+
+func TestModifiedKeys(t *testing.T) {
+    cases := []keyCase{
+        {"\x1b[1;5A", KeyMsg{"ctrl+up", "", false}},
+        {"\x1b[1;2D", KeyMsg{"shift+left", "", false}},
+        {"\x1b[1;3C", KeyMsg{"right", "", true}},
+        {"\x1b[1;6H", KeyMsg{"ctrl+shift+home", "", false}},
+        {"\x1b[3;5~", KeyMsg{"ctrl+delete", "", false}},
+        {"\x1b[15;2~", KeyMsg{"shift+f5", "", false}},
+        {"\x1b[1;5P", KeyMsg{"ctrl+f1", "", false}},
+        {"\x1b[97;5u", KeyMsg{"ctrl+a", "", false}},
+        {"\x1b[105;5u", KeyMsg{"ctrl+i", "", false}},
+        {"\x1b[97;6u", KeyMsg{"ctrl+shift+a", "", false}},
+        {"\x1b[97;3u", KeyMsg{"rune", "a", true}},
+        {"\x1b[233u", KeyMsg{"rune", "é", false}},
+        {"\x1b[27u", KeyMsg{"esc", "", false}},
+        {"\x1b[13;5u", KeyMsg{"ctrl+enter", "", false}},
+        {"\x1b[9;2u", KeyMsg{"shift+tab", "", false}},
+        {"\x1b[9;5u", KeyMsg{"ctrl+tab", "", false}},
+        {"\x1b[127;3u", KeyMsg{"backspace", "", true}},
+        {"\x1b[32;5u", KeyMsg{"ctrl+space", "", false}},
+        {"\x1b[97:65;5u", KeyMsg{"ctrl+a", "", false}},
+        {"\x1b[97;9u", KeyMsg{"super+a", "", false}},
+        {"\x1b[57414u", KeyMsg{"enter", "", false}},
+        {"\x1b[1;2Z", KeyMsg{"shift+tab", "", false}},
+        {"\x1b[57417u", KeyMsg{"left", "", false}},
+        {"\x1b[57424;5u", KeyMsg{"ctrl+end", "", false}},
+        {"\x1b[57426u", KeyMsg{"delete", "", false}},
+        {"\x1b[57400u", KeyMsg{"rune", "1", false}},
+        {"\x1b[57413u", KeyMsg{"rune", "+", false}},
+        {"\x1b[97;4u", KeyMsg{"rune", "A", true}},
+        {"\x1b[49:33;4u", KeyMsg{"rune", "!", true}},
+        {"\x1b[49;4u", KeyMsg{"shift+rune", "1", true}},
+        {"\x1b[13~", KeyMsg{"f3", "", false}},
+        {"\x1b[13;5~", KeyMsg{"ctrl+f3", "", false}},
+    };
+    for (_, test := range cases) {
+        messages := decodeAll(test.input, false);
+        if (len(messages) != 1 || messages[0] != test.expected) t.Errorf("decoding {}", test.input[1:]);
+    }
+    unknown := []string{"\x1b[57358u", "\x1b[57427u", "\x1b[1;5X", "\x1b[99999999999;5u"};
+    for (_, input := range unknown) {
+        messages := decodeAll(input, false);
+        if (len(messages) != 1 || messages[0] != KeyMsg{"unknown", "", false}) t.Errorf("expected unknown for {}", input[1:]);
+    }
+}
+
+func TestEmojiWidths(t *testing.T) {
+    size := term.Size{Width: 9, Height: 1};
+    // Family ZWJ sequence, thumbs-up with a skin tone, and a flag are each two
+    // columns, so all three fit in eight columns before the reserved column.
+    view := "👨‍👩‍👧👍🏽🇺🇸ab";
+    text, rows := frame(view, size);
+    if (text != "👨‍👩‍👧👍🏽🇺🇸ab\x1b[0m" || rows != 0) t.Fatalf("emoji sequences: {}", text);
+    clipped, ignored := frame("⌚⌚⌚⌚⌚", term.Size{Width: 9, Height: 1});
+    if (clipped != "⌚⌚⌚⌚\x1b[0m") t.Fatal("emoji-presentation symbols are two columns");
+    joiners, ignored2 := frame("a​b́c", term.Size{Width: 4, Height: 1});
+    if (joiners != "a​b́c\x1b[0m") t.Fatal("zero-width scalars");
+}
+
+func TestWidthEdgeCases(t *testing.T) {
+    // Legacy-computing symbols such as U+1FB00 are one column wide.
+    sextants, ignored := frame("🬀🬀🬀🬀", term.Size{Width: 5, Height: 1});
+    if (sextants != "🬀🬀🬀🬀\x1b[0m") t.Fatal("legacy-computing symbols are narrow");
+    // ZWJ only joins emoji; joined letters still take a column each.
+    letters, ignored2 := frame("a\u200db\u200dc\u200dd\u200de", term.Size{Width: 4, Height: 1});
+    if (letters != "a\u200db\u200dc\u200d\x1b[0m") t.Fatalf("ZWJ between letters: {}", letters);
+    // A skin-tone modifier on its own is a wide character.
+    tone, ignored3 := frame("🏽🏽🏽", term.Size{Width: 5, Height: 1});
+    if (tone != "🏽🏽\x1b[0m") t.Fatal("standalone skin-tone modifier");
+    // Regional indicators separated by a tab do not pair.
+    flags, ignored4 := frame("🇺\t🇸", term.Size{Width: 9, Height: 1});
+    if (flags != "🇺      \x1b[0m") t.Fatalf("tab between regional indicators: {}", flags);
+
+    // Arrows used by RGI sequences such as 🙂‍↔️ join like other emoji.
+    shake, ignored5 := frame("🙂‍↔️x", term.Size{Width: 4, Height: 1});
+    if (shake != "🙂‍↔️x\x1b[0m") t.Fatalf("emoji join with an arrow: {}", shake);
+    // A modifier widens a narrow base such as ✌ to two columns.
+    peace, ignored6 := frame("✌🏻✌🏻", term.Size{Width: 3, Height: 1});
+    if (peace != "✌🏻\x1b[0m") t.Fatalf("narrow modifier base: {}", peace);
+    // ⛽ is not a modifier base, so the modifier is drawn on its own.
+    fuel, ignored7 := frame("⛽🏻", term.Size{Width: 3, Height: 1});
+    if (fuel != "⛽\x1b[0m") t.Fatalf("modifier after a non-base: {}", fuel);
+    thumbs, ignored8 := frame("👍🏽👍🏽", term.Size{Width: 5, Height: 1});
+    if (thumbs != "👍🏽👍🏽\x1b[0m") t.Fatal("wide modifier base");
+    // Enclosed alphanumerics such as U+1F100 are not pictographic, so a ZWJ
+    // between them joins nothing.
+    digits, ignored9 := frame("🄀\u200d🄀\u200d🄀\u200d🄀", term.Size{Width: 3, Height: 1});
+    if (digits != "🄀\u200d🄀\u200d\x1b[0m") t.Fatalf("ZWJ between non-pictographic symbols: {}", digits);
+    // A ZWJ after a flag does not absorb the next emoji.
+    flagJoin, ignored10 := frame("🇺🇸\u200d🙂ab", term.Size{Width: 5, Height: 1});
+    if (flagJoin != "🇺🇸\u200d🙂\x1b[0m") t.Fatalf("ZWJ after a flag: {}", flagJoin);
+    // A ZWJ sequence that starts with a narrow emoji is still two columns.
+    hearts, ignored11 := frame("❤️‍🔥❤️‍🔥", term.Size{Width: 3, Height: 1});
+    if (hearts != "❤️‍🔥\x1b[0m") t.Fatalf("narrow-start ZWJ sequence: {}", hearts);
+    fits, ignored12 := frame("❤️‍🔥❤️‍🔥", term.Size{Width: 5, Height: 1});
+    if (fits != "❤️‍🔥❤️‍🔥\x1b[0m") t.Fatal("two joined sequences in four columns");
+    // Sequences that start wide stay two columns.
+    family, ignored13 := frame("👨‍👩‍👧👨‍👩‍👧", term.Size{Width: 5, Height: 1});
+    if (family != "👨‍👩‍👧👨‍👩‍👧\x1b[0m") t.Fatal("wide joined sequences stay two columns");
+}

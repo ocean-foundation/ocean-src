@@ -50,6 +50,7 @@ func TestSplit(t *testing.T) {
 
 func TestTransform(t *testing.T) {
     if (strings.Repeat("ab", 3) != "ababab" || strings.Repeat("x", 0) != "") t.Error("Repeat");
+    if (strings.Repeat("", 9223372036854775807) != "") t.Error("Repeat of empty text");
     if (strings.ReplaceAll("a.b.c", ".", "::") != "a::b::c") t.Error("ReplaceAll");
     if (strings.Replace("aaaa", "a", "b", 2) != "bbaa") t.Error("Replace limit");
     if (strings.Replace("ab", "", "-", -1) != "-a-b-") t.Error("Replace empty old");
@@ -76,4 +77,86 @@ func TestBuilder(t *testing.T) {
     if (builder.String() != "x=") t.Error("Truncate");
     builder.Reset();
     if (builder.Len() != 0 || builder.String() != "") t.Error("Reset");
+}
+
+func TestRepeatOverflow(t *testing.T) {
+    message := "";
+    func() {
+        defer func() {
+            value := recover();
+            if (value != null) message = value.(string);
+        }();
+        strings.Repeat("ab", 4611686018427387904);
+    }();
+    if (message != "strings: Repeat output length overflow") t.Errorf("Repeat overflow recovered '{}'", message);
+}
+
+func naiveIndex(text string, needle string, from int) int {
+    for (i := from; i + len(needle) <= len(text); i++) {
+        if (text[i:i + len(needle)] == needle) return i;
+    }
+    return -1;
+}
+
+func naiveCount(text string, needle string) int {
+    count := 0;
+    for (i := naiveIndex(text, needle, 0); i >= 0; i = naiveIndex(text, needle, i + len(needle))) count++;
+    return count;
+}
+
+func TestSearchMatchesReference(t *testing.T) {
+    seed := 7;
+    for (round := 0; round < 400; round++) {
+        text := "";
+        size := round % 60;
+        for (i := 0; i < size; i++) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            text += seed % 3 == 0 ? "b" : "a";
+        }
+        needle := "";
+        for (i := 0; i < 1 + round % 5; i++) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            needle += seed % 4 == 0 ? "b" : "a";
+        }
+        if (strings.Index(text, needle) != naiveIndex(text, needle, 0)) t.Fatalf("Index({}, {})", text, needle);
+        if (strings.Count(text, needle) != naiveCount(text, needle)) t.Fatalf("Count({}, {})", text, needle);
+        if (strings.Join(strings.Split(text, needle), needle) != text) t.Fatalf("Split({}, {})", text, needle);
+        if (len(strings.Split(text, needle)) != naiveCount(text, needle) + 1) t.Fatalf("Split count({}, {})", text, needle);
+    }
+}
+
+func TestSearchRepetitiveInput(t *testing.T) {
+    // Matching first and last bytes with a mismatch inside forces the rolling-hash path.
+    half := strings.Repeat("a", 40);
+    needle := half + "b" + half;
+    text := strings.Repeat("a", 5000) + needle + "a";
+    if (strings.Index(text, needle) != 5000) t.Errorf("Index = {}", strings.Index(text, needle));
+    if (strings.Index(strings.Repeat("a", 5000), needle) != -1) t.Error("Index found a missing needle");
+    if (strings.Count(text + needle, needle) != 2) t.Error("Count on repetitive input");
+    parts := strings.Split(text, needle);
+    if (len(parts) != 2 || len(parts[0]) != 5000 || parts[1] != "a") t.Error("Split on repetitive input");
+    if (!equalLists(strings.SplitN("a,b,c,d", ",", 2), []string{"a", "b,c,d"})) t.Error("SplitN limit");
+    if (!equalLists(strings.SplitN("a,b", ",", 1), []string{"a,b"})) t.Error("SplitN limit one");
+}
+
+func TestReplaceMatchesReference(t *testing.T) {
+    if (strings.Replace("abc", "x", "y", -1) != "abc") t.Error("Replace without a match");
+    if (strings.Replace("abc", "b", "y", 0) != "abc") t.Error("Replace with zero limit");
+    if (strings.ReplaceAll("aaa", "aa", "b") != "ba") t.Error("Replace overlapping");
+    if (strings.ReplaceAll("xabcx", "x", "") != "abc") t.Error("Replace at both ends");
+    seed := 11;
+    for (round := 0; round < 200; round++) {
+        text := "";
+        for (i := 0; i < round % 40; i++) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            text += seed % 3 == 0 ? "b" : "a";
+        }
+        old := round % 2 == 0 ? "ab" : "a";
+        limit := round % 4 - 1;
+        // Reference: rebuild from Split pieces, joining at most limit of them with the replacement.
+        parts := strings.Split(text, old);
+        expected := parts[0];
+        for (i := 1; i < len(parts); i++) expected += (limit < 0 || i <= limit ? "<>" : old) + parts[i];
+        if (strings.Replace(text, old, "<>", limit) != expected) t.Fatalf("Replace({}, {}, {})", text, old, limit);
+    }
 }

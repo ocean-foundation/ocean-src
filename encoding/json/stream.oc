@@ -1,0 +1,134 @@
+package json;
+
+// Writer is anything an Encoder can write to, such as an os.File.
+interface Writer { Write(text string) Result<int>; }
+
+// Reader is anything a Decoder can read from, such as an os.File. An empty
+// successful chunk means end of input.
+interface Reader { Readchunk(count int) Result<[]i8>; }
+
+// EndOfInput is the error Decode returns when only whitespace remains.
+EndOfInput: string = "json: end of input";
+
+// Encoder writes a stream of JSON documents, one per line.
+struct Encoder { out Writer; prefix string; indent string; }
+
+func NewEncoder(out Writer) Encoder { e: Encoder; e.out = out; return e; }
+
+// SetIndent makes later Encode calls format like MarshalIndent. Empty strings
+// restore compact output.
+func (e *Encoder) SetIndent(prefix string, indent string) { e.prefix = prefix; e.indent = indent; }
+
+// Encode marshals value and writes it followed by a newline.
+func (e *Encoder) Encode(value any) Result<bool> {
+    encoded := e.prefix == "" && e.indent == "" ? Marshal(value) : MarshalIndent(value, e.prefix, e.indent);
+    if (encoded.hasError()) return Result<bool>.error(encoded.error());
+    text := encoded.unwrap() + "\n";
+    written := e.out.Write(text);
+    if (written.hasError()) return Result<bool>.error(written.error());
+    if (written.unwrap() != len(text)) return Result<bool>.error("json: short write");
+    return Result<bool>.value(true);
+}
+
+// Decoder reads a stream of JSON documents separated by optional whitespace,
+// such as newline-delimited JSON. It reads its source in chunks and buffers
+// only the document being decoded.
+struct Decoder { in Reader; buffer []i8; pos int; eof bool; failure string; reported bool; }
+
+func NewDecoder(in Reader) Decoder { d: Decoder; d.in = in; return d; }
+
+// fill reads one more chunk; it returns false at end of input or on an error,
+// which is kept for the next Decode.
+func (d *Decoder) fill() bool {
+    if (d.eof || d.failure != "") return false;
+    read := d.in.Readchunk(4096);
+    if (read.hasError()) { d.failure = read.error(); return false; }
+    chunk := read.unwrap();
+    if (len(chunk) == 0) { d.eof = true; return false; }
+    d.buffer.append(chunk...);
+    return true;
+}
+
+func blank(c i8) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+func delimiter(c i8) bool {
+    return blank(c) || c == ',' || c == ':' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"';
+}
+
+// skip moves past whitespace and reports whether a byte is available.
+func (d *Decoder) skip() bool {
+    for (;;) {
+        for (d.pos < len(d.buffer) && blank(d.buffer[d.pos])) d.pos++;
+        if (d.pos < len(d.buffer)) return true;
+        // Everything read so far is consumed whitespace; drop it before reading more.
+        d.buffer = {};
+        d.pos = 0;
+        if (!d.fill()) return false;
+    }
+    return false;
+}
+
+// More reports whether another document follows. A read error also returns
+// true until a Decode has reported it.
+func (d *Decoder) More() bool { return d.skip() || (d.failure != "" && !d.reported); }
+
+// fail reports the pending read error; later calls repeat it, but More then
+// returns false so a reading loop ends.
+func (d *Decoder) fail() Result<any> { d.reported = true; return Result<any>.error(d.failure); }
+
+// Decode reads the next document and decodes it like Unmarshal. It returns
+// the EndOfInput error when the stream holds no more documents.
+func (d *Decoder) Decode() Result<any> {
+    // Drop consumed documents; no buffer indices are held at this point.
+    if (d.pos > 65536) { d.buffer = d.buffer[d.pos:]; d.pos = 0; }
+    if (!d.skip()) {
+        if (d.failure != "") return d.fail();
+        return Result<any>.error(EndOfInput);
+    }
+    start := d.pos;
+    first := d.buffer[start];
+    end := -1;
+    i := start;
+    if (first == '{' || first == '[' || first == '"') {
+        depth := 0;
+        inString := false;
+        escaped := false;
+        for (end < 0) {
+            if (i == len(d.buffer)) {
+                if (!d.fill()) {
+                    // Consume the unfinished document so the next call ends the stream.
+                    d.pos = len(d.buffer);
+                    if (d.failure != "") return d.fail();
+                    return Result<any>.error("json: unexpected end of input");
+                }
+                continue;
+            }
+            c := d.buffer[i];
+            i++;
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') { inString = false; if (depth == 0) end = i; }
+                continue;
+            }
+            if (c == '"') inString = true;
+            else if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') { depth--; if (depth == 0) end = i; }
+        }
+    } else {
+        for (end < 0) {
+            if (i == len(d.buffer)) {
+                if (!d.fill()) {
+                    if (d.failure != "") { d.pos = len(d.buffer); return d.fail(); }
+                    end = i;
+                }
+                continue;
+            }
+            if (delimiter(d.buffer[i])) end = i;
+            else i++;
+        }
+        // Consume a stray delimiter so a bad stream cannot stall the decoder.
+        if (end == start) end = start + 1;
+    }
+    d.pos = end;
+    return Unmarshal(d.buffer[start:end] -> string);
+}

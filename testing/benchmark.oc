@@ -1,0 +1,120 @@
+package testing;
+import "io";
+import "time";
+
+// B is passed to a benchmark function, which runs the code it measures b.N
+// times. The runner calls the function with growing N until it runs for the
+// target duration. Only time between StartTimer and StopTimer is measured; the
+// timer is running when the function starts.
+struct B {
+    N int;
+    started int;
+    elapsed int;
+    timing bool;
+    bytes int;
+}
+
+// BenchmarkResult describes the final round of a benchmark: N iterations
+// took T nanoseconds, processing Bytes bytes per iteration (from SetBytes).
+struct BenchmarkResult { N int; T int; Bytes int; }
+
+// DefaultBenchmarkTime is how long Benchmark and T.Benchmark aim to run each
+// benchmark, in nanoseconds.
+DefaultBenchmarkTime: int = time.Second;
+
+func (b *B) StartTimer() {
+    if (!b.timing) { b.started = time.Monotonic(); b.timing = true; }
+}
+func (b *B) StopTimer() {
+    if (b.timing) { b.elapsed += time.Monotonic() - b.started; b.timing = false; }
+}
+// ResetTimer discards the time measured so far, such as expensive setup,
+// without changing whether the timer is running.
+func (b *B) ResetTimer() {
+    if (b.timing) b.started = time.Monotonic();
+    b.elapsed = 0;
+}
+// Elapsed returns the measured time so far, in nanoseconds.
+func (b *B) Elapsed() int {
+    if (b.timing) return b.elapsed + time.Monotonic() - b.started;
+    return b.elapsed;
+}
+// SetBytes records how many bytes one iteration processes, for MB/s.
+func (b *B) SetBytes(n int) { b.bytes = n; }
+
+func (b *B) round(f func(*B), n int) {
+    b.N = n; b.elapsed = 0; b.timing = false;
+    b.StartTimer();
+    f(b);
+    b.StopTimer();
+}
+
+// NsPerOp returns the average nanoseconds per iteration.
+func (r BenchmarkResult) NsPerOp() int { return r.N <= 0 ? 0 : r.T / r.N; }
+
+// MBPerSec returns the throughput in megabytes (10^6 bytes) per second, or 0
+// when SetBytes was not called.
+func (r BenchmarkResult) MBPerSec() float {
+    if (r.Bytes <= 0 || r.T <= 0) return 0.0;
+    return ((r.Bytes -> float) * (r.N -> float) / 1000000.0) / ((r.T -> float) / 1000000000.0);
+}
+
+// String formats the result as iterations, ns/op, and MB/s when known.
+func (r BenchmarkResult) String() string {
+    text := pad(io.Sprint(r.N), 10) + "  " + pad(perOp(r), 12) + " ns/op";
+    if (r.Bytes > 0) text += "  " + pad(fixed2(r.MBPerSec()), 10) + " MB/s";
+    return text;
+}
+
+func perOp(r BenchmarkResult) string {
+    if (r.N <= 0) return "0";
+    if (r.T / r.N >= 100) return io.Sprint(r.T / r.N);
+    return fixed2((r.T -> float) / (r.N -> float));
+}
+
+func fixed2(value float) string {
+    scaled := (value * 100.0 + 0.5) -> int;
+    cents := io.Sprint(scaled % 100);
+    if (len(cents) < 2) cents = "0" + cents;
+    return io.Sprint(scaled / 100) + "." + cents;
+}
+
+func pad(text string, width int) string {
+    for (len(text) < width) text = " " + text;
+    return text;
+}
+
+// Benchmark runs f until it has run for DefaultBenchmarkTime and returns the
+// final round's result. It can be called from a test or from any program.
+func Benchmark(f func(*B)) BenchmarkResult { return BenchmarkFor(DefaultBenchmarkTime, f); }
+
+// BenchmarkFor is Benchmark with a target duration in nanoseconds. A target of
+// zero or less runs a single iteration.
+func BenchmarkFor(target int, f func(*B)) BenchmarkResult {
+    b: B;
+    n := 1;
+    b.round(f, n);
+    for (target > 0 && b.elapsed < target && n < 1000000000) {
+        previous := n;
+        // Predict the iterations needed, overshoot by 20%, and grow at least
+        // by one but at most a hundredfold per round.
+        if (b.elapsed <= 0) n = previous * 100;
+        else {
+            predicted := (target -> float) * (previous -> float) / (b.elapsed -> float);
+            n = (predicted * 1.2) > 1000000000.0 ? 1000000000 : (predicted * 1.2) -> int;
+        }
+        if (n > previous * 100) n = previous * 100;
+        if (n <= previous) n = previous + 1;
+        if (n > 1000000000) n = 1000000000;
+        b.round(f, n);
+    }
+    return BenchmarkResult{b.N, b.elapsed, b.bytes};
+}
+
+// Benchmark runs f like testing.Benchmark and logs "name: result" to the
+// test's output. A panic in f fails the test like any other panic.
+func (t *T) Benchmark(name string, f func(*B)) BenchmarkResult {
+    result := Benchmark(f);
+    t.Log(name, ": ", result.String());
+    return result;
+}

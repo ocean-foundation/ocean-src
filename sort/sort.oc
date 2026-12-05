@@ -44,6 +44,39 @@ func Slice<T>(items *[]T, less func(T, T) bool) {
     }
 }
 
+// Unstable sorts items in place by less, like Slice, but without allocating.
+// Equal elements may not keep their original order. It is a heapsort, so it
+// is O(n log n) in every case.
+func Unstable<T>(items *[]T, less func(T, T) bool) {
+    // Each step sifts one root down within [0, end): first every parent from
+    // the bottom up to build a max-heap, then the root after each extraction.
+    // The sift is inlined so less is not passed to a helper on every step.
+    next := len(*items) / 2;
+    end := len(*items);
+    for (end > 1) {
+        root := 0;
+        if (next > 0) {
+            next--;
+            root = next;
+        } else {
+            end--;
+            top := (*items)[0];
+            (*items)[0] = (*items)[end];
+            (*items)[end] = top;
+        }
+        for (;;) {
+            child := 2 * root + 1;
+            if (child >= end) break;
+            if (child + 1 < end && less((*items)[child], (*items)[child + 1])) child++;
+            if (!less((*items)[root], (*items)[child])) break;
+            swap := (*items)[root];
+            (*items)[root] = (*items)[child];
+            (*items)[child] = swap;
+            root = child;
+        }
+    }
+}
+
 // IsSorted reports whether items is already sorted by less.
 func IsSorted<T>(items []T, less func(T, T) bool) bool {
     for (i := 1; i < len(items); i++) { if (less(items[i], items[i - 1])) return false; }
@@ -63,41 +96,55 @@ func Search(n int, found func(int) bool) int {
     return lo;
 }
 
-// linear search function than can be used on unsorted arrays
-// returns the smallest index i for which found(i) is true
-// returns -1 when found is never true
+// LinearSearch returns the smallest index i in [0, n) for which found(i) is
+// true, or -1 when it is never true. Unlike Search, it makes no assumption
+// about order, so it works on unsorted data, in O(n) time.
 func LinearSearch(n int, found func(int) bool) int {
     for (i := 0; i < n; i++) if (found(i)) return i;
     return -1;
 }
 
 func lessInt(a int, b int) bool { return a < b; }
-func lessFloat(a float, b float) bool { return a < b; }
+// NaN orders before every other value, so the order stays total.
+func lessFloat(a float, b float) bool { return a < b || (a != a && b == b); }
 func lessString(a string, b string) bool { return a < b; }
 
 // Ints sorts integers in increasing order.
 func Ints(items *[]int) { Slice<int>(items, lessInt); }
 
-// Floats sorts floats in increasing order. NaNs compare false with
-// everything, so their final positions are unspecified.
+// Floats sorts floats in increasing order, with any NaNs first.
 func Floats(items *[]float) { Slice<float>(items, lessFloat); }
 
 // Strings sorts strings by unsigned byte order.
 func Strings(items *[]string) { Slice<string>(items, lessString); }
 
-// SearchInts returns the index of value in sorted items, or where it would
-// be inserted to keep items sorted.
-func SearchInts(items []int, value int) int {
-    // capture a pointer so the escaping predicate does not copy items
-    p := &items;
-    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
+// SearchSlice returns the index of the first element of items, sorted by
+// less, that is not less than value: the position of value if present, or
+// where it would be inserted to keep items sorted.
+func SearchSlice<T>(items []T, value T, less func(T, T) bool) int {
+    return searchIn<T>(&items, value, less);
 }
 
-// SearchStrings is SearchInts for sorted strings.
-func SearchStrings(items []string, value string) int {
-    p := &items;
-    return Search(len(items), func(i int) bool { return (*p)[i] >= value; });
+// searchIn is SearchSlice through a pointer, so callers do not copy items again.
+func searchIn<T>(items *[]T, value T, less func(T, T) bool) int {
+    lo := 0;
+    hi := len(*items);
+    for (lo < hi) {
+        mid := lo + (hi - lo) / 2;
+        if (less((*items)[mid], value)) lo = mid + 1; else hi = mid;
+    }
+    return lo;
 }
+
+// SearchInts returns the index of value in sorted items, or where it would
+// be inserted to keep items sorted.
+func SearchInts(items []int, value int) int { return searchIn<int>(&items, value, lessInt); }
+
+// SearchFloats is SearchInts for floats sorted by Floats, with NaNs first.
+func SearchFloats(items []float, value float) int { return searchIn<float>(&items, value, lessFloat); }
+
+// SearchStrings is SearchInts for sorted strings.
+func SearchStrings(items []string, value string) int { return searchIn<string>(&items, value, lessString); }
 
 // Reverse reverses items in place.
 func Reverse<T>(items *[]T) {
