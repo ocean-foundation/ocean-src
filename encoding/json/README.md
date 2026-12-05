@@ -27,6 +27,39 @@ age := object["Age"].(json.Number).Int64().unwrap();
   `[]` and `{}`, and a colon is followed by one space.
   `MarshalIndent(value any, prefix, indent string) Result<string>` is `Marshal`
   followed by `Indent`.
+
+## Streams
+
+`NewEncoder(out Writer) Encoder` and `NewDecoder(in Reader) Decoder` work with
+any value that has `Write(text string) Result<int>` or `Readchunk(count int)
+Result<[]i8>`, including `os.File`.
+
+- `(*Encoder).Encode(value any) Result<bool>` marshals a value and writes it
+  followed by a newline. `SetIndent(prefix, indent)` switches later documents
+  to `MarshalIndent` formatting; empty strings switch back. A short write is
+  an error.
+- `(*Decoder).Decode() Result<any>` reads the next document and decodes it like
+  `Unmarshal`. Documents may be separated by any whitespace, as in
+  newline-delimited JSON. When only whitespace remains it returns an error equal
+  to `json.EndOfInput`. A document cut off by the end of input is an error, and
+  read errors are returned as-is.
+- `(*Decoder).More() bool` reports whether another document follows (or a read
+  error is pending), so `for (decoder.More()) { … decoder.Decode() … }` reads a
+  whole stream.
+
+The decoder reads 4096-byte chunks and keeps only the current document and
+unread input in memory. After an invalid document it continues with the next
+one, so a caller can report bad records and keep going.
+
+```ocean
+input := os.Open("events.ndjson", os.FileMode.Read).unwrap();
+decoder := json.NewDecoder(input);
+for (decoder.More()) {
+    event := decoder.Decode().unwrap().(map[string]any);
+    io.Println(event["type"]);
+}
+input.Close();
+```
 - `Marshaler { MarshalJSON() Result<string> }` lets a type encode itself.
   Marshal calls it wherever such a value appears (top level, struct field, map
   value, or array element), returns its error unchanged, and rejects output
@@ -61,8 +94,10 @@ value rather than assigning through a pointer. Numbers always use Number rather
 than float64. Struct encoding includes exported fields (names starting with an uppercase
 letter) under their exact names, in declaration order; unexported fields are
 omitted. Struct tags are not implemented; use Marshaler to rename fields.
-Fixed arrays, pointers, concrete maps such as `map[string]int`, streaming
-encoders/decoders, and struct decoding are not implemented.
+Fixed arrays, pointers, and concrete maps such as `map[string]int` are not
+encoded, and there is no automatic decoding into structs: implement
+`Unmarshaler` and use `UnmarshalTo` instead. These need reflection support
+from the compiler.
 
 Requires the compiler's interface-array mutation, enum tuple boxing, and boxed
 array ownership fixes. Run `ocean test encoding/json` with the matching compiler

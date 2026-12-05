@@ -1,0 +1,98 @@
+package json;
+import "testing";
+import "os";
+
+struct sink { text string; }
+func (s *sink) Write(text string) Result<int> { s.text += text; return Result<int>.value(len(text)); }
+
+struct shortSink {}
+func (s *shortSink) Write(text string) Result<int> { return Result<int>.value(1); }
+
+// chunks hands out its text a few bytes at a time to exercise every boundary.
+struct chunks { text string; pos int; size int; failAt int; }
+func (c *chunks) Readchunk(count int) Result<[]i8> {
+    if (c.failAt >= 0 && c.pos >= c.failAt) return Result<[]i8>.error("read failed");
+    n := c.size; if (n > count) n = count;
+    if (c.pos + n > len(c.text)) n = len(c.text) - c.pos;
+    bytes := c.text[c.pos:c.pos + n] -> []i8;
+    c.pos += n;
+    return Result<[]i8>.value(bytes);
+}
+
+func TestEncoder(t *testing.T) {
+    out: sink;
+    encoder := NewEncoder(&out);
+    encoder.Encode(person{"Ada", 36}).unwrap();
+    encoder.Encode([]int{1, 2}).unwrap();
+    encoder.SetIndent("", " ");
+    encoder.Encode(map[string]any{"k": true}).unwrap();
+    if (out.text != "{\"Name\":\"Ada\",\"Age\":36}\n[1,2]\n{\n \"k\": true\n}\n") t.Fatalf("encoder output: {}", out.text);
+    if (!encoder.Encode(broken{}).hasError()) t.Fatal("encode error");
+    short: shortSink;
+    shortEncoder := NewEncoder(&short);
+    if (!shortEncoder.Encode(1).hasError()) t.Fatal("short write");
+}
+
+func TestDecoderStream(t *testing.T) {
+    stream := " {\"a\": [1, \"]}\\\"\"]}\n[]\n\"s\" 12 -3.5e1 true null\n{\"b\":{}}  ";
+    for (size := 1; size <= 8; size++) {
+        source := chunks{stream, 0, size, -1};
+        decoder := NewDecoder(&source);
+        expected := []string{"{\"a\":[1,\"]}\\\"\"]}", "[]", "\"s\"", "12", "-3.5e1", "true", "null", "{\"b\":{}}"};
+        for (_, want := range expected) {
+            if (!decoder.More()) t.Fatalf("More ended early at chunk size {}", size);
+            value := decoder.Decode();
+            if (value.hasError()) t.Fatalf("chunk size {}: {}", size, value.error());
+            if (Marshal(value.unwrap()).unwrap() != want) t.Fatalf("chunk size {}: wanted {}, got {}", size, want, Marshal(value.unwrap()).unwrap());
+        }
+        if (decoder.More()) t.Fatal("More after the last document");
+        end := decoder.Decode();
+        if (!end.hasError() || end.error() != EndOfInput) t.Fatal("EndOfInput");
+    }
+}
+
+func TestDecoderErrors(t *testing.T) {
+    truncated := chunks{"[1, 2", 0, 2, -1};
+    d1 := NewDecoder(&truncated);
+    if (d1.Decode().error() != "json: unexpected end of input") t.Fatal("truncated document");
+    bad := chunks{"1,2 [1,] 3", 0, 4, -1};
+    d2 := NewDecoder(&bad);
+    if (d2.Decode().unwrap().(Number).Text != "1") t.Fatal("first value");
+    if (!d2.Decode().hasError()) t.Fatal("stray comma");
+    if (d2.Decode().unwrap().(Number).Text != "2") t.Fatal("decoder resumes after a bad byte");
+    if (!d2.Decode().hasError()) t.Fatal("invalid array");
+    if (d2.Decode().unwrap().(Number).Text != "3") t.Fatal("decoder resumes after an invalid document");
+    failing := chunks{"[1][2]", 0, 3, 3};
+    d3 := NewDecoder(&failing);
+    if (d3.Decode().hasError()) t.Fatal("document before the read error");
+    if (!d3.More() || d3.Decode().error() != "read failed") t.Fatal("read error is reported");
+}
+
+func TestDecoderLargeStream(t *testing.T) {
+    text := "";
+    for (i := 0; i < 3000; i++) text += "{\"index\":" + itoaTest(i) + ",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n";
+    source := chunks{text, 0, 4096, -1};
+    decoder := NewDecoder(&source);
+    count := 0;
+    for (decoder.More()) {
+        object := decoder.Decode().unwrap().(map[string]any);
+        if (object["index"].(Number).Int64().unwrap() != count) t.Fatalf("document {} out of order", count);
+        count++;
+    }
+    if (count != 3000 || len(decoder.buffer) > 200000) t.Fatalf("decoded {} documents, buffer {}", count, len(decoder.buffer));
+}
+
+func TestFileStream(t *testing.T) {
+    path := os.CreateTemp("ocean-json-").unwrap();
+    defer os.Remove(path);
+    writer := os.Open(path, os.FileMode.Write).unwrap();
+    encoder := NewEncoder(writer);
+    encoder.Encode(person{"Lin", 9}).unwrap();
+    encoder.Encode("done").unwrap();
+    writer.Close();
+    reader := os.Open(path, os.FileMode.Read).unwrap();
+    defer reader.Close();
+    decoder := NewDecoder(reader);
+    first := decoder.Decode().unwrap().(map[string]any);
+    if (first["Name"].(string) != "Lin" || decoder.Decode().unwrap().(string) != "done" || decoder.More()) t.Fatal("file round trip");
+}
