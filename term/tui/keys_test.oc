@@ -42,6 +42,29 @@ func TestSplitPaste(t *testing.T) {
     }
 }
 
+func TestPasteOpenerSurvivesIdlePolls(t *testing.T) {
+    // The read loop may dispatch many times before the rest of the opener
+    // arrives; the partial opener must not time out into keys.
+    for (cut := 1; cut < 5; cut++) {
+        input := "\x1b[200~q\x1b[201~" -> []i8;
+        program: Program;
+        decoder := keyDecoder{pending: input[:cut + 1]};
+        for (poll := 0; poll < 20; poll++) decoder.dispatch(&program, false);
+        for (i := cut + 1; i < len(input); i++) decoder.pending.append(input[i]);
+        decoder.dispatch(&program, false);
+        message, ok := program.pop();
+        if (!ok || message != PasteMsg{"q"}) t.Fatalf("paste opener cut after {} bytes", cut + 1);
+        _, ok = program.pop();
+        if (ok) t.Fatalf("extra message after a cut at {}", cut + 1);
+    }
+    // A lone Escape still times out.
+    program: Program;
+    decoder := keyDecoder{pending: "\x1b" -> []i8};
+    for (poll := 0; poll < 20; poll++) decoder.dispatch(&program, false);
+    message, ok := program.pop();
+    if (!ok || message != KeyMsg{"esc", "", false}) t.Fatal("lone Escape");
+}
+
 func TestUnterminatedPasteAtEnd(t *testing.T) {
     messages := decodeAll("\x1b[200~partial", true);
     if (len(messages) != 1 || messages[0] != PasteMsg{"partial"}) t.Fatal("input ending inside a paste");
@@ -126,4 +149,16 @@ func TestWidthEdgeCases(t *testing.T) {
     // Regional indicators separated by a tab do not pair.
     flags, ignored4 := frame("🇺\t🇸", term.Size{Width: 9, Height: 1});
     if (flags != "🇺      \x1b[0m") t.Fatalf("tab between regional indicators: {}", flags);
+
+    // Arrows used by RGI sequences such as 🙂‍↔️ join like other emoji.
+    shake, ignored5 := frame("🙂‍↔️x", term.Size{Width: 4, Height: 1});
+    if (shake != "🙂‍↔️x\x1b[0m") t.Fatalf("emoji join with an arrow: {}", shake);
+    // A modifier widens a narrow base such as ✌ to two columns.
+    peace, ignored6 := frame("✌🏻✌🏻", term.Size{Width: 3, Height: 1});
+    if (peace != "✌🏻\x1b[0m") t.Fatalf("narrow modifier base: {}", peace);
+    // ⛽ is not a modifier base, so the modifier is drawn on its own.
+    fuel, ignored7 := frame("⛽🏻", term.Size{Width: 3, Height: 1});
+    if (fuel != "⛽\x1b[0m") t.Fatalf("modifier after a non-base: {}", fuel);
+    thumbs, ignored8 := frame("👍🏽👍🏽", term.Size{Width: 5, Height: 1});
+    if (thumbs != "👍🏽👍🏽\x1b[0m") t.Fatal("wide modifier base");
 }

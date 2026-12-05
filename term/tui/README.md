@@ -207,7 +207,10 @@ column to avoid autowrap. Widths are estimated per scalar: combining marks,
 zero-width characters, variation selectors, and skin-tone modifiers take no
 columns; East Asian wide characters and emoji take two. Emoji joined with ZWJ
 and regional-indicator flag pairs count as one two-column character; a ZWJ
-between characters that aren't emoji joins nothing. Other
+joins only Extended_Pictographic characters, so it joins nothing between
+letters. A skin-tone modifier attaches only to an Emoji_Modifier_Base and makes
+a narrow base such as ✌ two columns wide; after any other character it is
+drawn on its own. Other
 grapheme clusters, and terminals that draw emoji differently, may still
 disagree with the estimate.
 

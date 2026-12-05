@@ -223,6 +223,14 @@ func (decoder *keyDecoder) dispatch(program *Program, end bool) {
                     byte := decoder.pending[i];
                     if (byte >= 64 && byte <= 126) { length = i + 1; break; }
                 }
+                // A partial paste opener waits for the rest however long it
+                // takes; other incomplete sequences time out like Escape.
+                opener := "[200~";
+                partialPaste := len(decoder.pending) - 1 < len(opener);
+                for (i := 1; partialPaste && i < len(decoder.pending); i++) {
+                    if (decoder.pending[i] != opener[i - 1]) partialPaste = false;
+                }
+                if (length == 0 && partialPaste && !end) return;
                 if (length == 0 && len(decoder.pending) < 64 && !end && decoder.idle < 6) return;
                 if (length == 0) length = len(decoder.pending);
                 decoder.take(1);
