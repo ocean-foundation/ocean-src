@@ -18,6 +18,8 @@ func TestBenchmarkGrowsToTarget(t *testing.T) {
     result := testing.BenchmarkFor(target, func(b *testing.B) {
         *roundsp += 1;
         for (i := 0; i < b.N; i++) *sinkp += spin(50);
+        // Discard the first round so growth does not depend on scheduling.
+        if (b.N == 1) { b.StopTimer(); b.ResetTimer(); }
     });
     if (rounds < 2 || result.N <= 1) t.Fatalf("expected growing rounds, got {} rounds with N={}", rounds, result.N);
     if (result.T < target) t.Fatalf("final round ran {}ns, below the {}ns target", result.T, target);
@@ -26,15 +28,28 @@ func TestBenchmarkGrowsToTarget(t *testing.T) {
 }
 
 func TestBenchmarkTimerControl(t *testing.T) {
+    // Checks use b.Elapsed against spans measured around the timer calls, so
+    // they hold however the scheduler delays any part of the callback.
+    checks := []int{0, 0, 0};
+    checksp := &checks;
     result := testing.BenchmarkFor(0, func(b *testing.B) {
         time.Sleep(30 * time.Millisecond);
+        resetAt := time.Monotonic();
         b.ResetTimer();
         b.StopTimer();
+        stoppedAt := time.Monotonic();
+        afterStop := b.Elapsed();
         time.Sleep(30 * time.Millisecond);
+        (*checksp)[0] = afterStop;
+        (*checksp)[1] = stoppedAt - resetAt;
+        (*checksp)[2] = b.Elapsed();
         b.StartTimer();
         if (b.N != 1) panic "a zero target should run once";
     });
-    if (result.N != 1 || result.T >= 25 * time.Millisecond) t.Fatalf("setup time was measured: {}ns", result.T);
+    afterStop := checks[0];
+    if (afterStop > checks[1]) t.Fatalf("setup before ResetTimer was measured: {}ns > {}ns", afterStop, checks[1]);
+    if (checks[2] != afterStop) t.Fatal("time passed while the timer was stopped");
+    if (result.N != 1 || result.T < afterStop) t.Fatal("the final round lost measured time");
 }
 
 func TestBenchmarkBytesAndFormat(t *testing.T) {
