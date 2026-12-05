@@ -88,6 +88,23 @@ const env={
   ocean_write(fd,p,n){return n;},
   __cxa_atexit(){return 0;}
 };
+// compiler-rt's 128-bit integer helpers. On wasm32 each takes a pointer for
+// the result, then every 128-bit operand as low and high 64-bit halves.
+const mask128=(1n<<128n)-1n;
+const wide=(lo,hi)=>(BigInt.asUintN(64,hi)<<64n)|BigInt.asUintN(64,lo);
+const signed=v=>BigInt.asIntN(128,v);
+const store=(p,v)=>{const view=new DataView(instance.exports.memory.buffer);v&=mask128;
+  view.setBigUint64(p,v&((1n<<64n)-1n),true);view.setBigUint64(p+8,v>>64n,true);};
+Object.assign(env,{
+  __ashlti3(p,lo,hi,n){store(p,wide(lo,hi)<<BigInt(n));},
+  __lshrti3(p,lo,hi,n){store(p,wide(lo,hi)>>BigInt(n));},
+  __ashrti3(p,lo,hi,n){store(p,signed(wide(lo,hi))>>BigInt(n));},
+  __multi3(p,al,ah,bl,bh){store(p,wide(al,ah)*wide(bl,bh));},
+  __udivti3(p,al,ah,bl,bh){store(p,wide(al,ah)/wide(bl,bh));},
+  __umodti3(p,al,ah,bl,bh){store(p,wide(al,ah)%wide(bl,bh));},
+  __divti3(p,al,ah,bl,bh){store(p,signed(wide(al,ah))/signed(wide(bl,bh)));},
+  __modti3(p,al,ah,bl,bh){store(p,signed(wide(al,ah))%signed(wide(bl,bh)));},
+});
 for(const item of imports)if(!(item.name in env))throw Error('unimplemented test runtime import '+item.name);
 instance=new WebAssembly.Instance(mod,{env});
 const status=instance.exports.main();
