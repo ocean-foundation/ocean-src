@@ -18,19 +18,33 @@ output = command.CombinedOutput().unwrap();
 - `Command(name string, args ...string) Cmd` constructs a command.
 - `LookPath(name string) Result<string>` finds an executable using PATH, or checks
   an explicit path. Implicit relative PATH results are rejected.
-- `Cmd` has `Path`, `Args` (arguments excluding argv[0]), `Dir`, `Env`, and
-  `ExitCode` fields. Empty Dir inherits the working directory. Empty Env inherits
+- `Cmd` has `Path`, `Args` (arguments excluding argv[0]), `Dir`, `Env`,
+  `ExitCode`, `Timeout`, and `Cancel` fields. Empty Dir inherits the working directory. Empty Env inherits
   the environment; a nonempty Env replaces it with `KEY=value` strings.
 - `Run() Result<int>` inherits standard streams and returns the zero exit code on
   success. `Output() Result<string>` captures stdout and inherits stderr.
   `CombinedOutput() Result<string>` captures stdout and stderr in one file,
   preserving their write order.
 
+- `Timeout` (nanoseconds; 0 means none) and `Cancel *Cancellation` bound `Run`
+  and the `Wait` of a process started from the command. When the timeout
+  passes or the cancellation fires, the process is killed and the call returns
+  `exec: command timed out` or `exec: command canceled`; `ExitCode` is -1.
+  `Output` and `CombinedOutput` don't support them yet: with either set they
+  return an error without starting the process (see below).
+- `Cancellation` has `Cancel()` and `Canceled()`. Its zero value works; keep it
+  at a stable address, and call `Cancel` from another thread.
+- `Pipeline(commands ...*Cmd) Result<string>` runs commands in order, feeding
+  each command's standard output to the next one's standard input, and returns
+  the last output. Only the first command may use `SetStdin`. Errors name the
+  failing stage, such as `exec: pipeline command 2: ...`.
 - `SetStdin(text string)` supplies the command's standard input (staged in a
   temporary file, so any size is accepted); otherwise stdin is inherited.
 - `Start() Result<Process>` runs the command in the background with inherited
   stdout/stderr. `Process` has `Pid`, `ExitCode` and `Signal` fields and the
   methods `Wait() Result<int>` (blocks; errors like `Run` on failure; repeatable),
+  `WaitTimeout(timeout int) Result<int>` (like `Wait`, but kills the process
+  if it is still running after `timeout` nanoseconds),
   `Poll() Result<bool>` (non-blocking completion check) and `Kill() Result<bool>`
   (SIGKILL or TerminateProcess). Always `Wait` to release the process. After a
   signal exit `ExitCode` is -1 and `Signal` holds the number (POSIX only).
@@ -51,9 +65,14 @@ more than a pipe buffer of output does not deadlock. Temporary files and spawn
 actions are released, and interrupted waits are retried. Output is returned
 as an owned string, including embedded NUL bytes.
 
-There are no pipes between processes, no output capture for started
-processes, no context cancellation or timeout (use `Poll` and `Kill`), and no
-Wasm backend. Empty Env
+`Pipeline` stages each command's output in memory and runs the commands one
+after another rather than concurrently, so every stage must finish on its own
+(a stage that waits for more input than it receives will block). Started
+processes cannot capture their output, and `Output`/`CombinedOutput` cannot
+take a `Timeout` or `Cancel`: the compiler's process bridge only captures
+output for commands it runs to completion. These APIs are shaped so that a
+bridge with capture for started processes and real pipes can back them later
+without changes. There is no Wasm backend. Empty Env
 cannot request an empty child environment. Child output capture requires a
 writable system temporary directory and has no output-size bound.
 

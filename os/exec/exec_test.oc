@@ -173,3 +173,66 @@ func TestUnstartedProcess(t *testing.T) {
     expectPanic(t, message, func() { unstarted.Poll(); });
     expectPanic(t, message, func() { unstarted.Kill(); });
 }
+
+func TestTimeoutAndCancel(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    slow := Command("sleep", "30");
+    slow.Timeout = 100 * time.Millisecond;
+    start := time.Monotonic();
+    result := slow.Run();
+    if (!result.hasError() || result.error() != "exec: command timed out") t.Fatalf("Run timeout: {}", result.hasError() ? result.error() : "no error");
+    if (time.Monotonic() - start > 10 * time.Second || slow.ExitCode != -1) t.Fatal("timed-out process was not killed");
+
+    fast := Command("/bin/sh", "-c", "exit 0");
+    fast.Timeout = 10 * time.Second;
+    if (fast.Run().unwrap() != 0 || fast.ExitCode != 0) t.Fatal("timeout on a quick command");
+
+    failing := Command("/bin/sh", "-c", "exit 4");
+    failing.Timeout = 10 * time.Second;
+    if (!failing.Run().hasError() || failing.ExitCode != 4) t.Fatal("exit code with timeout");
+
+    cancel: Cancellation;
+    canceled := Command("sleep", "30");
+    canceled.Cancel = &cancel;
+    process := canceled.Start().unwrap();
+    cancel.Cancel();
+    waited := process.Wait();
+    if (!waited.hasError() || waited.error() != "exec: command canceled") t.Fatal("Wait after Cancel");
+    if (!process.Wait().hasError() || !cancel.Canceled()) t.Fatal("canceled outcome is repeatable");
+
+    plain := Command("sleep", "30");
+    running := plain.Start().unwrap();
+    limited := running.WaitTimeout(50 * time.Millisecond);
+    if (!limited.hasError() || limited.error() != "exec: command timed out" || running.Signal != 9) t.Fatal("WaitTimeout");
+
+    captured := Command("printf", "x");
+    captured.Timeout = time.Second;
+    if (!captured.Output().hasError()) t.Fatal("Output with Timeout should report that it is unsupported");
+    expectPanic(t, "exec: command already started", func() { captured.Output(); });
+}
+
+func TestPipeline(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    first := Command("printf", "b\na\nc\n");
+    second := Command("sort");
+    third := Command("tr", "a-z", "A-Z");
+    if (Pipeline(&first, &second, &third).unwrap() != "A\nB\nC\n") t.Fatal("pipeline output");
+
+    seeded := Command("cat");
+    seeded.SetStdin("seed");
+    upper := Command("tr", "a-z", "A-Z");
+    if (Pipeline(&seeded, &upper).unwrap() != "SEED") t.Fatal("pipeline stdin");
+
+    ok := Command("printf", "x");
+    broken := Command("/bin/sh", "-c", "exit 2");
+    failed := Pipeline(&ok, &broken);
+    if (!failed.hasError() || !hasPrefix(failed.error(), "exec: pipeline command 2: ")) t.Fatal("pipeline error");
+
+    head := Command("printf", "x");
+    fed := Command("cat");
+    fed.SetStdin("y");
+    if (!Pipeline(&head, &fed).hasError()) t.Fatal("stdin on a later command");
+    if (!Pipeline().hasError()) t.Fatal("empty pipeline");
+}
+
+func hasPrefix(text string, prefix string) bool { return len(text) >= len(prefix) && text[:len(prefix)] == prefix; }

@@ -25,7 +25,17 @@ extern i32 ocean_process_kill(int handle);
 extern buffer<i8> ocean_process_lookpath(buffer<i8> name);
 extern void free(*void pointer);
 
-struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; used bool; input string; hasInput bool; }
+// Timeout (nanoseconds, 0 for none) and Cancel bound how long Run and a
+// started Process's Wait may take; on expiry the process is killed.
+struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; Timeout int; Cancel *Cancellation; used bool; input string; hasInput bool; }
+
+// Cancellation stops commands that use it from another thread. Keep it at a
+// stable address and never copy it after first use. Cancellation is permanent.
+struct Cancellation { mutex sync.Mutex; canceled bool; }
+func (c *Cancellation) Cancel() { c.mutex.Lock(); c.canceled = true; c.mutex.Unlock(); }
+func (c *Cancellation) Canceled() bool {
+    c.mutex.Lock(); defer c.mutex.Unlock(); return c.canceled;
+}
 
 // SetStdin makes the command read text as its standard input, instead of
 // inheriting this process's. The text is staged in a temporary file, so any
@@ -55,7 +65,18 @@ struct processState {
     signal int;
     finished bool;
     waitFailed bool;
+    deadline int;
+    cancel *Cancellation;
+    interrupted string;
 }
+
+func deadlineFor(timeout int) int {
+    if (timeout <= 0) return 0;
+    start := time.Monotonic();
+    return timeout > 9223372036854775807 - start ? 9223372036854775807 : start + timeout;
+}
+
+func (c *Cmd) bounded() bool { return c.Timeout > 0 || c.Cancel != zero(*Cancellation); }
 
 func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Result<string> {
     if (c.used) return panic "exec: command already started";
@@ -104,6 +125,8 @@ func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Res
         if (code != 0) return Result<string>.error(copyCString(native.error));
         st := new(processState);
         st.handle = handle;
+        st.deadline = deadlineFor(c.Timeout);
+        st.cancel = c.Cancel;
         proc.state = Optional<*processState>.value(st);
         proc.Pid = pid;
         proc.ExitCode = -1;
@@ -155,16 +178,45 @@ func (p *Process) collect() Result<bool> {
 
 // Wait blocks until the process exits and returns its exit code, or an
 // error if it failed (a nonzero exit or a signal), like Run. Waiting again
-// returns the same outcome.
-func (p *Process) Wait() Result<int> {
+// returns the same outcome. If the command had a Timeout or Cancel, Wait kills
+// the process when it expires and returns a timeout or cancellation error.
+func (p *Process) Wait() Result<int> { forward panic return p.waitUntil(0); }
+
+// WaitTimeout is Wait with an additional limit of timeout nanoseconds from
+// now; the earlier of this and the command's own Timeout applies.
+func (p *Process) WaitTimeout(timeout int) Result<int> {
+    forward panic return p.waitUntil(timeout <= 0 ? 0 : deadlineFor(timeout));
+}
+
+// interrupt kills the process once its deadline passes or it is canceled.
+func (p *Process) interrupt(deadline int) {
+    state := p.state.unwrap();
+    reason := "";
+    if (state.cancel != zero(*Cancellation) && state.cancel.Canceled()) reason = "exec: command canceled";
+    else if (deadline > 0 && time.Monotonic() >= deadline) reason = "exec: command timed out";
+    if (reason == "") return;
+    state.mutex.Lock();
+    if (!state.finished && state.interrupted == "") {
+        state.interrupted = reason;
+        extern.ocean_process_kill(state.handle);
+    }
+    state.mutex.Unlock();
+}
+
+func (p *Process) waitUntil(limit int) Result<int> {
+    if (!p.state.hasValue()) return panic "exec: process was not started";
+    deadline := p.state.unwrap().deadline;
+    if (limit > 0 && (deadline == 0 || limit < deadline)) deadline = limit;
     for (;;) {
         forward panic collected := p.collect();
         if (collected.hasError()) return Result<int>.error(collected.error());
         if (collected.unwrap()) break;
+        p.interrupt(deadline);
         // Release the native-handle lock between polls so Kill can run.
         time.Sleep(2 * time.Millisecond);
     }
     state := p.state.unwrap();
+    if (state.interrupted != "") return Result<int>.error(state.interrupted);
     if (state.signal != 0) return Result<int>.error("exec: process ended by signal " + decimal(state.signal));
     if (state.exitCode != 0) return Result<int>.error("exec: process exited unsuccessfully");
     return Result<int>.value(0);
@@ -195,12 +247,51 @@ func decimal(n int) string {
 }
 
 func (c *Cmd) Run() Result<int> {
+    if (c.bounded()) {
+        forward panic started := c.Start();
+        if (started.hasError()) return Result<int>.error(started.error());
+        process := started.unwrap();
+        result := process.Wait();
+        c.ExitCode = process.ExitCode;
+        return result;
+    }
     forward panic result := c.execute(false, false, Optional<*Process>.none);
     if (result.hasError()) return Result<int>.error(result.error());
     return Result<int>.value(c.ExitCode);
 }
-func (c *Cmd) Output() Result<string> { forward panic return c.execute(true, false, Optional<*Process>.none); }
-func (c *Cmd) CombinedOutput() Result<string> { forward panic return c.execute(true, true, Optional<*Process>.none); }
+
+// captured runs the command with output capture. The compiler's process
+// bridge captures output only for commands it runs to completion, so a
+// Timeout or Cancel cannot be honored here yet.
+func (c *Cmd) captured(combined bool) Result<string> {
+    if (c.bounded()) {
+        if (c.used) return panic "exec: command already started";
+        c.used = true;
+        return Result<string>.error("exec: Timeout and Cancel are not supported with captured output yet; use Run or Start");
+    }
+    forward panic return c.execute(true, combined, Optional<*Process>.none);
+}
+func (c *Cmd) Output() Result<string> { forward panic return c.captured(false); }
+func (c *Cmd) CombinedOutput() Result<string> { forward panic return c.captured(true); }
+
+// Pipeline runs commands in order, giving each one the previous command's
+// standard output as its standard input, and returns the last command's
+// output. Only the first command may call SetStdin. The stages run one after
+// another, each output staged in memory, so a pipeline must end on its own.
+func Pipeline(commands ...*Cmd) Result<string> {
+    if (len(commands) == 0) return Result<string>.error("exec: empty pipeline");
+    for (i := 1; i < len(commands); i++) {
+        if (commands[i].hasInput) return Result<string>.error("exec: only the first pipeline command may set stdin");
+    }
+    output := "";
+    for (i, command := range commands) {
+        if (i > 0) command.SetStdin(output);
+        forward panic result := command.Output();
+        if (result.hasError()) return Result<string>.error("exec: pipeline command " + decimal(i + 1) + ": " + result.error());
+        output = result.unwrap();
+    }
+    return Result<string>.value(output);
+}
 
 func LookPath(name string) Result<string> {
     if (name == "" || !clean(name)) return Result<string>.error("exec: invalid executable");
