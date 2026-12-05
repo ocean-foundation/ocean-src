@@ -211,6 +211,22 @@ func TestTimeoutAndCancel(t *testing.T) {
     expectPanic(t, "exec: command already started", func() { captured.Output(); });
 }
 
+func TestFailedKillStopsWaiting(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    original := killHandle;
+    killHandle = func(handle int) int { return 1; };
+    command := Command("sleep", "30");
+    command.Timeout = 50 * time.Millisecond;
+    process := command.Start().unwrap();
+    start := time.Monotonic();
+    result := process.Wait();
+    killHandle = original;
+    process.Kill().unwrap();
+    process.Wait();
+    if (!result.hasError() || result.error() != "exec: command timed out, and the process could not be killed") t.Fatalf("failed kill: {}", result.hasError() ? result.error() : "no error");
+    if (time.Monotonic() - start > 10 * time.Second) t.Fatal("Wait kept polling after the kill failed");
+}
+
 func TestPipeline(t *testing.T) {
     if (windows()) { t.Skip("POSIX utility fixture"); return; }
     first := Command("printf", "b\na\nc\n");
@@ -233,6 +249,17 @@ func TestPipeline(t *testing.T) {
     fed.SetStdin("y");
     if (!Pipeline(&head, &fed).hasError()) t.Fatal("stdin on a later command");
     if (!Pipeline().hasError()) t.Fatal("empty pipeline");
+
+    marker := "/tmp/ocean-exec-pipeline-preflight";
+    cleanup := Command("rm", "-f", marker);
+    cleanup.Run();
+    writer := Command("/bin/sh", "-c", "touch " + marker);
+    bounded := Command("cat");
+    bounded.Timeout = time.Second;
+    rejected := Pipeline(&writer, &bounded);
+    if (!rejected.hasError() || !hasPrefix(rejected.error(), "exec: pipeline command 2: ")) t.Fatal("bounded stage accepted");
+    check := Command("test", "-e", marker);
+    if (!check.Run().hasError()) t.Fatal("an earlier stage ran before the bounded stage was rejected");
 }
 
 func hasPrefix(text string, prefix string) bool { return len(text) >= len(prefix) && text[:len(prefix)] == prefix; }

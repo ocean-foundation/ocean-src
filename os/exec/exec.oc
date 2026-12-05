@@ -188,19 +188,24 @@ func (p *Process) WaitTimeout(timeout int) Result<int> {
     forward panic return p.waitUntil(timeout <= 0 ? 0 : deadlineFor(timeout));
 }
 
-// interrupt kills the process once its deadline passes or it is canceled.
-func (p *Process) interrupt(deadline int) {
+// killHandle stops a native process; tests replace it to simulate failure.
+killHandle: func(int) int = func(handle int) int { return extern.ocean_process_kill(handle) -> int; };
+
+// interrupt kills the process once its deadline passes or it is canceled. The
+// reason is recorded only after the kill succeeds; a failed kill is returned
+// so the wait can stop instead of polling without a bound.
+func (p *Process) interrupt(deadline int) string {
     state := p.state.unwrap();
     reason := "";
     if (state.cancel != zero(*Cancellation) && state.cancel.Canceled()) reason = "exec: command canceled";
     else if (deadline > 0 && time.Monotonic() >= deadline) reason = "exec: command timed out";
-    if (reason == "") return;
+    if (reason == "") return "";
     state.mutex.Lock();
-    if (!state.finished && state.interrupted == "") {
-        state.interrupted = reason;
-        extern.ocean_process_kill(state.handle);
-    }
-    state.mutex.Unlock();
+    defer state.mutex.Unlock();
+    if (state.finished || state.interrupted != "") return "";
+    if (killHandle(state.handle) != 0) return reason + ", and the process could not be killed";
+    state.interrupted = reason;
+    return "";
 }
 
 func (p *Process) waitUntil(limit int) Result<int> {
@@ -211,7 +216,13 @@ func (p *Process) waitUntil(limit int) Result<int> {
         forward panic collected := p.collect();
         if (collected.hasError()) return Result<int>.error(collected.error());
         if (collected.unwrap()) break;
-        p.interrupt(deadline);
+        failure := p.interrupt(deadline);
+        if (failure != "") {
+            // The process may have exited between the poll and the kill.
+            forward panic again := p.collect();
+            if (!again.hasError() && again.unwrap()) break;
+            return Result<int>.error(failure);
+        }
         // Release the native-handle lock between polls so Kill can run.
         time.Sleep(2 * time.Millisecond);
     }
@@ -282,6 +293,10 @@ func Pipeline(commands ...*Cmd) Result<string> {
     if (len(commands) == 0) return Result<string>.error("exec: empty pipeline");
     for (i := 1; i < len(commands); i++) {
         if (commands[i].hasInput) return Result<string>.error("exec: only the first pipeline command may set stdin");
+    }
+    // Reject every stage that cannot run before any stage has side effects.
+    for (i, command := range commands) {
+        if (command.bounded()) return Result<string>.error("exec: pipeline command " + decimal(i + 1) + ": Timeout and Cancel are not supported with captured output yet");
     }
     output := "";
     for (i, command := range commands) {
