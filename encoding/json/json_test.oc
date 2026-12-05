@@ -3,6 +3,8 @@ import "testing";
 import "math";
 
 struct person { Name string; Age int; }
+struct account { ID int; password string; Owner person; note string; }
+struct hidden { secret string; }
 func TestMarshal(t *testing.T) {
     if (Marshal(person{"Ada", 36}).unwrap() != "{\"Name\":\"Ada\",\"Age\":36}") t.Fatal("struct encoding");
     if (Marshal("a\n\"\\").unwrap() != "\"a\\u000a\\\"\\\\\"") t.Fatal("escaping");
@@ -10,6 +12,11 @@ func TestMarshal(t *testing.T) {
     if (Marshal(1.2345678901234567).unwrap() != "1.2345678901234567") t.Fatal("float precision");
     if (!Marshal(math.NaN()).hasError()) t.Fatal("NaN accepted");
     if (!Marshal(Number{"true"}).hasError() || !Marshal(Number{"01"}).hasError() || !Marshal(Number{" 1"}).hasError()) t.Fatal("invalid Number accepted");
+}
+func TestUnexportedFields(t *testing.T) {
+    encoded := Marshal(account{7, "hunter2", person{"Ada", 36}, "private"}).unwrap();
+    if (encoded != "{\"ID\":7,\"Owner\":{\"Name\":\"Ada\",\"Age\":36}}") t.Fatalf("unexported fields leaked: {}", encoded);
+    if (Marshal(hidden{"x"}).unwrap() != "{}") t.Fatal("struct with only unexported fields");
 }
 func TestUnmarshal(t *testing.T) {
     value := Unmarshal(" {\"items\":[1,\"two\",true,null],\"x\":1,\"x\":2} ").unwrap();

@@ -24,7 +24,9 @@ iterations, and goto jumps. Yield, Await, mutex waits, and wait-group waits also
 check cancellation. Arbitrary blocking native calls and long inline assembly
 cannot be interrupted until execution reaches a checkpoint. Deferred cleanup
 is not interrupted. Return and cancellation cannot be stopped by recover;
-recover returns null during their cleanup. Use deferred Unlock and Done calls.
+recover returns null during their cleanup. If a deferred call panics during
+that cleanup, a later deferred recover can catch the panic, but the thread
+still terminates afterward. Use deferred Unlock and Done calls.
 An unrecovered panic terminates the whole program after reporting the error.
 
 Normal main return marks ID 0 done and waits for workers before process cleanup.

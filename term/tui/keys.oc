@@ -1,14 +1,157 @@
 package tui;
 
 import "io";
+import "strings";
 
-struct keyDecoder { pending []i8; idle int; }
+struct keyDecoder { pending []i8; idle int; pasting bool; paste []i8; }
 
 func (decoder *keyDecoder) take(count int) string {
-    bytes := []i8{};
-    for (i := 0; i < count; i++) bytes.append(decoder.pending.remove(0));
+    text := decoder.pending[:count] -> string;
+    decoder.pending = decoder.pending[count:];
     decoder.idle = 0;
-    return bytes -> string;
+    return text;
+}
+
+// pasteEnd is the bracketed-paste terminator, ESC [ 2 0 1 ~.
+func pasteEnd(bytes *[]i8, from int) int {
+    marker := "\x1b[201~";
+    for (i := from; i + len(marker) <= len(*bytes); i++) {
+        same := true;
+        for (j := 0; j < len(marker) && same; j++) { if ((*bytes)[i + j] != marker[j]) same = false; }
+        if (same) return i;
+    }
+    return -1;
+}
+
+// collectPaste moves pasted bytes out of pending. It returns true while the
+// paste is still open, keeping a possible partial terminator in pending.
+func (decoder *keyDecoder) collectPaste(program *Program, end bool) bool {
+    at := pasteEnd(&decoder.pending, 0);
+    if (at < 0) {
+        keep := end ? 0 : 5;
+        if (len(decoder.pending) > keep) {
+            count := len(decoder.pending) - keep;
+            decoder.paste.append(decoder.pending[:count]...);
+            decoder.pending = decoder.pending[count:];
+        }
+        if (!end) return true;
+    } else {
+        decoder.paste.append(decoder.pending[:at]...);
+        decoder.pending = decoder.pending[at + 6:];
+    }
+    program.Send(PasteMsg{decoder.paste -> string});
+    decoder.paste = {};
+    decoder.pasting = false;
+    decoder.idle = 0;
+    return false;
+}
+
+// csiParameters splits "1;5" style parameters, keeping the first ':' subfield
+// of each. It returns false for anything other than digits, ';' and ':'.
+func csiParameters(text string) ([]int, bool) {
+    values := []int{0};
+    sub := false;
+    for (i := 0; i < len(text); i++) {
+        c := text[i];
+        if (c == ';') { values.append(0); sub = false; }
+        else if (c == ':') sub = true;
+        else if (c >= '0' && c <= '9') {
+            if (!sub) {
+                last := len(values) - 1;
+                if (values[last] > 21474836) return values, false;
+                values[last] = values[last] * 10 + (c - '0') -> int;
+            }
+        } else return values, false;
+    }
+    return values, true;
+}
+
+// keypadKeys maps kitty keypad codes 57399-57426 to key names: digits and
+// operators become runes, navigation keys use their usual names.
+keypadKeys: []string = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "/", "*", "-", "+",
+    "enter", "=", ",", "left", "right", "up", "down", "pgup", "pgdown", "home", "end", "insert", "delete"};
+
+func kittyKey(code int) (string, string) {
+    switch (code) {
+        case 9: return "tab", "";
+        case 13: return "enter", "";
+        case 27: return "esc", "";
+        case 8, 127: return "backspace", "";
+        case 32: return "space", " ";
+    }
+    if (code >= 57399 && code <= 57426) {
+        name := keypadKeys[code - 57399];
+        if (code <= 57413 || code == 57415 || code == 57416) return "rune", name;
+        return name, "";
+    }
+    if (code < 32 || code > 1114111 || (code >= 55296 && code <= 57343) || (code >= 57344 && code <= 63743)) return "unknown", "";
+    builder: strings.Builder;
+    builder.WriteRune(code);
+    return "rune", builder.String();
+}
+
+// shiftedCode returns the shifted-key subfield of a kitty key ("97:65;2u"
+// gives 65), or 0 when the terminal did not report one.
+func shiftedCode(parameters string) int {
+    value := 0;
+    field := 0;
+    for (i := 0; i < len(parameters); i++) {
+        c := parameters[i];
+        if (c == ';') break;
+        if (c == ':') { field++; if (field > 1) break; continue; }
+        if (field == 1 && c >= '0' && c <= '9') {
+            if (value > 21474836) return 0;
+            value = value * 10 + (c - '0') -> int;
+        }
+    }
+    return value;
+}
+
+// modifiedKey decodes CSI keys carrying modifier parameters, such as xterm's
+// "[1;5A" (ctrl+up) and "[3;2~" (shift+delete), and kitty "[97;5u" (ctrl+a).
+func modifiedKey(sequence string) (KeyMsg, bool) {
+    event: KeyMsg;
+    if (len(sequence) < 3 || sequence[0] != '[') return event, false;
+    final := sequence[len(sequence) - 1];
+    params, ok := csiParameters(sequence[1:len(sequence) - 1]);
+    if (!ok) return event, false;
+    if (final != 'u' && len(params) < 2) return event, false;
+    modifiers := len(params) >= 2 && params[1] > 0 ? params[1] - 1 : 0;
+    shift := (modifiers & 1) != 0;
+    ctrl := (modifiers & 4) != 0;
+    superKey := (modifiers & 8) != 0;
+    event.Alt = (modifiers & 2) != 0;
+    base := "";
+    if (final == 'u') {
+        name, text := kittyKey(params[0]);
+        if (name == "unknown") return event, false;
+        if ((name == "rune" || name == "space") && (ctrl || superKey)) {
+            base = name == "space" ? "space" : strings.ToLower(text);
+        } else {
+            base = name;
+            if (name == "rune" || name == "space") event.Text = text;
+        }
+        if (name == "rune" && shift && !ctrl && !superKey) {
+            // Kitty reports the unshifted key. Use the shifted character when
+            // the terminal sends it, upper-case ASCII letters, and otherwise
+            // keep Shift in the key name.
+            shifted := shiftedCode(sequence[1:len(sequence) - 1]);
+            shiftedName, shiftedText := kittyKey(shifted);
+            if (shifted > 0 && shiftedName == "rune") { event.Text = shiftedText; shift = false; }
+            else if (len(text) == 1 && text[0] >= 'a' && text[0] <= 'z') { event.Text = strings.ToUpper(text); shift = false; }
+        }
+    } else if (final == '~') {
+        base = special("[" + io.Sprint(params[0]) + "~");
+    } else {
+        tail := []i8{final};
+        base = special("[" + (tail -> string));
+    }
+    if (base == "unknown") return event, false;
+    if (strings.HasPrefix(base, "shift+")) { base = base[6:]; shift = true; }
+    if (base == "tab" && shift && !ctrl && !superKey) { event.Key = "shift+tab"; return event, true; }
+    prefix := (superKey ? "super+" : "") + (ctrl ? "ctrl+" : "") + (shift ? "shift+" : "");
+    event.Key = prefix + base;
+    return event, true;
 }
 func special(sequence string) string {
     switch (sequence) {
@@ -29,6 +172,11 @@ func special(sequence string) string {
         case "OQ": return "f2";
         case "OR": return "f3";
         case "OS": return "f4";
+        case "[P": return "f1";
+        case "[Q": return "f2";
+        case "[R": return "f3";
+        case "[S": return "f4";
+        case "[13~": return "f3";
         case "[1~": return "home";
         case "[2~": return "insert";
         case "[3~": return "delete";
@@ -53,7 +201,11 @@ func special(sequence string) string {
 // Escape is held for ~30ms; split UTF-8 scalars are held until complete.
 func (decoder *keyDecoder) dispatch(program *Program, end bool) {
     decoder.idle++;
-    for (len(decoder.pending) > 0) {
+    for (len(decoder.pending) > 0 || decoder.pasting) {
+        if (decoder.pasting) {
+            if (decoder.collectPaste(program, end)) return;
+            continue;
+        }
         first := (decoder.pending[0] -> u8) -> int;
         alt := false;
         offset := 0;
@@ -71,12 +223,24 @@ func (decoder *keyDecoder) dispatch(program *Program, end bool) {
                     byte := decoder.pending[i];
                     if (byte >= 64 && byte <= 126) { length = i + 1; break; }
                 }
+                // A partial paste opener waits for the rest however long it
+                // takes; other incomplete sequences time out like Escape.
+                opener := "[200~";
+                partialPaste := len(decoder.pending) - 1 < len(opener);
+                for (i := 1; partialPaste && i < len(decoder.pending); i++) {
+                    if (decoder.pending[i] != opener[i - 1]) partialPaste = false;
+                }
+                if (length == 0 && partialPaste && !end) return;
                 if (length == 0 && len(decoder.pending) < 64 && !end && decoder.idle < 6) return;
                 if (length == 0) length = len(decoder.pending);
                 decoder.take(1);
                 sequence := decoder.take(length - 1);
+                if (sequence == "[200~") { decoder.pasting = true; continue; }
+                if (sequence == "[I" || sequence == "[O") { program.Send(FocusMsg{sequence == "[I"}); continue; }
                 event, isMouse := mouse(sequence);
-                if (isMouse) program.Send(event);
+                if (isMouse) { program.Send(event); continue; }
+                modified, isModified := modifiedKey(sequence);
+                if (isModified) program.Send(modified);
                 else program.Send(KeyMsg{special(sequence), "", false});
                 continue;
             }

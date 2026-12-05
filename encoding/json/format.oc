@@ -1,0 +1,78 @@
+package json;
+
+// Compact removes insignificant whitespace from a JSON document.
+func Compact(text string) Result<string> {
+    if (!Valid(text)) return Result<string>.error(Unmarshal(text).error());
+    out := []i8{};
+    inString := false;
+    escaped := false;
+    for (i := 0; i < len(text); i++) {
+        c := text[i];
+        if (inString) {
+            out.append(c);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') inString = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (c == '"') inString = true;
+        out.append(c);
+    }
+    return Result<string>.value(out -> string);
+}
+
+// Indent reformats a JSON document with one element or member per line. Each
+// new line starts with prefix followed by one copy of indent per nesting
+// level; the first line has no prefix. Empty arrays and objects stay [] and {}.
+func Indent(text string, prefix string, indent string) Result<string> {
+    if (!Valid(text)) return Result<string>.error(Unmarshal(text).error());
+    out := []i8{};
+    depth := 0;
+    inString := false;
+    escaped := false;
+    for (i := 0; i < len(text); i++) {
+        c := text[i];
+        if (inString) {
+            out.append(c);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') inString = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (c == '"') { inString = true; out.append(c); continue; }
+        if (c == '{' || c == '[') {
+            out.append(c);
+            next := i + 1;
+            for (next < len(text) && (text[next] == ' ' || text[next] == '\t' || text[next] == '\n' || text[next] == '\r')) next++;
+            if (text[next] == '}' || text[next] == ']') { out.append(text[next]); i = next; continue; }
+            depth++;
+            newline(&out, prefix, indent, depth);
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            depth--;
+            newline(&out, prefix, indent, depth);
+            out.append(c);
+            continue;
+        }
+        if (c == ',') { out.append(c); newline(&out, prefix, indent, depth); continue; }
+        if (c == ':') { out.append(c); out.append(' '); continue; }
+        out.append(c);
+    }
+    return Result<string>.value(out -> string);
+}
+
+func newline(out *[]i8, prefix string, indent string, depth int) {
+    (*out).append('\n');
+    (*out).append(prefix...);
+    for (i := 0; i < depth; i++) (*out).append(indent...);
+}
+
+// MarshalIndent is Marshal followed by Indent.
+func MarshalIndent(value any, prefix string, indent string) Result<string> {
+    encoded := Marshal(value);
+    if (encoded.hasError()) return encoded;
+    return Indent(encoded.unwrap(), prefix, indent);
+}

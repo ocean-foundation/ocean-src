@@ -4,19 +4,134 @@ import "os";
 import "term";
 import "io";
 
-// Terminal column approximation for common combining and East Asian scalars.
-// Grapheme clustering and emoji ZWJ composition are not implemented.
+// Terminal column approximation for combining marks, East Asian wide
+// characters, and emoji. widthState joins emoji sequences into one cell pair.
 func columns(scalar int) int {
-    if ((scalar >= 768 && scalar <= 879) || (scalar >= 6832 && scalar <= 6911) ||
-        (scalar >= 7616 && scalar <= 7679) || (scalar >= 65024 && scalar <= 65039) ||
-        (scalar >= 65056 && scalar <= 65071) || scalar == 8205) return 0;
+    if ((scalar >= 768 && scalar <= 879) || (scalar >= 1155 && scalar <= 1161) ||
+        (scalar >= 1425 && scalar <= 1469) || (scalar >= 1552 && scalar <= 1562) ||
+        (scalar >= 1611 && scalar <= 1631) || (scalar >= 2304 && scalar <= 2307) ||
+        (scalar >= 6832 && scalar <= 6911) || (scalar >= 7616 && scalar <= 7679) ||
+        (scalar >= 8203 && scalar <= 8207) || (scalar >= 8288 && scalar <= 8292) ||
+        (scalar >= 8400 && scalar <= 8432) || (scalar >= 65024 && scalar <= 65039) ||
+        (scalar >= 65056 && scalar <= 65071) || scalar == 65279 ||
+        (scalar >= 127995 && scalar <= 127999) || (scalar >= 917504 && scalar <= 917631) ||
+        (scalar >= 917760 && scalar <= 917999)) return 0;
+    if (emojiPresentation(scalar)) return 2;
     if ((scalar >= 4352 && scalar <= 4447) || scalar == 9001 || scalar == 9002 ||
         (scalar >= 11904 && scalar <= 42191) || (scalar >= 44032 && scalar <= 55203) ||
         (scalar >= 63744 && scalar <= 64255) || (scalar >= 65040 && scalar <= 65049) ||
         (scalar >= 65072 && scalar <= 65135) || (scalar >= 65281 && scalar <= 65376) ||
         (scalar >= 65504 && scalar <= 65510) || (scalar >= 127744 && scalar <= 129791) ||
+        (scalar >= 126976 && scalar <= 127023) || (scalar >= 127488 && scalar <= 127569) ||
         (scalar >= 131072 && scalar <= 262141)) return 2;
     return 1;
+}
+
+// Symbols below the emoji blocks that terminals draw two cells wide.
+func emojiPresentation(scalar int) bool {
+    if (scalar < 8986 || scalar > 11093) return false;
+    ranges := []int{8986, 8987, 9193, 9196, 9200, 9200, 9203, 9203, 9725, 9726, 9748, 9749,
+        9800, 9811, 9855, 9855, 9875, 9875, 9889, 9889, 9898, 9899, 9917, 9918, 9924, 9925,
+        9934, 9934, 9940, 9940, 9962, 9962, 9970, 9971, 9973, 9973, 9978, 9978, 9981, 9981,
+        9989, 9989, 9994, 9995, 10024, 10024, 10060, 10060, 10062, 10062, 10067, 10069,
+        10071, 10071, 10133, 10135, 10160, 10160, 10175, 10175, 11035, 11036, 11088, 11088,
+        11093, 11093};
+    for (i := 0; i < len(ranges); i += 2) {
+        if (scalar >= ranges[i] && scalar <= ranges[i + 1]) return true;
+    }
+    return false;
+}
+
+// inRanges reports whether scalar falls in one of the inclusive pairs.
+func inRanges(scalar int, ranges *[]int) bool {
+    for (i := 0; i < len(*ranges); i += 2) {
+        if (scalar >= (*ranges)[i] && scalar <= (*ranges)[i + 1]) return true;
+    }
+    return false;
+}
+
+// Unicode Extended_Pictographic ranges from emoji-data.txt: the characters
+// that take part in emoji ZWJ sequences, including arrows such as U+2194 in
+// 🙂‍↔️. Regional indicators and skin-tone modifiers are not included.
+pictographic: []int = {169, 169, 174, 174, 8252, 8252, 8265, 8265, 8482, 8482, 8505, 8505, 8596, 8601, 8617, 8618,
+    8986, 8987, 9000, 9000, 9096, 9096, 9167, 9167, 9193, 9203, 9208, 9210, 9410, 9410, 9642,
+    9643, 9654, 9654, 9664, 9664, 9723, 9726, 9728, 9733, 9735, 9746, 9748, 9861, 9872, 9989,
+    9992, 10002, 10004, 10004, 10006, 10006, 10013, 10013, 10017, 10017, 10024, 10024, 10035,
+    10036, 10052, 10052, 10055, 10055, 10060, 10060, 10062, 10062, 10067, 10069, 10071, 10071,
+    10083, 10087, 10133, 10135, 10145, 10145, 10160, 10160, 10175, 10175, 10548, 10549, 11013,
+    11015, 11035, 11036, 11088, 11088, 11093, 11093, 12336, 12336, 12349, 12349, 12951, 12951,
+    12953, 12953, 126976, 127231, 127245, 127247, 127279, 127279, 127340, 127345, 127358,
+    127359, 127374, 127374, 127377, 127386, 127405, 127461, 127489, 127503, 127514, 127514,
+    127535, 127535, 127538, 127546, 127548, 127551, 127561, 127994, 128000, 128317, 128326,
+    128591, 128640, 128767, 128884, 128895, 128981, 129023, 129036, 129039, 129096, 129103,
+    129114, 129119, 129160, 129167, 129198, 129279, 129292, 129338, 129340, 129349, 129351,
+    129791, 130048, 131069};
+
+// Unicode Emoji_Modifier_Base: the emoji a skin-tone modifier attaches to.
+modifierBases: []int = {9757, 9757, 9977, 9977, 9994, 9997, 127877, 127877, 127938, 127940, 127943, 127943, 127946,
+    127948, 128066, 128067, 128070, 128080, 128102, 128120, 128124, 128124, 128129, 128131,
+    128133, 128135, 128143, 128143, 128145, 128145, 128170, 128170, 128372, 128373, 128378,
+    128378, 128400, 128400, 128405, 128406, 128581, 128583, 128587, 128591, 128675, 128675,
+    128692, 128694, 128704, 128704, 128716, 128716, 129292, 129292, 129295, 129295, 129304,
+    129311, 129318, 129318, 129328, 129337, 129340, 129342, 129399, 129399, 129461, 129462,
+    129464, 129465, 129467, 129467, 129485, 129487, 129489, 129501, 129731, 129733, 129776,
+    129784};
+
+// emoji reports scalars that can take part in emoji ZWJ sequences.
+func emoji(scalar int) bool { return inRanges(scalar, &pictographic); }
+
+// widthState carries the previous scalar so that emoji ZWJ sequences,
+// skin-tone modifiers, and regional-indicator flag pairs occupy one
+// two-column cell. Joining applies only between emoji. cluster is the width
+// counted so far for the current emoji cluster.
+struct widthState { joining bool; regional bool; afterEmoji bool; modifiable bool; cluster int; }
+
+// widen returns the columns that bring the current cluster to two.
+func (state *widthState) widen() int {
+    added := state.cluster < 2 ? 2 - state.cluster : 0;
+    state.cluster += added;
+    return added;
+}
+
+func (state *widthState) advance(scalar int) int {
+    if (scalar == 8205) { state.joining = state.afterEmoji; state.modifiable = false; return 0; }
+    if (scalar >= 127995 && scalar <= 127999) {
+        state.joining = false; state.regional = false;
+        if (state.modifiable) {
+            // A modified emoji is two columns, so a narrow base such as ✌
+            // gains a column; a wide base already has both.
+            state.modifiable = false; state.afterEmoji = true;
+            return state.widen();
+        }
+        // A modifier without a base is drawn alone and modifies nothing after it.
+        state.afterEmoji = false;
+        return 2;
+    }
+    count := columns(scalar);
+    joined := state.joining && emoji(scalar);
+    state.joining = false;
+    if (joined) {
+        state.regional = false; state.afterEmoji = true;
+        state.modifiable = inRanges(scalar, &modifierBases);
+        // A joined sequence is two columns even when it starts narrow, as
+        // in ❤️‍🔥; an already-wide cluster gains nothing.
+        return state.widen();
+    }
+    if (scalar >= 127462 && scalar <= 127487) {
+        // Regional indicators pair with each other but are not pictographic,
+        // so a ZWJ after a flag joins nothing.
+        state.afterEmoji = false; state.modifiable = false;
+        if (state.regional) { state.regional = false; return 0; }
+        state.regional = true;
+        return 2;
+    }
+    if (count > 0) {
+        state.regional = false;
+        state.afterEmoji = emoji(scalar);
+        state.modifiable = inRanges(scalar, &modifierBases);
+        state.cluster = count;
+    }
+    return count;
 }
 // A tab can expand to at most eight spaces; reserve once for the worst case.
 // Write through the buffer to avoid copying owned storage on every append.
@@ -29,6 +144,7 @@ func frame(view string, size term.Size) (string, int) {
     row := 0;
     column := 0;
     clipped := false;
+    widths: widthState;
     // Leave the last column free to avoid autowrap and cursor accounting drift.
     width := size.Width > 1 ? size.Width - 1 : 0;
     height := size.Height > 0 ? size.Height : 1;
@@ -36,7 +152,7 @@ func frame(view string, size term.Size) (string, int) {
         byte := (source[i] -> u8) -> int;
         if (byte == 10) {
             if (row + 1 >= height) break;
-            result[used] = 13; result[used+1] = 10; used += 2; row++; column = 0; clipped = false; i++; continue;
+            result[used] = 13; result[used+1] = 10; used += 2; row++; column = 0; clipped = false; widths = {}; i++; continue;
         }
         if (byte == 27) {
             // View permits SGR colors/styles; ignore terminal control sequences.
@@ -53,6 +169,7 @@ func frame(view string, size term.Size) (string, int) {
         }
         if (byte == 9) {
             spaces := 8 - column % 8;
+            widths = {};
             for (j := 0; j < spaces && column < width && !clipped; j++) { result[used] = 32; used++; column++; }
             i++; continue;
         }
@@ -61,7 +178,7 @@ func frame(view string, size term.Size) (string, int) {
         if (i + length > len(view)) break;
         scalar := byte < 128 ? byte : (byte & (length == 2 ? 31 : (length == 3 ? 15 : 7)));
         for (j := 1; j < length; j++) scalar = scalar * 64 + ((source[i + j] -> u8) -> int & 63);
-        count := columns(scalar);
+        count := widths.advance(scalar);
         if (column + count > width) clipped = true;
         if (!clipped) {
             for (j := 0; j < length; j++) { result[used] = source[i+j]; used++; }

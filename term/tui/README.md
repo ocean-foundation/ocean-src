@@ -78,7 +78,17 @@ order. QuitMsg is processed in that order and pending messages may be discarded.
 current line. `AltScreen: true` uses the alternate screen and restores the
 previous screen on exit. `Headless: true` disables terminal input, size messages,
 raw mode, View calls, and rendering, allowing command-only applications and tests
-without a terminal. Headless takes precedence over AltScreen and Mouse.
+without a terminal. Headless takes precedence over AltScreen, Mouse, Paste,
+Focus, and KeyboardEnhancements.
+
+`Paste: true` enables bracketed paste (mode 2004): each paste arrives as one
+`PasteMsg` holding the pasted bytes verbatim, including newlines and escape
+characters, instead of a stream of keys. `Focus: true` enables focus reports
+(mode 1004) as `FocusMsg`. `KeyboardEnhancements: true` pushes the kitty keyboard
+protocol's "disambiguate" and "report alternate keys" flags, so terminals that support it report keys such
+as `ctrl+i` (distinct from `tab`), `ctrl+shift+a`, and `esc` without the Escape
+delay; other terminals ignore the request. Each mode is turned off on exit,
+like mouse reporting.
 
 `Mouse: true` enables SGR button, wheel, and drag reporting (terminal modes
 1006 and 1002). Reporting is disabled on exit, including errors and ordinary
@@ -147,6 +157,8 @@ responsibility. Normal I/O failures become ErrorMsg, not automatic termination.
 | `KeyMsg` | `Key string`, `Text string`, `Alt bool`. Text contains one UTF-8 scalar for printable input; other keys have empty Text. |
 | `MouseMsg` | `X int`, `Y int` are zero-based terminal cell coordinates; `Button string`, `Action string`, and `Shift`, `Alt`, `Ctrl bool` describe the event. |
 | `WindowSizeMsg` | `Width int`, `Height int` in terminal cells; initially queued before Init results, then when dimensions change. |
+| `PasteMsg` | `Text string`: one bracketed paste, verbatim (with `Options.Paste`). Input that ends mid-paste delivers what arrived. |
+| `FocusMsg` | `Focused bool`: the terminal gained (`true`) or lost focus (with `Options.Focus`). |
 | `ReadMsg` | `Bytes i8[]`, `End bool`; empty successful read reports End. A short nonempty read does not imply EOF. |
 | `WriteMsg` | `Bytes int` successfully written. |
 | `ErrorMsg` | `Error string` from an I/O command. |
@@ -158,7 +170,16 @@ Key names are `rune`, `space`, `enter`, `tab`, `backspace`, `esc`, `up`, `down`,
 `left`, `right`, `home`, `end`, `insert`, `delete`, `pgup`, `pgdown`, `shift+tab`,
 `f1`–`f12`, and `ctrl+a`–`ctrl+z` (with enter/tab/backspace taking precedence).
 NUL is `ctrl+space`; remaining control bytes use their numeric value, such as
-`ctrl+28`. Alt prefixes set Alt. Split UTF-8 and common CSI/SS3 key sequences are
+`ctrl+28`. Keys reported with modifier parameters, such as xterm's `ESC[1;5A`
+or the kitty protocol's `ESC[97;5u`, get `super+`, `ctrl+`, and `shift+`
+prefixes in that order (`ctrl+up`, `ctrl+shift+a`, `shift+f5`, `ctrl+delete`);
+Alt sets the Alt field instead of a prefix. Kitty-encoded text keys without
+Ctrl or Super stay `rune` keys with their Text. With Shift, Text is the shifted
+character the terminal reports (or the upper-case letter); when neither is
+known, the key is `shift+rune` with the unshifted Text. Kitty keypad keys map to
+the matching names: digits and operators are runes, and the navigation keys are
+`left`, `right`, `up`, `down`, `home`, `end`, `pgup`, `pgdown`, `insert`, and
+`delete`. Alt prefixes set Alt. Split UTF-8 and common CSI/SS3 key sequences are
 buffered; a lone Escape waits about 30ms. Invalid UTF-8 yields replacement
 characters. Unrecognized escape sequences produce `Key: "unknown"`.
 Ctrl+C is a KeyMsg in raw mode; handle it explicitly to quit.
@@ -182,9 +203,16 @@ painting. Normal exit and error cleanup disable synchronized output.
 Views redraw when changed or resized, clear stale content, translate newlines
 to CRLF, and accept SGR color/style escapes. Other control characters are
 filtered. The viewport clips excess lines and columns, reserving the last
-column to avoid autowrap. Common combining and East Asian widths are estimated;
-full grapheme/emoji layout, bracketed paste, focus events, and
-extended keyboard protocols are not implemented.
+column to avoid autowrap. Widths are estimated per scalar: combining marks,
+zero-width characters, variation selectors, and skin-tone modifiers take no
+columns; East Asian wide characters and emoji take two. Emoji joined with ZWJ
+and regional-indicator flag pairs count as one two-column character; a ZWJ
+joins only Extended_Pictographic characters, so it joins nothing between
+letters. A skin-tone modifier attaches only to an Emoji_Modifier_Base and makes
+a narrow base such as ✌ two columns wide; after any other character it is
+drawn on its own. Other
+grapheme clusters, and terminals that draw emoji differently, may still
+disagree with the estimate.
 
 ## Platforms and tests
 

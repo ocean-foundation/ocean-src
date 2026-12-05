@@ -40,9 +40,39 @@ format placeholders. `Error` marks failure and continues; `Fatal` stops the
 current test, runs its defers and cleanup callbacks, and lets other tests run.
 `Run` waits until its subtest finishes or pauses; failures propagate to the parent. `Cleanup` callbacks run in reverse order, including after fatal errors
 and panics. A panic fails the current test; subsequent tests continue. `Helper`
-is accepted but does not currently alter source-location reporting. There is no
-benchmark API yet. Do not call fatal/skip methods from a thread
+is accepted for compatibility; test messages don't report source locations yet,
+so it has nothing to adjust. Do not call fatal/skip methods from a thread
 created by the test; they terminate their calling thread.
+
+## Benchmarks
+
+`testing.Benchmark(f)` measures `f`, a `func(b *testing.B)` that runs the code
+under test `b.N` times. The runner calls `f` with growing `N` until one round
+takes `testing.DefaultBenchmarkTime` (one second, in nanoseconds), then returns
+that round as a `BenchmarkResult` with `N`, `T` (nanoseconds), and `Bytes`.
+`BenchmarkFor(target, f)` uses its own target; a target of zero runs once.
+Inside a test, `t.Benchmark(name, f)` does the same and logs the result:
+
+```ocean
+func TestJoinSpeed(t *testing.T) {
+    parts := []string{"a", "b", "c"};
+    t.Benchmark("Join", func(b *testing.B) {
+        for (i := 0; i < b.N; i++) strings.Join(parts, ",");
+    });
+}
+```
+
+`B` has `N`, `StartTimer()`, `StopTimer()`, `ResetTimer()` (discard setup time),
+`Elapsed()`, and `SetBytes(n)` (bytes per iteration, reported as MB/s). The
+timer is running when `f` starts. `BenchmarkResult` has `NsPerOp()`,
+`MBPerSec()`, and `String()`, which formats iterations, ns/op, and MB/s.
+Closures passed to `Benchmark` receive copies of captured variables, so update
+outer state through a pointer. `ocean test` does not yet discover
+`Benchmark*` functions or take a `-bench` flag; call these functions from a
+test instead. Benchmarks share the test's worker slot and count toward the
+test timeout.
+
+## Scheduling
 
 Each package first runs its top-level `Test*` functions serially. Calling
 `t.Parallel()` pauses the calling test and releases its execution slot so the
