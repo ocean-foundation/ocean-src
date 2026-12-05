@@ -1,7 +1,6 @@
 package signal;
 
 import "internal/native";
-import "os";
 import "time";
 
 // Deferred handling of termination signals on Linux and macOS. Block holds
@@ -9,12 +8,14 @@ import "time";
 // and Wait then collect them at points of the program's choosing. Windows and
 // Wasm have no POSIX signals: Block returns an error there.
 
+// pthread_sigmask's how argument.
+target macos { blockSignals: const int = 1; unblockSignals: const int = 2; }
+target !macos { blockSignals: const int = 0; unblockSignals: const int = 1; }
+
 // Signal numbers (the same on Linux and macOS).
 Hangup := 1;
 Interrupt := 2;
 Terminate := 15;
-
-func supported() bool { return os.OS() == "linux" || os.OS() == "macos"; }
 
 target linux, macos {
     func signalSet() native.Sigset {
@@ -39,11 +40,11 @@ func mask(how int) Result<bool> {
 // Block defers SIGINT, SIGTERM and SIGHUP for the calling thread and the
 // threads it starts afterwards. Call it early in main, before starting
 // threads, so that no thread receives these signals directly.
-func Block() Result<bool> { return mask((os.OS() == "macos") ? 1 : 0); }
+func Block() Result<bool> { return mask(blockSignals); }
 
 // Unblock restores delivery of the three signals to the calling thread. A
 // signal still pending then takes effect immediately (usually ending the program).
-func Unblock() Result<bool> { return mask((os.OS() == "macos") ? 2 : 1); }
+func Unblock() Result<bool> { return mask(unblockSignals); }
 
 macSignalLock: i32 = 0;
 
@@ -77,25 +78,23 @@ func take(nanoseconds int) int {
 
 // Pending consumes one blocked signal that has arrived and returns its
 // number, or 0 when none is pending (always 0 where signals are unsupported).
-func Pending() int {
-    if (!supported()) return 0;
-    return take(0);
-}
+func Pending() int { return take(0); }
 
 // Wait waits up to the given number of nanoseconds for a blocked signal and
 // returns its number, or 0 if none arrived in time.
 func Wait(nanoseconds int) int {
-    if (!supported()) return 0;
     if (nanoseconds < 0) nanoseconds = 0;
-    if (os.OS() == "linux") return take(nanoseconds);
-    // Poll against the monotonic clock so scheduling delays count toward the timeout.
-    start := time.Monotonic();
-    for (;;) {
-        number := take(0);
-        remaining := nanoseconds - (time.Monotonic() - start);
-        if (number != 0 || remaining <= 0) return number;
-        step := remaining < 10 * time.Millisecond ? remaining : 10 * time.Millisecond;
-        time.Sleep(step);
+    target linux { return take(nanoseconds); }
+    target macos {
+        // Poll against the monotonic clock so scheduling delays count toward the timeout.
+        start := time.Monotonic();
+        for (;;) {
+            number := take(0);
+            remaining := nanoseconds - (time.Monotonic() - start);
+            if (number != 0 || remaining <= 0) return number;
+            step := remaining < 10 * time.Millisecond ? remaining : 10 * time.Millisecond;
+            time.Sleep(step);
+        }
     }
     return 0;
 }

@@ -16,17 +16,17 @@ func failure(status int) string {
 func getSettings(file os.File) Result<settings> {
     if (!file.IsOpen()) return Result<settings>.error("file is closed");
     state: settings;
-    data: *void = &state;
-    kind := platform();
-    status := kind == 3 ? console(file.NativeHandle(), 0, data) : control(file.NativeHandle(), kind == 2 ? 1078490131 : 21505, data);
+    status := -4096;
+    target windows { status = console(file.NativeHandle(), 0, &state); }
+    target linux, macos { status = control(file.NativeHandle(), getRequest, &state); }
     if (status < 0) return Result<settings>.error(failure(status));
     return Result<settings>.value(state);
 }
 func setSettings(file os.File, state settings) Result<bool> {
     if (!file.IsOpen()) return Result<bool>.error("file is closed");
-    data: *void = &state;
-    kind := platform();
-    status := kind == 3 ? console(file.NativeHandle(), 1, data) : control(file.NativeHandle(), kind == 2 ? 2152231956 : 21506, data);
+    status := -4096;
+    target windows { status = console(file.NativeHandle(), 1, &state); }
+    target linux, macos { status = control(file.NativeHandle(), setRequest, &state); }
     if (status < 0) return Result<bool>.error(failure(status));
     return Result<bool>.value(true);
 }
@@ -34,15 +34,16 @@ func setSettings(file os.File, state settings) Result<bool> {
 // Width and Height are character columns and rows, not pixels.
 func GetSize(file os.File) Result<Size> {
     if (!file.IsOpen()) return Result<Size>.error("file is closed");
-    kind := platform();
-    if (kind == 3) {
+    target windows {
         info: consoleInfo;
-        status := console(file.NativeHandle(), 2, &info);
-        if (status < 0) return Result<Size>.error(failure(status)); // Visible console window, rather than the scrollback buffer dimensions.
+        found := console(file.NativeHandle(), 2, &info);
+        if (found < 0) return Result<Size>.error(failure(found));
+        // Visible console window, rather than the scrollback buffer dimensions.
         return Result<Size>.value(Size{(info.right -> int) - (info.left -> int) + 1, (info.bottom -> int) - (info.top -> int) + 1});
     }
+    status := -4096;
     size: windowSize;
-    status := control(file.NativeHandle(), kind == 2 ? 1074295912 : 21523, &size);
+    target linux, macos { status = control(file.NativeHandle(), sizeRequest, &size); }
     if (status < 0) return Result<Size>.error(failure(status));
     return Result<Size>.value(Size{size.columns -> int, size.rows -> int});
 }
@@ -51,11 +52,13 @@ func GetSize(file os.File) Result<Size> {
 func IsTerminal(file os.File) Result<bool> {
     if (!file.IsOpen()) return Result<bool>.error("file is closed");
     state: settings;
-    data: *void = &state;
-    kind := platform();
-    status := kind == 3 ? console(file.NativeHandle(), 0, data) : control(file.NativeHandle(), kind == 2 ? 1078490131 : 21505, data);
+    status := -4096;
+    target windows {
+        status = console(file.NativeHandle(), 0, &state);
+        if (status == -9 && console(file.NativeHandle(), 3, &state) == 0) return Result<bool>.value(false);
+    }
+    target linux, macos { status = control(file.NativeHandle(), getRequest, &state); }
     if (status == -25) return Result<bool>.value(false);
-    if (kind == 3 && status == -9 && console(file.NativeHandle(), 3, data) == 0) return Result<bool>.value(false);
     if (status < 0) return Result<bool>.error(failure(status));
     return Result<bool>.value(true);
 }
@@ -124,7 +127,7 @@ func readLine(file os.File) Result<string> {
         if (read == Result<[]i8>.error) return Result<string>.error(read.(Result<[]i8>.error));
         chunk := read.unwrap();
         if (len(chunk) == 0 || chunk[0] == 10) break;
-        if (platform() == 3 && chunk[0] == 13) continue;
+        target windows { if (chunk[0] == 13) continue; }
         bytes.append(chunk[0]);
     }
     return Result<string>.value(bytes -> string);

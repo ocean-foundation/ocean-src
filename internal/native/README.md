@@ -11,11 +11,11 @@ On x86-64 macOS, `asm("...")` labels bind the 64-bit inode symbols the SDK
 headers select (such as `stat$INODE64`), so structures use the 64-bit inode
 layouts on every macOS target.
 
-The same file keeps capitalized wrappers (`native.Stat`, `native.WinGetLastError`)
-with the older convention: every argument and result is an `int`, pointers are
-passed as addresses, and a target without the function returns -1, including
-Wasm. Run `ocean check --all-targets` after changing either, so the declarations
-for every target are checked.
+It also declares the C structures those functions read and write (`StatBuf`,
+`Dirent`, `Timespec`, `Sigset`, and the Win32 structures), per target where
+their layout differs; `layout_test.oc` pins their sizes and offsets. Run
+`ocean check --all-targets` after changing either, so the declarations for
+every target are checked.
 
 `helpers.oc` converts strings (C strings and UTF-16 for Win32), reads errno and
 its message, and reads native structure fields.

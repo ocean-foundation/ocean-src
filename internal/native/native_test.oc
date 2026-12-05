@@ -4,30 +4,29 @@ import "internal/native";
 import "testing";
 import "os";
 
-func TestPosixBridges(t *testing.T) {
-    if (os.OS() == "windows") t.Skip("POSIX bridges");
-    if (native.WinGetCurrentProcessId() != -1) t.Error("unsupported Windows bridge should return -1");
-    key := "OCEAN_NATIVE_GETENV_TEST";
-    name := native.CString(key);
-    previous, present := os.LookupEnv(key);
-    if (os.Setenv(key, "known value").hasError()) t.Fatal("could not set test environment variable");
-    defer func() {
-        if (present) { os.Setenv(key, previous); }
-        else { os.Unsetenv(key); }
-    }();
-    value := native.Getenv(native.Address(&name));
-    if (value == 0 || value == -1) t.Fatal("Getenv did not return a value");
-    if (native.FromC(value) != "known value") t.Error("Getenv test value");
-    missing := native.CString("/definitely/not/here");
+func TestPosixExterns(t *testing.T) {
+    target windows { t.Skip("POSIX externs"); }
     target linux, macos {
+        key := "OCEAN_NATIVE_GETENV_TEST";
+        name := native.CString(key);
+        previous, present := os.LookupEnv(key);
+        if (os.Setenv(key, "known value").hasError()) t.Fatal("could not set test environment variable");
+        defer func() {
+            if (present) { os.Setenv(key, previous); }
+            else { os.Unsetenv(key); }
+        }();
+        value := native.getenv(name.data);
+        if ((value -> int) == 0) t.Fatal("getenv did not return a value");
+        if (native.FromC(value -> int) != "known value") t.Error("getenv test value");
+        missing := native.CString("/definitely/not/here");
         st: native.StatBuf;
         if (native.stat(missing.data, &st) != -1) t.Error("stat of a missing path should fail");
+        if (native.Errno() != 2) t.Errorf("errno = {}, want ENOENT", native.Errno());
+        if (native.LastError() != "No such file or directory") t.Errorf("LastError = {}", native.LastError());
+        if (native.getpid() <= 0) t.Error("getpid");
+        buf := native.Zeroed(4096);
+        if ((native.getcwd(buf.data, 4096) -> int) == 0 || native.FromC(native.Address(&buf)) == "") t.Error("getcwd");
     }
-    if (native.Errno() != 2) t.Errorf("errno = {}, want ENOENT", native.Errno());
-    if (native.LastError() != "No such file or directory") t.Errorf("LastError = {}", native.LastError());
-    if (native.Getpid() <= 0) t.Error("Getpid");
-    buf := native.Zeroed(4096);
-    if (native.FromC(native.Getcwd(native.Address(&buf), 4096)) == "") t.Error("Getcwd");
 }
 
 func TestWide(t *testing.T) {

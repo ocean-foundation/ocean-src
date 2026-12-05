@@ -276,6 +276,21 @@ func windowsPathSeparator(byte i8) bool {
     return byte == '/' || byte == 92;
 }
 
+func windowsRemoveRootOrDot(path string, leaf string) bool {
+    if (windowsUNCShareRoot(path)) return true;
+    // A DOS device path with only its device name can denote a volume root.
+    if (len(path) >= 4 && windowsPathSeparator(path[0]) && windowsPathSeparator(path[1]) &&
+        (path[2] == '?' || path[2] == '.') && windowsPathSeparator(path[3])) {
+        if (path[4:] == leaf) return true;
+        if (path[2] == '?') return false;
+    }
+    // Win32 normalizes ordinary paths with trailing spaces and dots.
+    for (i := 0; i < len(leaf); i++) {
+        if (leaf[i] != ' ' && leaf[i] != '.') return false;
+    }
+    return true;
+}
+
 func windowsUNCShareRoot(path string) bool {
     if (len(path) < 5 || !windowsPathSeparator(path[0]) || !windowsPathSeparator(path[1])) return false;
     server := 2;

@@ -5,7 +5,6 @@ enum FileMode {
     Binary, BinaryWrite, BinaryReadWrite, BinaryAppend, BinaryReadAppend
 }
 
-func nativeWindows() bool { return OS() == "windows"; }
 
 // Convert a UTF-8 path to a NUL-terminated little-endian UTF-16 byte array.
 func widePath(path string) Result<[]i8> {

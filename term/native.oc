@@ -1,5 +1,4 @@
 package term;
-import "os";
 
 // Terminal settings as the kernel or console API reads and writes them: the
 // Linux kernel termios (TCGETS, 36 bytes), Darwin termios (72 bytes), or a
@@ -15,14 +14,9 @@ struct consoleInfo {
     left, top, right, bottom, maxX, maxY i16;
 }
 
-// 1 Linux, 2 macOS, 3 Windows, 0 unsupported (Wasm).
-func platform() int {
-    system := os.OS();
-    if (system == "linux") return 1;
-    if (system == "macos") return 2;
-    if (system == "windows") return 3;
-    return 0;
-}
+// ioctl requests: TCGETS/TIOCGETA, TCSETS/TIOCSETA, TIOCGWINSZ.
+target linux { getRequest: const int = 21505; setRequest: const int = 21506; sizeRequest: const int = 21523; }
+target macos { getRequest: const int = 1078490131; setRequest: const int = 2152231956; sizeRequest: const int = 1074295912; }
 
 // Returns negative errno-style status; -4096 means unsupported target.
 func control(handle int, request int, data *void) int {

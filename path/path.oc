@@ -258,10 +258,12 @@ func Abs(path string) Result<string> {
         converted := native.Wide(path);
         if (converted.hasError()) return Result<string>.error("path: " + converted.error());
         wide := converted.unwrap();
-        buffer := native.Zeroed(65536);
-        resolved := native.WinFullPath(native.Address(&buffer), native.Address(&wide), 32768);
-        if (resolved == 0 || resolved == -1) return Result<string>.error("path: " + native.LastError());
-        return Result<string>.value(clean(native.FromWide(resolved, -1), true));
+        target windows {
+            buffer := native.Zeroed(65536);
+            resolved := native._wfullpath(buffer.data -> (buffer<u16>), wide.data -> (buffer<u16>), 32768);
+            if ((resolved -> int) == 0) return Result<string>.error("path: " + native.LastError());
+            return Result<string>.value(clean(native.FromWide(resolved -> int, -1), true));
+        }
     }
     cwd := os.Getwd();
     if (cwd.hasError()) return Result<string>.error(cwd.error());
@@ -273,4 +275,4 @@ func Abs(path string) Result<string> {
     return Result<string>.value(join([]string{directory, path}, windows));
 }
 
-func onWindows() bool { return os.OS() == "windows"; }
+func onWindows() bool { target windows { return true; } return false; }

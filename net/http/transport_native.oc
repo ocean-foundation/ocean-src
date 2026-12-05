@@ -1,7 +1,6 @@
 package http;
 import "sync";
 import "time";
-import "os";
 
 // libcurl handles native DNS, sockets and verified TLS. CONNECT_ONLY leaves
 // HTTP serialization and bounded response parsing in Ocean; no C callbacks.
@@ -47,10 +46,9 @@ func initialize() bool {
     if (extern.curl_global_init(3) != 0) return false;
     initialized = true; return true;
 }
-func windows() bool { return os.OS() == "windows"; }
 func setLong(handle *void, option i32, value int) bool {
     // C long is 32 bits on Windows, 64 bits on the Unix targets.
-    if (windows()) return extern.curl_easy_setopt(handle, option, value -> i32) == 0;
+    target windows { return extern.curl_easy_setopt(handle, option, value -> i32) == 0; }
     return extern.curl_easy_setopt(handle, option, value) == 0;
 }
 func pollBudget(deadline int) i32 {
@@ -79,9 +77,11 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     // A relocatable Windows executable must not depend on a build machine's
     // PEM path. OpenSSL supports the Windows trust store from curl 7.71 onward;
     // Schannel already uses it. Explicit private bundles keep their own policy.
-    if (windows() && client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
-        if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
-            return Result<Response>.error("http: native root CA setup failed");
+    target windows {
+        if (client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
+            if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
+                return Result<Response>.error("http: native root CA setup failed");
+        }
     }
     if (client.TLSClientConfig.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
         return Result<Response>.error("http: root CA setup failed");
