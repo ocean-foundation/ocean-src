@@ -168,4 +168,12 @@ func TestWidthEdgeCases(t *testing.T) {
     // A ZWJ after a flag does not absorb the next emoji.
     flagJoin, ignored10 := frame("🇺🇸\u200d🙂ab", term.Size{Width: 5, Height: 1});
     if (flagJoin != "🇺🇸\u200d🙂\x1b[0m") t.Fatalf("ZWJ after a flag: {}", flagJoin);
+    // A ZWJ sequence that starts with a narrow emoji is still two columns.
+    hearts, ignored11 := frame("❤️‍🔥❤️‍🔥", term.Size{Width: 3, Height: 1});
+    if (hearts != "❤️‍🔥\x1b[0m") t.Fatalf("narrow-start ZWJ sequence: {}", hearts);
+    fits, ignored12 := frame("❤️‍🔥❤️‍🔥", term.Size{Width: 5, Height: 1});
+    if (fits != "❤️‍🔥❤️‍🔥\x1b[0m") t.Fatal("two joined sequences in four columns");
+    // Sequences that start wide stay two columns.
+    family, ignored13 := frame("👨‍👩‍👧👨‍👩‍👧", term.Size{Width: 5, Height: 1});
+    if (family != "👨‍👩‍👧👨‍👩‍👧\x1b[0m") t.Fatal("wide joined sequences stay two columns");
 }

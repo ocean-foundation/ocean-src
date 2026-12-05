@@ -82,8 +82,16 @@ func emoji(scalar int) bool { return inRanges(scalar, &pictographic); }
 
 // widthState carries the previous scalar so that emoji ZWJ sequences,
 // skin-tone modifiers, and regional-indicator flag pairs occupy one
-// two-column cell. Joining applies only between emoji.
-struct widthState { joining bool; regional bool; afterEmoji bool; modifiable bool; narrowBase bool; }
+// two-column cell. Joining applies only between emoji. cluster is the width
+// counted so far for the current emoji cluster.
+struct widthState { joining bool; regional bool; afterEmoji bool; modifiable bool; cluster int; }
+
+// widen returns the columns that bring the current cluster to two.
+func (state *widthState) widen() int {
+    added := state.cluster < 2 ? 2 - state.cluster : 0;
+    state.cluster += added;
+    return added;
+}
 
 func (state *widthState) advance(scalar int) int {
     if (scalar == 8205) { state.joining = state.afterEmoji; state.modifiable = false; return 0; }
@@ -93,7 +101,7 @@ func (state *widthState) advance(scalar int) int {
             // A modified emoji is two columns, so a narrow base such as ✌
             // gains a column; a wide base already has both.
             state.modifiable = false; state.afterEmoji = true;
-            return state.narrowBase ? 1 : 0;
+            return state.widen();
         }
         // A modifier without a base is drawn alone and modifies nothing after it.
         state.afterEmoji = false;
@@ -104,8 +112,10 @@ func (state *widthState) advance(scalar int) int {
     state.joining = false;
     if (joined) {
         state.regional = false; state.afterEmoji = true;
-        state.modifiable = inRanges(scalar, &modifierBases); state.narrowBase = false;
-        return 0;
+        state.modifiable = inRanges(scalar, &modifierBases);
+        // A joined sequence is two columns even when it starts narrow, as
+        // in ❤️‍🔥; an already-wide cluster gains nothing.
+        return state.widen();
     }
     if (scalar >= 127462 && scalar <= 127487) {
         // Regional indicators pair with each other but are not pictographic,
@@ -119,7 +129,7 @@ func (state *widthState) advance(scalar int) int {
         state.regional = false;
         state.afterEmoji = emoji(scalar);
         state.modifiable = inRanges(scalar, &modifierBases);
-        state.narrowBase = count == 1;
+        state.cluster = count;
     }
     return count;
 }
