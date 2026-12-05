@@ -31,13 +31,35 @@ func wideBitLength(value varuint(128)) int {
     return length;
 }
 
+// divideSmall divides by a divisor below 2^32 in 32-bit steps on 64-bit
+// halves. A 128-bit division would need compiler-rt helpers that WebAssembly
+// hosts must otherwise supply.
+func divideSmall(value varuint(128), divisor u64) (varuint(128), u64) {
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    chunks := [4]u64{high >> 32, high & 4294967295, low >> 32, low & 4294967295};
+    remainder := 0 -> u64;
+    for (i := 0; i < 4; i++) {
+        current := (remainder << 32) | chunks[i];
+        chunks[i] = current / divisor;
+        remainder = current % divisor;
+    }
+    quotientHigh := (chunks[0] << 32) | chunks[1];
+    quotientLow := (chunks[2] << 32) | chunks[3];
+    return ((quotientHigh -> varuint(128)) << 64) | (quotientLow -> varuint(128)), remainder;
+}
+
 // decimalDigits returns mantissa * 2^exponent exactly: decimal digits without
 // leading zeros and a scale, so the value is digits * 10^-scale. Base-1e9
 // limbs and chunked powers keep extreme exponents fast; every intermediate
 // stays below signed 64-bit overflow.
 func decimalDigits(mantissa varuint(128), exponent int) (string, int) {
     limbs := []int{};
-    for (; mantissa > 0; mantissa /= 1000000000) limbs.append((mantissa % 1000000000) -> int);
+    for (; mantissa > 0;) {
+        quotient, remainder := divideSmall(mantissa, 1000000000);
+        limbs.append(remainder -> int);
+        mantissa = quotient;
+    }
     if (len(limbs) == 0) limbs.append(0);
     negative := exponent < 0;
     remaining := negative ? -exponent : exponent;
