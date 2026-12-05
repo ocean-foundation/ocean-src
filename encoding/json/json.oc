@@ -82,18 +82,7 @@ func encode(value any, depth int) Result<string> {
             if (parsed.hasError()) return Result<string>.error("json: invalid Number");
             v := parsed.unwrap();
             switch (v.(type)) {
-                case float:
-            text := io.FormatFloat(value.(float));
-            if (!Valid(text)) return Result<string>.error("json: non-finite float");
-            return Result<string>.value(text);
-        case f32: return encode(value.(f32) -> float, depth);
-        case i32: return encode(value.(i32) -> int, depth);
-        case i16: return encode(value.(i16) -> int, depth);
-        case i8: return encode(value.(i8) -> int, depth);
-        case u32: return encode(value.(u32) -> uint, depth);
-        case u16: return encode(value.(u16) -> uint, depth);
-        case u8: return encode(value.(u8) -> uint, depth);
-        case Number:
+                case Number:
                     if (v.(Number).Text != text) return Result<string>.error("json: invalid Number");
                     return Result<string>.value(text);
                 default: return Result<string>.error("json: invalid Number");
