@@ -21,6 +21,12 @@ age := object["Age"].(json.Number).Int64().unwrap();
 - `Valid(text string) bool` checks an entire JSON document.
 - `Compact(text string) Result<string>` removes insignificant whitespace from a
   valid document.
+- `Indent(text, prefix, indent string) Result<string>` puts each array element
+  and object member on its own line. Every line after the first starts with
+  `prefix` plus one `indent` per nesting level; empty arrays and objects stay
+  `[]` and `{}`, and a colon is followed by one space.
+  `MarshalIndent(value any, prefix, indent string) Result<string>` is `Marshal`
+  followed by `Indent`.
 - `Marshaler { MarshalJSON() Result<string> }` lets a type encode itself.
   Marshal calls it wherever such a value appears (top level, struct field, map
   value, or array element), returns its error unchanged, and rejects output
@@ -56,7 +62,7 @@ than float64. Struct encoding includes exported fields (names starting with an u
 letter) under their exact names, in declaration order; unexported fields are
 omitted. Struct tags are not implemented; use Marshaler to rename fields.
 Fixed arrays, pointers, concrete maps such as `map[string]int`, streaming
-encoders/decoders, indentation, and struct decoding are not implemented.
+encoders/decoders, and struct decoding are not implemented.
 
 Requires the compiler's interface-array mutation, enum tuple boxing, and boxed
 array ownership fixes. Run `ocean test encoding/json` with the matching compiler

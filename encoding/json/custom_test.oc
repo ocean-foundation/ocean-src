@@ -59,3 +59,17 @@ func TestCompact(t *testing.T) {
     if (Compact(" { \"a b\" : [ 1 , \" x \\\" y \" ] } ").unwrap() != "{\"a b\":[1,\" x \\\" y \"]}") t.Fatal("Compact keeps string spacing");
     if (!Compact("[1,]").hasError()) t.Fatal("Compact rejects invalid JSON");
 }
+
+struct box { Name string; Tags []string; Empty mixed []any; Inner person; }
+
+func TestIndent(t *testing.T) {
+    empty: mixed []any = {};
+    expected := "{\n  \"Empty\": [],\n  \"Inner\": {\n    \"Age\": 3,\n    \"Name\": \"x\"\n  },\n  \"Name\": \"a, \\\"b\\\": [c]\",\n  \"Tags\": [\n    \"t1\",\n    \"t2\"\n  ]\n}";
+    object := map[string]any{"Name": "a, \"b\": [c]", "Tags": []string{"t1", "t2"}, "Empty": empty, "Inner": map[string]any{"Name": "x", "Age": 3}};
+    indented := MarshalIndent(object, "", "  ").unwrap();
+    if (indented != expected) t.Fatalf("MarshalIndent:\n{}", indented);
+    if (Compact(indented).unwrap() != Marshal(object).unwrap()) t.Fatal("Indent and Compact round trip");
+    if (Indent("[1,{}]", "> ", "\t").unwrap() != "[\n> \t1,\n> \t{}\n> ]") t.Fatal("Indent prefix");
+    if (Indent(" 7 ", "", "  ").unwrap() != "7") t.Fatal("Indent scalar");
+    if (!Indent("{", "", " ").hasError() || !MarshalIndent(broken{}, "", " ").hasError()) t.Fatal("Indent errors");
+}
