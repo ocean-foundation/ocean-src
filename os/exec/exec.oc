@@ -26,8 +26,10 @@ extern buffer<i8> ocean_process_lookpath(buffer<i8> name);
 extern void free(*void pointer);
 
 // Timeout (nanoseconds, 0 for none) and Cancel bound how long Run and a
-// started Process's Wait may take; on expiry the process is killed.
-struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; Timeout int; Cancel *Cancellation; used bool; input string; hasInput bool; }
+// started Process's Wait may take; on expiry the process is killed. Process
+// is set once the command starts in the background (Start, or Run with a
+// Timeout or Cancel); it shares state with the Process that Start returns.
+struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; Timeout int; Cancel *Cancellation; Process Optional<Process>; used bool; input string; hasInput bool; }
 
 // Cancellation stops commands that use it from another thread. Keep it at a
 // stable address and never copy it after first use. Cancellation is permanent.
@@ -155,6 +157,7 @@ func (c *Cmd) Start() Result<Process> {
     process: Process;
     forward panic started := c.execute(false, false, Optional<*Process>.value(&process));
     if (started.hasError()) return Result<Process>.error(started.error());
+    c.Process = Optional<Process>.value(process);
     return Result<Process>.value(process);
 }
 
@@ -262,6 +265,8 @@ func (c *Cmd) Run() Result<int> {
         forward panic started := c.Start();
         if (started.hasError()) return Result<int>.error(started.error());
         process := started.unwrap();
+        // If the kill on expiry fails, the child may still be running; it stays
+        // reachable through c.Process so the caller can Kill and Wait it.
         result := process.Wait();
         c.ExitCode = process.ExitCode;
         return result;

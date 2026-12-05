@@ -223,6 +223,17 @@ func TestFailedKillStopsWaiting(t *testing.T) {
     killHandle = original;
     process.Kill().unwrap();
     process.Wait();
+
+    killHandle = func(handle int) int { return 1; };
+    bounded := Command("sleep", "30");
+    bounded.Timeout = 50 * time.Millisecond;
+    ran := bounded.Run();
+    killHandle = original;
+    if (!ran.hasError() || !bounded.Process.hasValue()) t.Fatal("Run must keep a child it could not kill reachable");
+    left := bounded.Process.unwrap();
+    if (left.Poll().unwrap()) t.Fatal("the child should still be running");
+    left.Kill().unwrap();
+    if (!left.Wait().hasError() || left.Signal != 9) t.Fatal("the caller can stop and reap the child");
     if (!result.hasError() || result.error() != "exec: command timed out, and the process could not be killed") t.Fatalf("failed kill: {}", result.hasError() ? result.error() : "no error");
     if (time.Monotonic() - start > 10 * time.Second) t.Fatal("Wait kept polling after the kill failed");
 }

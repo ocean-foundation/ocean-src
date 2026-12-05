@@ -19,7 +19,9 @@ output = command.CombinedOutput().unwrap();
 - `LookPath(name string) Result<string>` finds an executable using PATH, or checks
   an explicit path. Implicit relative PATH results are rejected.
 - `Cmd` has `Path`, `Args` (arguments excluding argv[0]), `Dir`, `Env`,
-  `ExitCode`, `Timeout`, and `Cancel` fields. Empty Dir inherits the working directory. Empty Env inherits
+  `ExitCode`, `Timeout`, `Cancel`, and `Process` fields. `Process` is an
+  `Optional<Process>` set when the command starts in the background (`Start`,
+  or `Run` with a `Timeout` or `Cancel`). Empty Dir inherits the working directory. Empty Env inherits
   the environment; a nonempty Env replaces it with `KEY=value` strings.
 - `Run() Result<int>` inherits standard streams and returns the zero exit code on
   success. `Output() Result<string>` captures stdout and inherits stderr.
@@ -30,6 +32,9 @@ output = command.CombinedOutput().unwrap();
   and the `Wait` of a process started from the command. When the timeout
   passes or the cancellation fires, the process is killed and the call returns
   `exec: command timed out` or `exec: command canceled`; `ExitCode` is -1.
+  If that kill fails, the call returns at once with an error ending in
+  `and the process could not be killed`; the child may still be running, so
+  stop and reap it through `Cmd.Process` (`Kill`, then `Wait`).
   `Output` and `CombinedOutput` don't support them yet: with either set they
   return an error without starting the process (see below).
 - `Cancellation` has `Cancel()` and `Canceled()`. Its zero value works; keep it
