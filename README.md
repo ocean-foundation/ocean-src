@@ -303,8 +303,8 @@ Commands use native threads; updates stay on the application thread. See the
 for lifecycle, I/O, and cancellation rules.
 
 [`time`](time/README.md) provides `Sleep(nanoseconds int)` and nanosecond-based
-units: `time.Sleep(10 * time.Millisecond)`. Unit values are ordinary exported
-integers, treated as constants by convention until Ocean gains constant declarations.
+units: `time.Sleep(10 * time.Millisecond)`. Unit values are
+`const int` bindings.
 
 [`math`](math/README.md) provides floating-point trigonometry, powers,
 logarithms, roots, rounding, and IEEE helpers without C extern functions.

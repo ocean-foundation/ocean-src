@@ -18,19 +18,19 @@ extern i32 curl_multi_perform(*void multi, *i32 running);
 extern i32 curl_multi_poll(*void multi, *void extra, u32 count, i32 milliseconds, *i32 ready);
 extern *const message curl_multi_info_read(*void multi, *i32 remaining);
 extern *const versionInfo curl_version_info(i32 age);
-// Stable public libcurl ABI constants (curl/curl.h); Ocean has no const yet.
-optURL: i32 = 10002;
-optProxy: i32 = 10004;
-optCAInfo: i32 = 10065;
-optConnectOnly: i32 = 141;
-optNoSignal: i32 = 99;
-optVerifyPeer: i32 = 64;
-optVerifyHost: i32 = 81;
-optSSLVersion: i32 = 32;
-optSSLOptions: i32 = 216;
-optProtocols: i32 = 181;
-optHTTPVersion: i32 = 84;
-curlAgain: i32 = 81;
+// Stable public libcurl ABI constants (curl/curl.h).
+optURL: const i32 = 10002;
+optProxy: const i32 = 10004;
+optCAInfo: const i32 = 10065;
+optConnectOnly: const i32 = 141;
+optNoSignal: const i32 = 99;
+optVerifyPeer: const i32 = 64;
+optVerifyHost: const i32 = 81;
+optSSLVersion: const i32 = 32;
+optSSLOptions: const i32 = 216;
+optProtocols: const i32 = 181;
+optHTTPVersion: const i32 = 84;
+curlAgain: const i32 = 81;
 struct message { kind i32; easy *void; result i32; }
 struct versionInfo { age i32; version *void; number u32; host *void; features i32; }
 

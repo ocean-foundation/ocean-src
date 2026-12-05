@@ -27,7 +27,7 @@ float`**. Classification functions return `bool`; bit conversion uses `uint`.
 `Inf` returns negative infinity for a negative sign and positive infinity otherwise.
 `IsInf` accepts either infinity when sign is zero, and the specified sign otherwise.
 Complex functions are in [math/cmplx](cmplx/README.md).
-Constants are ordinary exported bindings; treat them as read-only by convention.
+Constants are `const float` bindings.
 
 `Round` rounds ties away from zero. `Mod` uses a quotient truncated toward zero
 and preserves the dividend's sign, including signed zero. `Min` and `Max`

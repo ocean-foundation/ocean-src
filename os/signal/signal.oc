@@ -13,9 +13,9 @@ target macos { blockSignals: const int = 1; unblockSignals: const int = 2; }
 target !macos { blockSignals: const int = 0; unblockSignals: const int = 1; }
 
 // Signal numbers (the same on Linux and macOS).
-Hangup := 1;
-Interrupt := 2;
-Terminate := 15;
+Hangup: const int = 1;
+Interrupt: const int = 2;
+Terminate: const int = 15;
 
 target linux, macos {
     func signalSet() native.Sigset {

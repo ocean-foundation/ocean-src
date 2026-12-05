@@ -5,9 +5,9 @@ package unicode;
 // Invalid code points (negative or above MaxRune) have no properties.
 
 // MaxRune is the largest Unicode code point.
-MaxRune := 1114111;
+MaxRune: const int = 1114111;
 // ReplacementChar is U+FFFD, used in place of invalid input.
-ReplacementChar := 65533;
+ReplacementChar: const int = 65533;
 
 func inRanges(table *[]int, c int) bool {
     lo := 0;

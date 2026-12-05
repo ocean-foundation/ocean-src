@@ -8,11 +8,11 @@ import "sort";
 // "os: mkdir /tmp/x: File exists".
 
 // Mode type bits, as in POSIX st_mode.
-ModeType := 61440;     // S_IFMT
-ModeDir := 16384;      // S_IFDIR
-ModeRegular := 32768;  // S_IFREG
-ModeSymlink := 40960;  // S_IFLNK
-ModePerm := 511;       // permission bits (0777)
+ModeType: const int = 61440;     // S_IFMT
+ModeDir: const int = 16384;      // S_IFDIR
+ModeRegular: const int = 32768;  // S_IFREG
+ModeSymlink: const int = 40960;  // S_IFLNK
+ModePerm: const int = 511;       // permission bits (0777)
 
 // FileInfo describes a file. ModTime is in nanoseconds since the Unix epoch
 // (whole seconds on Windows). Mode holds the type and permission bits.
