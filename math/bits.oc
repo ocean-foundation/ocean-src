@@ -1,0 +1,32 @@
+package math;
+
+// IEEE bit patterns of the other float types, as Float64bits and
+// Float64frombits give them for float.
+
+func Float32bits(x f32) u32 { raw: *void = &x; return *(raw -> (*u32)); }
+func Float32frombits(bits u32) f32 { raw: *void = &bits; return *(raw -> (*f32)); }
+
+// Float16bits and Float16frombits use IEEE binary16 (f16).
+func Float16bits(x f16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
+func Float16frombits(bits u16) f16 { raw: *void = &bits; return *(raw -> (*f16)); }
+
+// BFloat16bits and BFloat16frombits use bfloat16 (bf16): the top half of a
+// binary32.
+func BFloat16bits(x bf16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
+func BFloat16frombits(bits u16) bf16 { raw: *void = &bits; return *(raw -> (*bf16)); }
+
+// Float128bits and Float128frombits use IEEE binary128 (f128).
+func Float128bits(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
+func Float128frombits(bits varuint(128)) f128 { raw: *void = &bits; return *(raw -> (*f128)); }
+
+target x86_64 {
+    // Float80bits and Float80frombits use the x87 80-bit format (f80) in the
+    // low 80 bits: a 64-bit significand with an explicit leading bit, then
+    // the 15-bit exponent and the sign.
+    func Float80bits(x f80) varuint(80) { raw: *void = &x; return *(raw -> (*varuint(80))); }
+    func Float80frombits(bits varuint(80)) f80 {
+        storage: varuint(128) = bits;
+        raw: *void = &storage;
+        return *(raw -> (*f80));
+    }
+}

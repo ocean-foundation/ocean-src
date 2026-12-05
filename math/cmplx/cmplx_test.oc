@@ -1,0 +1,35 @@
+package cmplx_test;
+
+import "math";
+import "math/cmplx";
+import "testing";
+
+func near(a complex128, b complex128) bool { return cmplx.Abs(a - b) <= 1e-12 * (1 + cmplx.Abs(b)); }
+
+func TestBasics(t *testing.T) {
+    z := complex(3.0, 4.0);
+    if (cmplx.Abs(z) != 5) t.Error("Abs");
+    if (cmplx.Conj(z) != complex(3.0, -4.0)) t.Error("Conj");
+    r, theta := cmplx.Polar(z);
+    if (!near(cmplx.Rect(r, theta), z)) t.Error("Polar and Rect");
+    if (math.Abs(cmplx.Phase(complex(-1.0, 0.0)) - math.Pi) > 1e-15) t.Error("Phase of -1");
+    if (!cmplx.IsInf(cmplx.Inf()) || cmplx.IsNaN(cmplx.Inf()) || !cmplx.IsNaN(cmplx.NaN())) t.Error("classification");
+}
+
+func TestElementary(t *testing.T) {
+    i := complex(0.0, 1.0);
+    if (!near(cmplx.Exp(complex(0.0, math.Pi)), complex(-1.0, 0.0))) t.Error("Euler's identity");
+    if (!near(cmplx.Log(complex(-1.0, 0.0)), complex(0.0, math.Pi))) t.Error("Log(-1)");
+    if (cmplx.Sqrt(complex(-4.0, 0.0)) != complex(0.0, 2.0)) t.Error("Sqrt(-4)");
+    if (cmplx.Sqrt(complex(-4.0, -0.0)) != complex(0.0, -2.0)) t.Error("Sqrt below the cut");
+    if (!near(cmplx.Sqrt(i) * cmplx.Sqrt(i), i)) t.Error("Sqrt(i)^2");
+    if (!near(cmplx.Pow(i, i), complex(math.Exp(-math.Pi / 2), 0.0))) t.Error("i^i");
+    if (cmplx.Pow(complex(0.0, 0.0), complex(0.0, 0.0)) != complex(1.0, 0.0)) t.Error("0^0");
+    z := complex(0.5, 0.25);
+    s := cmplx.Sin(z);
+    c := cmplx.Cos(z);
+    if (!near(s * s + c * c, complex(1.0, 0.0))) t.Error("sin^2 + cos^2");
+    if (!near(cmplx.Exp(cmplx.Log(z)), z)) t.Error("Exp(Log(z))");
+    if (!near(cmplx.Tan(z), s / c)) t.Error("Tan");
+    if (!near(cmplx.Log10(complex(100.0, 0.0)), complex(2.0, 0.0))) t.Error("Log10");
+}

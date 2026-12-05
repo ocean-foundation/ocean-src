@@ -394,3 +394,20 @@ func TestReferenceValues(t *testing.T) {
     }
 }
 
+
+func TestWideFloatBits(t *testing.T) {
+    if (math.Float32bits(1.0) != 0x3f800000 || math.Float32frombits(0x40490fdb) != (3.14159274 -> f32)) t.Error("f32 bits");
+    half: f16 = 1.0;
+    if (math.Float16bits(half) != 0x3c00 || math.Float16frombits(0xc000) != (-2.0 -> f16)) t.Error("f16 bits");
+    brain: bf16 = 1.0;
+    if (math.BFloat16bits(brain) != 0x3f80 || math.BFloat16frombits(0x4000) != (2.0 -> bf16)) t.Error("bf16 bits");
+    quad: f128 = 1.0;
+    if (math.Float128bits(quad) != (0x3fff -> varuint(128)) << 112) t.Error("f128 bits");
+    if (math.Float128frombits(math.Float128bits(quad)) != quad) t.Error("f128 round trip");
+    target x86_64 {
+        extended: f80 = 1.0;
+        expected := ((0x3fff -> varuint(80)) << 64) | ((1 -> varuint(80)) << 63);
+        if (math.Float80bits(extended) != expected) t.Error("f80 bits");
+        if (math.Float80frombits(expected) != extended) t.Error("f80 round trip");
+    }
+}

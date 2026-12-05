@@ -1,0 +1,113 @@
+package cmplx;
+
+import "math";
+
+// Complex mathematics for complex128, built on the math package. Angles are
+// radians; branch cuts follow the principal values, with the cut of Log,
+// Sqrt and Pow along the negative real axis.
+
+// Abs returns |z|, without overflow for large parts.
+func Abs(z complex128) float { return math.Hypot(real(z), imag(z)); }
+
+// Phase returns the argument of z, in [-Pi, Pi].
+func Phase(z complex128) float { return math.Atan2(imag(z), real(z)); }
+
+// Polar returns the absolute value and phase of z.
+func Polar(z complex128) (float, float) { return Abs(z), Phase(z); }
+
+// Rect returns the complex number with absolute value r and phase theta.
+func Rect(r float, theta float) complex128 { return complex(r * math.Cos(theta), r * math.Sin(theta)); }
+
+// Conj returns the complex conjugate of z.
+func Conj(z complex128) complex128 { return complex(real(z), -imag(z)); }
+
+// Inf returns a complex infinity, complex(+Inf, +Inf).
+func Inf() complex128 { return complex(math.Inf(1), math.Inf(1)); }
+
+// NaN returns a complex not-a-number.
+func NaN() complex128 { return complex(math.NaN(), math.NaN()); }
+
+// IsInf reports whether either part of z is infinite.
+func IsInf(z complex128) bool { return math.IsInf(real(z), 0) || math.IsInf(imag(z), 0); }
+
+// IsNaN reports whether either part of z is NaN and neither is infinite.
+func IsNaN(z complex128) bool {
+    if (IsInf(z)) return false;
+    return math.IsNaN(real(z)) || math.IsNaN(imag(z));
+}
+
+// Exp returns e^z.
+func Exp(z complex128) complex128 {
+    r := math.Exp(real(z));
+    if (imag(z) == 0) return complex(r, imag(z));
+    return complex(r * math.Cos(imag(z)), r * math.Sin(imag(z)));
+}
+
+// Log returns the natural logarithm of z.
+func Log(z complex128) complex128 { return complex(math.Log(Abs(z)), Phase(z)); }
+
+// Log10 returns the base-10 logarithm of z.
+func Log10(z complex128) complex128 {
+    l := Log(z);
+    return complex(real(l) / 2.302585092994046, imag(l) / 2.302585092994046);
+}
+
+// Sqrt returns the principal square root of z, whose real part is never
+// negative.
+func Sqrt(z complex128) complex128 {
+    x := real(z);
+    y := imag(z);
+    if (y == 0) {
+        if (x >= 0) return complex(math.Sqrt(x), y);
+        return complex(0.0, math.Copysign(math.Sqrt(-x), y));
+    }
+    if (math.IsInf(y, 0)) return complex(math.Inf(1), y);
+    t := math.Sqrt((Abs(z) + math.Abs(x)) / 2);
+    if (x >= 0) return complex(t, y / (2 * t));
+    return complex(math.Abs(y) / (2 * t), math.Copysign(t, y));
+}
+
+// Pow returns x^y. Pow(0, y) is 1 for y == 0, 0 when real(y) > 0, and
+// complex infinity otherwise.
+func Pow(x complex128, y complex128) complex128 {
+    if (x == complex(0.0, 0.0)) {
+        if (y == complex(0.0, 0.0)) return complex(1.0, 0.0);
+        if (real(y) > 0) return complex(0.0, 0.0);
+        return Inf();
+    }
+    modulus := Abs(x);
+    theta := Phase(x);
+    r := math.Pow(modulus, real(y));
+    angle := theta * real(y);
+    if (imag(y) != 0) {
+        r *= math.Exp(-imag(y) * theta);
+        angle += imag(y) * math.Log(modulus);
+    }
+    return Rect(r, angle);
+}
+
+// coshSinh returns cosh(x) and sinh(x), keeping sinh accurate near zero.
+func coshSinh(x float) (float, float) {
+    if (math.Abs(x) < 0.25) {
+        square := x * x;
+        sinh := x * (1 + square / 6 * (1 + square / 20 * (1 + square / 42 * (1 + square / 72))));
+        return math.Sqrt(1 + sinh * sinh), sinh;
+    }
+    e := math.Exp(x);
+    return (e + 1 / e) / 2, (e - 1 / e) / 2;
+}
+
+// Sin returns the sine of z.
+func Sin(z complex128) complex128 {
+    c, s := coshSinh(imag(z));
+    return complex(math.Sin(real(z)) * c, math.Cos(real(z)) * s);
+}
+
+// Cos returns the cosine of z.
+func Cos(z complex128) complex128 {
+    c, s := coshSinh(imag(z));
+    return complex(math.Cos(real(z)) * c, -math.Sin(real(z)) * s);
+}
+
+// Tan returns the tangent of z.
+func Tan(z complex128) complex128 { return Sin(z) / Cos(z); }
