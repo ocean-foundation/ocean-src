@@ -7,6 +7,9 @@ import "reflect";
 struct Number { Text string; }
 func (n Number) Int64() Result<int> { return io.ParseInt(n.Text); }
 func (n Number) Float64() Result<float> { return io.ParseFloat(n.Text); }
+// Float32 and Float128 parse the number to the nearest f32 or f128.
+func (n Number) Float32() Result<f32> { return io.ParseFloat32(n.Text); }
+func (n Number) Float128() Result<f128> { return io.ParseFloat128(n.Text); }
 func quote(text string) string {
     out := "\"";
     hex := "0123456789abcdef";
@@ -70,6 +73,14 @@ func encode(value any, depth int) Result<string> {
             if (!Valid(text)) return Result<string>.error("json: non-finite float");
             return Result<string>.value(text);
         case f32: return encode(value.(f32) -> float, depth);
+        case f16: return encode(value.(f16) -> float, depth);
+        case bf16: return encode(value.(bf16) -> float, depth);
+        case complex<f16>, complex64, complex128, complex<f128>:
+            return Result<string>.error("json: complex numbers have no JSON form");
+        case f128:
+            text := io.FormatFloat128(value.(f128));
+            if (!Valid(text)) return Result<string>.error("json: non-finite float");
+            return Result<string>.value(text);
         case i32: return encode(value.(i32) -> int, depth);
         case i16: return encode(value.(i16) -> int, depth);
         case i8: return encode(value.(i8) -> int, depth);
@@ -122,6 +133,14 @@ func encode(value any, depth int) Result<string> {
             }
             return Result<string>.value(out + "}");
         default:
+            target x86_64 {
+                if (x, ok := value.(f80); ok) {
+                    text := io.FormatFloat80(x);
+                    if (!Valid(text)) return Result<string>.error("json: non-finite float");
+                    return Result<string>.value(text);
+                }
+                if (_, ok := value.(complex<f80>); ok) return Result<string>.error("json: complex numbers have no JSON form");
+            }
             if (reflect.IsStruct(value)) {
                 out := "{";
                 first := true;
