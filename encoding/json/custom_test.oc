@@ -1,0 +1,61 @@
+package json;
+import "testing";
+
+struct celsius { degrees int; }
+func (c celsius) MarshalJSON() Result<string> { return Result<string>.value(" { \"C\" : " + itoaTest(c.degrees) + " } "); }
+
+struct broken {}
+func (b broken) MarshalJSON() Result<string> { return Result<string>.value("{oops"); }
+
+struct failing {}
+func (f failing) MarshalJSON() Result<string> { return Result<string>.error("failing: no value"); }
+
+struct reading { Label string; Temp celsius; }
+
+struct point { x int; y int; }
+func (p *point) UnmarshalJSON(text string) Result<bool> {
+    decoded := Unmarshal(text);
+    if (decoded.hasError()) return Result<bool>.error(decoded.error());
+    switch (pair := decoded.unwrap().(type)) {
+        case mixed []any:
+            if (len(pair) != 2) return Result<bool>.error("point: expected two numbers");
+            p.x = pair[0].(Number).Int64().unwrap();
+            p.y = pair[1].(Number).Int64().unwrap();
+            return Result<bool>.value(true);
+    }
+    return Result<bool>.error("point: expected an array");
+}
+
+func itoaTest(n int) string {
+    if (n == 0) return "0";
+    digits := []i8{};
+    negative := n < 0;
+    if (negative) n = -n;
+    for (n > 0) { digits.prepend(('0' + n % 10) -> i8); n = n / 10; }
+    if (negative) digits.prepend('-');
+    return digits -> string;
+}
+
+func TestMarshaler(t *testing.T) {
+    if (Marshal(celsius{21}).unwrap() != "{\"C\":21}") t.Fatal("MarshalJSON output is compacted");
+    nested := Marshal(reading{"kitchen", celsius{-3}}).unwrap();
+    if (nested != "{\"Label\":\"kitchen\",\"Temp\":{\"C\":-3}}") t.Fatalf("nested Marshaler: {}", nested);
+    items: mixed []any = {celsius{1}, 2};
+    if (Marshal(items).unwrap() != "[{\"C\":1},2]") t.Fatal("Marshaler inside an array");
+    bad := Marshal(broken{});
+    if (!bad.hasError() || bad.error() != "json: MarshalJSON returned invalid JSON") t.Fatal("invalid MarshalJSON output");
+    failed := Marshal(failing{});
+    if (!failed.hasError() || failed.error() != "failing: no value") t.Fatal("MarshalJSON error is returned");
+}
+
+func TestUnmarshaler(t *testing.T) {
+    p: point;
+    if (UnmarshalTo(" [3, -4] ", &p).hasError() || p.x != 3 || p.y != -4) t.Fatal("UnmarshalTo");
+    if (!UnmarshalTo("[1,", &p).hasError()) t.Fatal("invalid JSON reaches UnmarshalJSON");
+    if (!UnmarshalTo("{\"x\":1}", &p).hasError()) t.Fatal("UnmarshalJSON error is returned");
+}
+
+func TestCompact(t *testing.T) {
+    if (Compact(" { \"a b\" : [ 1 , \" x \\\" y \" ] } ").unwrap() != "{\"a b\":[1,\" x \\\" y \"]}") t.Fatal("Compact keeps string spacing");
+    if (!Compact("[1,]").hasError()) t.Fatal("Compact rejects invalid JSON");
+}

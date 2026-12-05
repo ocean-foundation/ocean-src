@@ -1,0 +1,23 @@
+package json;
+
+// Compact removes insignificant whitespace from a JSON document.
+func Compact(text string) Result<string> {
+    if (!Valid(text)) return Result<string>.error(Unmarshal(text).error());
+    out := []i8{};
+    inString := false;
+    escaped := false;
+    for (i := 0; i < len(text); i++) {
+        c := text[i];
+        if (inString) {
+            out.append(c);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') inString = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (c == '"') inString = true;
+        out.append(c);
+    }
+    return Result<string>.value(out -> string);
+}

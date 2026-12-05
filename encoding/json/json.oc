@@ -21,12 +21,39 @@ func quote(text string) string {
 }
 func Marshal(value any) Result<string> { return encode(value, 0); }
 
+// Marshaler is implemented by types that encode themselves. Marshal calls
+// MarshalJSON for such a value, wherever it appears, and checks that the
+// result is valid JSON before compacting and embedding it.
+interface Marshaler { MarshalJSON() Result<string>; }
+
+// Unmarshaler is implemented by types that decode themselves, usually with a
+// pointer receiver. UnmarshalTo passes it one complete, valid JSON document.
+interface Unmarshaler { UnmarshalJSON(text string) Result<bool>; }
+
+// UnmarshalTo validates text and hands it to target.UnmarshalJSON. Inside
+// UnmarshalJSON, Unmarshal gives the generic decoded value to read fields from.
+func UnmarshalTo(text string, target Unmarshaler) Result<bool> {
+    if (!Valid(text)) {
+        checked := Unmarshal(text);
+        return Result<bool>.error(checked.error());
+    }
+    return target.UnmarshalJSON(text);
+}
+
 // exported reports whether a struct field name starts with an uppercase
 // letter; only those fields are encoded.
 func exported(name string) bool { return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'; }
 func encode(value any, depth int) Result<string> {
     if (depth > 128) return Result<string>.error("json: maximum nesting exceeded");
     if (value == null) return Result<string>.value("null");
+    switch (custom := value.(type)) {
+        case Marshaler:
+            produced := custom.MarshalJSON();
+            if (produced.hasError()) return produced;
+            compacted := Compact(produced.unwrap());
+            if (compacted.hasError()) return Result<string>.error("json: MarshalJSON returned invalid JSON");
+            return compacted;
+    }
     switch (value.(type)) {
         case string:
             text := value.(string);

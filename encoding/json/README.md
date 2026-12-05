@@ -19,6 +19,29 @@ age := object["Age"].(json.Number).Int64().unwrap();
 - `Unmarshal(text string) Result<any>` decodes to null, bool, string, `Number`,
   `mixed []any`, or `map[string]any`. Duplicate object keys retain the last value.
 - `Valid(text string) bool` checks an entire JSON document.
+- `Compact(text string) Result<string>` removes insignificant whitespace from a
+  valid document.
+- `Marshaler { MarshalJSON() Result<string> }` lets a type encode itself.
+  Marshal calls it wherever such a value appears (top level, struct field, map
+  value, or array element), returns its error unchanged, and rejects output
+  that isn't valid JSON. The output is compacted before it is embedded.
+- `Unmarshaler { UnmarshalJSON(text string) Result<bool> }` lets a type decode
+  itself, normally with a pointer receiver. `UnmarshalTo(text string, target
+  Unmarshaler) Result<bool>` validates the document and passes it to
+  `target.UnmarshalJSON`; call `Unmarshal(text)` there to read the generic value:
+
+```ocean
+struct Point { x int; y int; }
+func (p *Point) UnmarshalJSON(text string) Result<bool> {
+    pair := json.Unmarshal(text).unwrap().(mixed []any);
+    p.x = pair[0].(json.Number).Int64().unwrap();
+    p.y = pair[1].(json.Number).Int64().unwrap();
+    return Result<bool>.value(true);
+}
+
+point: Point;
+json.UnmarshalTo("[3, 4]", &point).unwrap();
+```
 - `Number { Text string }` preserves the original JSON number, including large
   integers and exponents. `Int64() Result<int>` and `Float64() Result<float>`
   convert it with range checking. Marshal validates Number before emitting it.
@@ -31,7 +54,7 @@ Differences from Go: input and output are strings; Unmarshal returns a dynamic
 value rather than assigning through a pointer. Numbers always use Number rather
 than float64. Struct encoding includes exported fields (names starting with an uppercase
 letter) under their exact names, in declaration order; unexported fields are
-omitted. Struct tags are not implemented.
+omitted. Struct tags are not implemented; use Marshaler to rename fields.
 Fixed arrays, pointers, concrete maps such as `map[string]int`, streaming
 encoders/decoders, indentation, and struct decoding are not implemented.
 
