@@ -23,7 +23,7 @@ func columns(scalar int) int {
         (scalar >= 65072 && scalar <= 65135) || (scalar >= 65281 && scalar <= 65376) ||
         (scalar >= 65504 && scalar <= 65510) || (scalar >= 127744 && scalar <= 129791) ||
         (scalar >= 126976 && scalar <= 127023) || (scalar >= 127488 && scalar <= 127569) ||
-        (scalar >= 129792 && scalar <= 130047) || (scalar >= 131072 && scalar <= 262141)) return 2;
+        (scalar >= 131072 && scalar <= 262141)) return 2;
     return 1;
 }
 
@@ -42,21 +42,36 @@ func emojiPresentation(scalar int) bool {
     return false;
 }
 
-// widthState carries the previous scalar so that emoji ZWJ sequences and
-// regional-indicator flag pairs occupy one two-column cell.
-struct widthState { joining bool; regional bool; }
+// emoji reports scalars that can take part in emoji ZWJ sequences.
+func emoji(scalar int) bool {
+    return emojiPresentation(scalar) || (scalar >= 9728 && scalar <= 10175) ||
+        (scalar >= 126976 && scalar <= 129791);
+}
+
+// widthState carries the previous scalar so that emoji ZWJ sequences,
+// skin-tone modifiers, and regional-indicator flag pairs occupy one
+// two-column cell. Joining applies only between emoji.
+struct widthState { joining bool; regional bool; afterEmoji bool; }
 
 func (state *widthState) advance(scalar int) int {
-    if (scalar == 8205) { state.joining = true; return 0; }
+    if (scalar == 8205) { state.joining = state.afterEmoji; return 0; }
+    if (scalar >= 127995 && scalar <= 127999) {
+        state.joining = false; state.regional = false;
+        if (state.afterEmoji) return 0;
+        // A modifier without a base is drawn alone and modifies nothing after it.
+        return 2;
+    }
     count := columns(scalar);
-    if (state.joining && count > 0) { state.joining = false; state.regional = false; return 0; }
+    joined := state.joining && emoji(scalar);
     state.joining = false;
+    if (joined) { state.regional = false; state.afterEmoji = true; return 0; }
     if (scalar >= 127462 && scalar <= 127487) {
+        state.afterEmoji = true;
         if (state.regional) { state.regional = false; return 0; }
         state.regional = true;
         return 2;
     }
-    if (count > 0) state.regional = false;
+    if (count > 0) { state.regional = false; state.afterEmoji = emoji(scalar); }
     return count;
 }
 // A tab can expand to at most eight spaces; reserve once for the worst case.
@@ -95,6 +110,7 @@ func frame(view string, size term.Size) (string, int) {
         }
         if (byte == 9) {
             spaces := 8 - column % 8;
+            widths = {};
             for (j := 0; j < spaces && column < width && !clipped; j++) { result[used] = 32; used++; column++; }
             i++; continue;
         }

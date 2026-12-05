@@ -78,12 +78,22 @@ func TestModifiedKeys(t *testing.T) {
         {"\x1b[97;9u", KeyMsg{"super+a", "", false}},
         {"\x1b[57414u", KeyMsg{"enter", "", false}},
         {"\x1b[1;2Z", KeyMsg{"shift+tab", "", false}},
+        {"\x1b[57417u", KeyMsg{"left", "", false}},
+        {"\x1b[57424;5u", KeyMsg{"ctrl+end", "", false}},
+        {"\x1b[57426u", KeyMsg{"delete", "", false}},
+        {"\x1b[57400u", KeyMsg{"rune", "1", false}},
+        {"\x1b[57413u", KeyMsg{"rune", "+", false}},
+        {"\x1b[97;4u", KeyMsg{"rune", "A", true}},
+        {"\x1b[49:33;4u", KeyMsg{"rune", "!", true}},
+        {"\x1b[49;4u", KeyMsg{"shift+rune", "1", true}},
+        {"\x1b[13~", KeyMsg{"f3", "", false}},
+        {"\x1b[13;5~", KeyMsg{"ctrl+f3", "", false}},
     };
     for (_, test := range cases) {
         messages := decodeAll(test.input, false);
         if (len(messages) != 1 || messages[0] != test.expected) t.Errorf("decoding {}", test.input[1:]);
     }
-    unknown := []string{"\x1b[57358u", "\x1b[1;5X", "\x1b[99999999999;5u"};
+    unknown := []string{"\x1b[57358u", "\x1b[57427u", "\x1b[1;5X", "\x1b[99999999999;5u"};
     for (_, input := range unknown) {
         messages := decodeAll(input, false);
         if (len(messages) != 1 || messages[0] != KeyMsg{"unknown", "", false}) t.Errorf("expected unknown for {}", input[1:]);
@@ -101,4 +111,19 @@ func TestEmojiWidths(t *testing.T) {
     if (clipped != "⌚⌚⌚⌚\x1b[0m") t.Fatal("emoji-presentation symbols are two columns");
     joiners, ignored2 := frame("a​b́c", term.Size{Width: 4, Height: 1});
     if (joiners != "a​b́c\x1b[0m") t.Fatal("zero-width scalars");
+}
+
+func TestWidthEdgeCases(t *testing.T) {
+    // Legacy-computing symbols such as U+1FB00 are one column wide.
+    sextants, ignored := frame("🬀🬀🬀🬀", term.Size{Width: 5, Height: 1});
+    if (sextants != "🬀🬀🬀🬀\x1b[0m") t.Fatal("legacy-computing symbols are narrow");
+    // ZWJ only joins emoji; joined letters still take a column each.
+    letters, ignored2 := frame("a\u200db\u200dc\u200dd\u200de", term.Size{Width: 4, Height: 1});
+    if (letters != "a\u200db\u200dc\u200d\x1b[0m") t.Fatalf("ZWJ between letters: {}", letters);
+    // A skin-tone modifier on its own is a wide character.
+    tone, ignored3 := frame("🏽🏽🏽", term.Size{Width: 5, Height: 1});
+    if (tone != "🏽🏽\x1b[0m") t.Fatal("standalone skin-tone modifier");
+    // Regional indicators separated by a tab do not pair.
+    flags, ignored4 := frame("🇺\t🇸", term.Size{Width: 9, Height: 1});
+    if (flags != "🇺      \x1b[0m") t.Fatalf("tab between regional indicators: {}", flags);
 }

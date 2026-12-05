@@ -66,18 +66,45 @@ func csiParameters(text string) ([]int, bool) {
     return values, true;
 }
 
+// keypadKeys maps kitty keypad codes 57399-57426 to key names: digits and
+// operators become runes, navigation keys use their usual names.
+keypadKeys: []string = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "/", "*", "-", "+",
+    "enter", "=", ",", "left", "right", "up", "down", "pgup", "pgdown", "home", "end", "insert", "delete"};
+
 func kittyKey(code int) (string, string) {
     switch (code) {
         case 9: return "tab", "";
-        case 13, 57414: return "enter", "";
+        case 13: return "enter", "";
         case 27: return "esc", "";
         case 8, 127: return "backspace", "";
         case 32: return "space", " ";
+    }
+    if (code >= 57399 && code <= 57426) {
+        name := keypadKeys[code - 57399];
+        if (code <= 57413 || code == 57415 || code == 57416) return "rune", name;
+        return name, "";
     }
     if (code < 32 || code > 1114111 || (code >= 55296 && code <= 57343) || (code >= 57344 && code <= 63743)) return "unknown", "";
     builder: strings.Builder;
     builder.WriteRune(code);
     return "rune", builder.String();
+}
+
+// shiftedCode returns the shifted-key subfield of a kitty key ("97:65;2u"
+// gives 65), or 0 when the terminal did not report one.
+func shiftedCode(parameters string) int {
+    value := 0;
+    field := 0;
+    for (i := 0; i < len(parameters); i++) {
+        c := parameters[i];
+        if (c == ';') break;
+        if (c == ':') { field++; if (field > 1) break; continue; }
+        if (field == 1 && c >= '0' && c <= '9') {
+            if (value > 21474836) return 0;
+            value = value * 10 + (c - '0') -> int;
+        }
+    }
+    return value;
 }
 
 // modifiedKey decodes CSI keys carrying modifier parameters, such as xterm's
@@ -104,7 +131,15 @@ func modifiedKey(sequence string) (KeyMsg, bool) {
             base = name;
             if (name == "rune" || name == "space") event.Text = text;
         }
-        if (name == "rune" && !ctrl && !superKey) shift = false;
+        if (name == "rune" && shift && !ctrl && !superKey) {
+            // Kitty reports the unshifted key. Use the shifted character when
+            // the terminal sends it, upper-case ASCII letters, and otherwise
+            // keep Shift in the key name.
+            shifted := shiftedCode(sequence[1:len(sequence) - 1]);
+            shiftedName, shiftedText := kittyKey(shifted);
+            if (shifted > 0 && shiftedName == "rune") { event.Text = shiftedText; shift = false; }
+            else if (len(text) == 1 && text[0] >= 'a' && text[0] <= 'z') { event.Text = strings.ToUpper(text); shift = false; }
+        }
     } else if (final == '~') {
         base = special("[" + io.Sprint(params[0]) + "~");
     } else {
@@ -141,6 +176,7 @@ func special(sequence string) string {
         case "[Q": return "f2";
         case "[R": return "f3";
         case "[S": return "f4";
+        case "[13~": return "f3";
         case "[1~": return "home";
         case "[2~": return "insert";
         case "[3~": return "delete";

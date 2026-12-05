@@ -189,21 +189,24 @@ func (program *Program) Run() Result<Model> {
             enabledMouse := output.Write("\x1b[?1006h\x1b[?1002h");
             if (enabledMouse == Result<int>.error) return Result<Model>.error(enabledMouse.(Result<int>.error));
         }
+        // Register each exit sequence only once its entry was written, so a
+        // failed push never pops a keyboard mode another program pushed.
         if (program.options.Paste) {
-            defer leaveMode(output, "\x1b[?2004l");
             entered := enterMode(output, "\x1b[?2004h");
             if (entered.hasError()) return Result<Model>.error(entered.error());
+            defer leaveMode(output, "\x1b[?2004l");
         }
         if (program.options.Focus) {
-            defer leaveMode(output, "\x1b[?1004l");
             entered := enterMode(output, "\x1b[?1004h");
             if (entered.hasError()) return Result<Model>.error(entered.error());
+            defer leaveMode(output, "\x1b[?1004l");
         }
         if (program.options.KeyboardEnhancements) {
-            // Push flag 1 (disambiguate escape codes); pop it on exit.
-            defer leaveMode(output, "\x1b[<u");
-            entered := enterMode(output, "\x1b[>1u");
+            // Push flags 1 (disambiguate escape codes) and 4 (report the
+            // shifted key); pop them on exit.
+            entered := enterMode(output, "\x1b[>5u");
             if (entered.hasError()) return Result<Model>.error(entered.error());
+            defer leaveMode(output, "\x1b[<u");
         }
         program.Send(WindowSizeMsg{size.Width, size.Height});
     }

@@ -85,7 +85,7 @@ Focus, and KeyboardEnhancements.
 `PasteMsg` holding the pasted bytes verbatim, including newlines and escape
 characters, instead of a stream of keys. `Focus: true` enables focus reports
 (mode 1004) as `FocusMsg`. `KeyboardEnhancements: true` pushes the kitty keyboard
-protocol's "disambiguate" flag, so terminals that support it report keys such
+protocol's "disambiguate" and "report alternate keys" flags, so terminals that support it report keys such
 as `ctrl+i` (distinct from `tab`), `ctrl+shift+a`, and `esc` without the Escape
 delay; other terminals ignore the request. Each mode is turned off on exit,
 like mouse reporting.
@@ -174,7 +174,12 @@ NUL is `ctrl+space`; remaining control bytes use their numeric value, such as
 or the kitty protocol's `ESC[97;5u`, get `super+`, `ctrl+`, and `shift+`
 prefixes in that order (`ctrl+up`, `ctrl+shift+a`, `shift+f5`, `ctrl+delete`);
 Alt sets the Alt field instead of a prefix. Kitty-encoded text keys without
-Ctrl or Super stay `rune` keys with their Text. Alt prefixes set Alt. Split UTF-8 and common CSI/SS3 key sequences are
+Ctrl or Super stay `rune` keys with their Text. With Shift, Text is the shifted
+character the terminal reports (or the upper-case letter); when neither is
+known, the key is `shift+rune` with the unshifted Text. Kitty keypad keys map to
+the matching names: digits and operators are runes, and the navigation keys are
+`left`, `right`, `up`, `down`, `home`, `end`, `pgup`, `pgdown`, `insert`, and
+`delete`. Alt prefixes set Alt. Split UTF-8 and common CSI/SS3 key sequences are
 buffered; a lone Escape waits about 30ms. Invalid UTF-8 yields replacement
 characters. Unrecognized escape sequences produce `Key: "unknown"`.
 Ctrl+C is a KeyMsg in raw mode; handle it explicitly to quit.
@@ -201,7 +206,8 @@ filtered. The viewport clips excess lines and columns, reserving the last
 column to avoid autowrap. Widths are estimated per scalar: combining marks,
 zero-width characters, variation selectors, and skin-tone modifiers take no
 columns; East Asian wide characters and emoji take two. Emoji joined with ZWJ
-and regional-indicator flag pairs count as one two-column character. Other
+and regional-indicator flag pairs count as one two-column character; a ZWJ
+between characters that aren't emoji joins nothing. Other
 grapheme clusters, and terminals that draw emoji differently, may still
 disagree with the estimate.
 
