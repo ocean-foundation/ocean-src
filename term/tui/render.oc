@@ -4,19 +4,60 @@ import "os";
 import "term";
 import "io";
 
-// Terminal column approximation for common combining and East Asian scalars.
-// Grapheme clustering and emoji ZWJ composition are not implemented.
+// Terminal column approximation for combining marks, East Asian wide
+// characters, and emoji. widthState joins emoji sequences into one cell pair.
 func columns(scalar int) int {
-    if ((scalar >= 768 && scalar <= 879) || (scalar >= 6832 && scalar <= 6911) ||
-        (scalar >= 7616 && scalar <= 7679) || (scalar >= 65024 && scalar <= 65039) ||
-        (scalar >= 65056 && scalar <= 65071) || scalar == 8205) return 0;
+    if ((scalar >= 768 && scalar <= 879) || (scalar >= 1155 && scalar <= 1161) ||
+        (scalar >= 1425 && scalar <= 1469) || (scalar >= 1552 && scalar <= 1562) ||
+        (scalar >= 1611 && scalar <= 1631) || (scalar >= 2304 && scalar <= 2307) ||
+        (scalar >= 6832 && scalar <= 6911) || (scalar >= 7616 && scalar <= 7679) ||
+        (scalar >= 8203 && scalar <= 8207) || (scalar >= 8288 && scalar <= 8292) ||
+        (scalar >= 8400 && scalar <= 8432) || (scalar >= 65024 && scalar <= 65039) ||
+        (scalar >= 65056 && scalar <= 65071) || scalar == 65279 ||
+        (scalar >= 127995 && scalar <= 127999) || (scalar >= 917504 && scalar <= 917631) ||
+        (scalar >= 917760 && scalar <= 917999)) return 0;
+    if (emojiPresentation(scalar)) return 2;
     if ((scalar >= 4352 && scalar <= 4447) || scalar == 9001 || scalar == 9002 ||
         (scalar >= 11904 && scalar <= 42191) || (scalar >= 44032 && scalar <= 55203) ||
         (scalar >= 63744 && scalar <= 64255) || (scalar >= 65040 && scalar <= 65049) ||
         (scalar >= 65072 && scalar <= 65135) || (scalar >= 65281 && scalar <= 65376) ||
         (scalar >= 65504 && scalar <= 65510) || (scalar >= 127744 && scalar <= 129791) ||
-        (scalar >= 131072 && scalar <= 262141)) return 2;
+        (scalar >= 126976 && scalar <= 127023) || (scalar >= 127488 && scalar <= 127569) ||
+        (scalar >= 129792 && scalar <= 130047) || (scalar >= 131072 && scalar <= 262141)) return 2;
     return 1;
+}
+
+// Symbols below the emoji blocks that terminals draw two cells wide.
+func emojiPresentation(scalar int) bool {
+    if (scalar < 8986 || scalar > 11093) return false;
+    ranges := []int{8986, 8987, 9193, 9196, 9200, 9200, 9203, 9203, 9725, 9726, 9748, 9749,
+        9800, 9811, 9855, 9855, 9875, 9875, 9889, 9889, 9898, 9899, 9917, 9918, 9924, 9925,
+        9934, 9934, 9940, 9940, 9962, 9962, 9970, 9971, 9973, 9973, 9978, 9978, 9981, 9981,
+        9989, 9989, 9994, 9995, 10024, 10024, 10060, 10060, 10062, 10062, 10067, 10069,
+        10071, 10071, 10133, 10135, 10160, 10160, 10175, 10175, 11035, 11036, 11088, 11088,
+        11093, 11093};
+    for (i := 0; i < len(ranges); i += 2) {
+        if (scalar >= ranges[i] && scalar <= ranges[i + 1]) return true;
+    }
+    return false;
+}
+
+// widthState carries the previous scalar so that emoji ZWJ sequences and
+// regional-indicator flag pairs occupy one two-column cell.
+struct widthState { joining bool; regional bool; }
+
+func (state *widthState) advance(scalar int) int {
+    if (scalar == 8205) { state.joining = true; return 0; }
+    count := columns(scalar);
+    if (state.joining && count > 0) { state.joining = false; state.regional = false; return 0; }
+    state.joining = false;
+    if (scalar >= 127462 && scalar <= 127487) {
+        if (state.regional) { state.regional = false; return 0; }
+        state.regional = true;
+        return 2;
+    }
+    if (count > 0) state.regional = false;
+    return count;
 }
 // A tab can expand to at most eight spaces; reserve once for the worst case.
 // Write through the buffer to avoid copying owned storage on every append.
@@ -29,6 +70,7 @@ func frame(view string, size term.Size) (string, int) {
     row := 0;
     column := 0;
     clipped := false;
+    widths: widthState;
     // Leave the last column free to avoid autowrap and cursor accounting drift.
     width := size.Width > 1 ? size.Width - 1 : 0;
     height := size.Height > 0 ? size.Height : 1;
@@ -36,7 +78,7 @@ func frame(view string, size term.Size) (string, int) {
         byte := (source[i] -> u8) -> int;
         if (byte == 10) {
             if (row + 1 >= height) break;
-            result[used] = 13; result[used+1] = 10; used += 2; row++; column = 0; clipped = false; i++; continue;
+            result[used] = 13; result[used+1] = 10; used += 2; row++; column = 0; clipped = false; widths = {}; i++; continue;
         }
         if (byte == 27) {
             // View permits SGR colors/styles; ignore terminal control sequences.
@@ -61,7 +103,7 @@ func frame(view string, size term.Size) (string, int) {
         if (i + length > len(view)) break;
         scalar := byte < 128 ? byte : (byte & (length == 2 ? 31 : (length == 3 ? 15 : 7)));
         for (j := 1; j < length; j++) scalar = scalar * 64 + ((source[i + j] -> u8) -> int & 63);
-        count := columns(scalar);
+        count := widths.advance(scalar);
         if (column + count > width) clipped = true;
         if (!clipped) {
             for (j := 0; j < length; j++) { result[used] = source[i+j]; used++; }

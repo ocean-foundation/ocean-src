@@ -12,6 +12,10 @@ struct KeyMsg { Key string; Text string; Alt bool; }
 // Action: press/release/motion/scroll. Coordinates are zero-based terminal cells.
 struct MouseMsg { X int; Y int; Button string; Action string; Shift bool; Alt bool; Ctrl bool; }
 struct WindowSizeMsg { Width int; Height int; }
+// PasteMsg holds one bracketed paste (Options.Paste) as typed bytes.
+struct PasteMsg { Text string; }
+// FocusMsg reports the terminal window gaining or losing focus (Options.Focus).
+struct FocusMsg { Focused bool; }
 struct EOFMsg {}
 struct ErrorMsg { Error string; }
 struct batchMsg { commands []Cmd; }

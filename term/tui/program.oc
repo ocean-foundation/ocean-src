@@ -19,6 +19,13 @@ struct Options {
     AltScreen bool;
     // Enable button, wheel, and drag reports using SGR terminal mouse input.
     Mouse bool;
+    // Deliver bracketed pastes as one PasteMsg instead of individual keys.
+    Paste bool;
+    // Deliver FocusMsg when the terminal gains or loses focus.
+    Focus bool;
+    // Ask for the kitty keyboard protocol, which reports keys such as ctrl+i,
+    // ctrl+shift+letter, and esc unambiguously. Terminals without it ignore this.
+    KeyboardEnhancements bool;
 }
 struct commandFailure { error string; }
 struct Program {
@@ -127,6 +134,12 @@ func (program *Program) finish() {
 
 func restore(input os.File) { term.Restore(input).unwrap(); }
 func leaveMouse(output os.File) { output.Write("\x1b[?1002l\x1b[?1006l").unwrap(); }
+func leaveMode(output os.File, sequence string) { output.Write(sequence).unwrap(); }
+func enterMode(output os.File, sequence string) Result<bool> {
+    written := output.Write(sequence);
+    if (written == Result<int>.error) return Result<bool>.error(written.(Result<int>.error));
+    return Result<bool>.value(true);
+}
 func leaveScreen(output os.File, alternate bool) {
     output.Write("\x1b[?2026l"+(alternate ? "\x1b[?25h\x1b[?1049l" : "\x1b[?25h\r\n")).unwrap();
 }
@@ -175,6 +188,22 @@ func (program *Program) Run() Result<Model> {
             defer leaveMouse(output);
             enabledMouse := output.Write("\x1b[?1006h\x1b[?1002h");
             if (enabledMouse == Result<int>.error) return Result<Model>.error(enabledMouse.(Result<int>.error));
+        }
+        if (program.options.Paste) {
+            defer leaveMode(output, "\x1b[?2004l");
+            entered := enterMode(output, "\x1b[?2004h");
+            if (entered.hasError()) return Result<Model>.error(entered.error());
+        }
+        if (program.options.Focus) {
+            defer leaveMode(output, "\x1b[?1004l");
+            entered := enterMode(output, "\x1b[?1004h");
+            if (entered.hasError()) return Result<Model>.error(entered.error());
+        }
+        if (program.options.KeyboardEnhancements) {
+            // Push flag 1 (disambiguate escape codes); pop it on exit.
+            defer leaveMode(output, "\x1b[<u");
+            entered := enterMode(output, "\x1b[>1u");
+            if (entered.hasError()) return Result<Model>.error(entered.error());
         }
         program.Send(WindowSizeMsg{size.Width, size.Height});
     }
