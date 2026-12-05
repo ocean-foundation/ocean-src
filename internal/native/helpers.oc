@@ -45,20 +45,6 @@ func SetErrno(code int) {
     if (location != 0 && location != -1) *(location -> (*i32)) = code -> i32;
 }
 
-// The Darwin SDK adds ABI suffixes to some x86-64 symbols. A result of -1
-// selects the direct bridge on other targets, and zero is a failed lookup.
-func lookupDarwinX86(symbol string) int {
-    address := -1;
-    asm x86_64/macos { mov qword ptr ${address}, 0 }
-    if (address == 0) {
-        savedErrno := Errno();
-        name := CString(symbol);
-        address = Dlsym(-2, Address(&name)); // RTLD_DEFAULT
-        SetErrno(savedErrno);
-    }
-    return address;
-}
-
 // ErrorText describes a C errno value, for example "No such file or directory".
 func ErrorText(code int) string {
     text := Strerror(code);
@@ -163,38 +149,9 @@ func Zeroed(n int) []i8 {
 
 // WinOrdinalEqual uses Windows' uppercase table for an ordinal comparison.
 func WinOrdinalEqual(a *[]i8, b *[]i8) bool {
-    args := [4]int{Address(a), len(*a) / 2 - 1, Address(b), len(*b) / 2 - 1};
-    input := args.data -> int;
-    result := 0;
-    asm x86_64/windows {
-        mov r10, ${input}
-        mov rcx, [r10]
-        mov edx, [r10 + 8]
-        mov r8, [r10 + 16]
-        mov r9d, [r10 + 24]
-        sub rsp, 48
-        mov dword ptr [rsp + 32], 1
-        call CompareStringOrdinal
-        add rsp, 48
-        mov ${result}, rax
+    target windows {
+        return extern.CompareStringOrdinal(Address(a) -> (buffer<u16>), (len(*a) / 2 - 1) -> i32,
+            Address(b) -> (buffer<u16>), (len(*b) / 2 - 1) -> i32, 1) == 2; // CSTR_EQUAL
     }
-    asm aarch64/windows {
-        ldr x0, ${input}
-        ldp x2, x3, [x0, #16]
-        ldp x0, x1, [x0]
-        mov w4, #1
-        sub sp, sp, #64
-        stp x9, x10, [sp]
-        stp x11, x12, [sp, #16]
-        stp x13, x14, [sp, #32]
-        stp x15, x30, [sp, #48]
-        bl CompareStringOrdinal
-        ldp x9, x10, [sp]
-        ldp x11, x12, [sp, #16]
-        ldp x13, x14, [sp, #32]
-        ldp x15, x30, [sp, #48]
-        add sp, sp, #64
-        str x0, ${result}
-    }
-    return (result -> i32) == 2; // CSTR_EQUAL
+    return false;
 }

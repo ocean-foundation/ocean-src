@@ -123,11 +123,9 @@ func ListDir(path string) Result<[]string> {
 func listPosixDirectory(directory int, path string) Result<[]string> {
     names := make([]string);
     offset := nativeMacOS() ? 21 : 19;
-    reader := native.ReaddirFunction();
-    if (reader == 0) return Result<[]string>.error(operationError("readdir", path, "native symbol unavailable"));
     for (;;) {
         native.SetErrno(0);
-        entry := native.Readdir(directory, reader);
+        entry := native.Readdir(directory);
         if (entry == 0 || entry == -1) {
             code := native.Errno();
             if (entry == -1 || code != 0) return Result<[]string>.error(operationError("readdir", path, native.ErrorText(code)));
