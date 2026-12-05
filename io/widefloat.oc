@@ -385,6 +385,8 @@ func bigDivide(numerator []u64, divisor []u64) (varuint(128), bool) {
     return quotient, len(remainder) != 0;
 }
 
+maximumDigits: const int = 12000;
+
 // parseBits parses text to the nearest value of the layout, ties to even, and
 // returns its raw bits. Finite values beyond the largest one are an error;
 // values below half the smallest subnormal become a signed zero.
@@ -399,6 +401,15 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     if (decimal.special == 1) return Result<varuint(128)>.value(signBit | infinity | shl(wideOne(), layout.precision - 2));
     if (decimal.special == 2) return Result<varuint(128)>.value(signBit | infinity);
     if (decimal.digits == "") return Result<varuint(128)>.value(signBit);
+
+    // Every midpoint between adjacent values of these formats has fewer than
+    // 11600 significant digits, so a longer input rounds like its first
+    // digits followed by any nonzero digit; this bounds the bignum work.
+    if (len(decimal.digits) > maximumDigits) {
+        dropped := len(decimal.digits) - maximumDigits;
+        decimal.digits = decimal.digits[:maximumDigits - 1] + "1";
+        decimal.exponent += dropped;
+    }
 
     bias := layout.bias();
     minExponent := 1 - bias;
