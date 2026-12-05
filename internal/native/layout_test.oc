@@ -1,0 +1,64 @@
+package native_test;
+
+import "internal/native";
+import "testing";
+
+func offset(field *void, base *void) int { return (field -> int) - (base -> int); }
+
+// The structures must match the C headers byte for byte: the C library
+// writes them in place.
+func TestStructLayouts(t *testing.T) {
+    if (sizeof(native.Timespec) != 16) t.Errorf("timespec size {}", sizeof(native.Timespec));
+    if (sizeof(native.Stat64) != 56) t.Errorf("_stat64 size {}", sizeof(native.Stat64));
+    s64: native.Stat64;
+    if (offset(&s64.Mode, &s64) != 6 || offset(&s64.Size, &s64) != 24 || offset(&s64.Mtime, &s64) != 40)
+        t.Error("_stat64 field offsets");
+    if (sizeof(native.Filetime) != 8) t.Errorf("FILETIME size {}", sizeof(native.Filetime));
+    target x86_64/linux {
+        st: native.StatBuf;
+        if (sizeof(native.StatBuf) != 144) t.Errorf("stat size {}", sizeof(native.StatBuf));
+        if (offset(&st.Mode, &st) != 24 || offset(&st.Size, &st) != 48 || offset(&st.Mtime, &st) != 88)
+            t.Error("stat field offsets");
+    }
+    target aarch64/linux, riscv64/linux {
+        st: native.StatBuf;
+        if (sizeof(native.StatBuf) != 128) t.Errorf("stat size {}", sizeof(native.StatBuf));
+        if (offset(&st.Mode, &st) != 16 || offset(&st.Size, &st) != 48 || offset(&st.Mtime, &st) != 88)
+            t.Error("stat field offsets");
+    }
+    target macos {
+        st: native.StatBuf;
+        if (sizeof(native.StatBuf) != 144) t.Errorf("stat size {}", sizeof(native.StatBuf));
+        if (offset(&st.Mode, &st) != 4 || offset(&st.Ino, &st) != 8 || offset(&st.Mtime, &st) != 48 || offset(&st.Size, &st) != 96)
+            t.Error("stat field offsets");
+    }
+    target linux {
+        entry: native.Dirent;
+        if (offset(&entry.Name, &entry) != 19) t.Error("dirent name offset");
+        if (sizeof(native.Sigset) != 128) t.Errorf("sigset_t size {}", sizeof(native.Sigset));
+    }
+    target macos {
+        entry: native.Dirent;
+        if (offset(&entry.Name, &entry) != 21) t.Error("dirent name offset");
+        if (sizeof(native.Sigset) != 4) t.Errorf("sigset_t size {}", sizeof(native.Sigset));
+    }
+}
+
+// Windows writes these structures in place; their layout is the same on any host.
+func TestWindowsLayouts(t *testing.T) {
+    if (sizeof(native.FileAttributeTagInfo) != 8) t.Error("FILE_ATTRIBUTE_TAG_INFO size");
+    if (sizeof(native.FileBasicInfo) != 40) t.Error("FILE_BASIC_INFO size");
+    if (sizeof(native.FileStandardInfo) != 24) t.Error("FILE_STANDARD_INFO size");
+    entry: native.FileFullDirInfo;
+    if (offset(&entry.NameLength, &entry) != 60 || offset(&entry.Name, &entry) != 68)
+        t.Error("FILE_FULL_DIR_INFO field offsets");
+    if (sizeof(native.UnicodeString) != 16) t.Error("UNICODE_STRING size");
+    if (sizeof(native.ObjectAttributes) != 48) t.Error("OBJECT_ATTRIBUTES size");
+    if (sizeof(native.IoStatusBlock) != 16) t.Error("IO_STATUS_BLOCK size");
+    if (sizeof(native.SecurityAttributes) != 24) t.Error("SECURITY_ATTRIBUTES size");
+    if (sizeof(native.GUID) != 16) t.Error("GUID size");
+    if (sizeof(native.ByHandleFileInformation) != 52) t.Error("BY_HANDLE_FILE_INFORMATION size");
+    find: native.Win32FindData;
+    if (sizeof(native.Win32FindData) != 592 || offset(&find.FileName, &find) != 44)
+        t.Error("WIN32_FIND_DATAW layout");
+}

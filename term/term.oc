@@ -34,18 +34,17 @@ func setSettings(file os.File, state settings) Result<bool> {
 // Width and Height are character columns and rows, not pixels.
 func GetSize(file os.File) Result<Size> {
     if (!file.IsOpen()) return Result<Size>.error("file is closed");
-    state: settings;
-    data: *void = &state;
     kind := platform();
-    status := kind == 3 ? console(file.NativeHandle(), 2, data) : control(file.NativeHandle(), kind == 2 ? 1074295912 : 21523, data);
-    if (status < 0) return Result<Size>.error(failure(status));
     if (kind == 3) {
-        // Visible console window, rather than the scrollback buffer dimensions.
-        width := (word(state, 14, 2)->int) - (word(state, 10, 2)->int) + 1;
-        height := (word(state, 16, 2)->int) - (word(state, 12, 2)->int) + 1;
-        return Result<Size>.value(Size{width, height});
+        info: consoleInfo;
+        status := console(file.NativeHandle(), 2, &info);
+        if (status < 0) return Result<Size>.error(failure(status)); // Visible console window, rather than the scrollback buffer dimensions.
+        return Result<Size>.value(Size{(info.right -> int) - (info.left -> int) + 1, (info.bottom -> int) - (info.top -> int) + 1});
     }
-    return Result<Size>.value(Size{word(state, 2, 2)->int, word(state, 0, 2)->int});
+    size: windowSize;
+    status := control(file.NativeHandle(), kind == 2 ? 1074295912 : 21523, &size);
+    if (status < 0) return Result<Size>.error(failure(status));
+    return Result<Size>.value(Size{size.columns -> int, size.rows -> int});
 }
 
 // A valid pipe or regular file yields false; invalid descriptors yield errors.
@@ -74,19 +73,26 @@ func MakeRaw(file os.File) Result<bool> {
     original := getSettings(file);
     if (original == Result<settings>.error) return Result<bool>.error(original.(Result<settings>.error));
     state := original.unwrap();
-    kind := platform();
-    if (kind == 3) {
+    target windows {
         // Disable processed/line/echo input, mouse/window events, quick edit;
         // enable extended flags and virtual-terminal input.
-        putWord(&state, 0, 4, (word(state, 0, 4) & ~127) | 640);
-    } else {
-        width := kind == 2 ? 8 : 4;
-        putWord(&state, 0, width, word(state, 0, width) & ~(kind == 2 ? 1003 : 1515));
-        putWord(&state, width, width, word(state, width, width) & ~1);
-        putWord(&state, width * 2, width, (word(state, width * 2, width) & ~(kind == 2 ? 4864 : 304)) | (kind == 2 ? 768 : 48));
-        putWord(&state, width * 3, width, word(state, width * 3, width) & ~(kind == 2 ? 1432 : 32843));
-        putWord(&state, kind == 2 ? 48 : 23, 1, 1); // VMIN
-        putWord(&state, kind == 2 ? 49 : 22, 1, 0); // VTIME
+        state.mode = (state.mode & ~(127 -> flag)) | 640;
+    }
+    target linux {
+        state.iflag &= ~(1515 -> flag); // IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON
+        state.oflag &= ~(1 -> flag); // OPOST
+        state.cflag = (state.cflag & ~(304 -> flag)) | 48; // CSIZE PARENB off, CS8
+        state.lflag &= ~(32843 -> flag); // ECHO ECHONL ICANON ISIG IEXTEN
+        state.cc[6] = 1; // VMIN
+        state.cc[5] = 0; // VTIME
+    }
+    target macos {
+        state.iflag &= ~(1003 -> flag);
+        state.oflag &= ~(1 -> flag);
+        state.cflag = (state.cflag & ~(4864 -> flag)) | 768;
+        state.lflag &= ~(1432 -> flag);
+        state.cc[16] = 1; // VMIN
+        state.cc[17] = 0; // VTIME
     }
     index := savedIndex(file);
     changed := setSettings(file, state);
@@ -132,12 +138,14 @@ func ReadPassword(file os.File) Result<string> {
     original := getSettings(file);
     if (original == Result<settings>.error) return Result<string>.error(original.(Result<settings>.error));
     state := original.unwrap();
-    kind := platform();
-    if (kind == 3) putWord(&state, 0, 4, (word(state, 0, 4) & ~5) | 2);
-    else {
-        width := kind == 2 ? 8 : 4;
-        putWord(&state, 0, width, (word(state, 0, width) & ~192) | 256); // CR -> LF
-        putWord(&state, width * 3, width, (word(state, width * 3, width) & ~(kind == 2 ? 152 : 73)) | (kind == 2 ? 256 : 2));
+    target windows { state.mode = (state.mode & ~(5 -> flag)) | 2; }
+    target linux {
+        state.iflag = (state.iflag & ~(192 -> flag)) | 256; // CR -> LF
+        state.lflag = (state.lflag & ~(73 -> flag)) | 2; // no echo, canonical
+    }
+    target macos {
+        state.iflag = (state.iflag & ~(192 -> flag)) | 256;
+        state.lflag = (state.lflag & ~(152 -> flag)) | 256;
     }
     changed := setSettings(file, state);
     if (changed == Result<bool>.error) return Result<string>.error(changed.(Result<bool>.error));

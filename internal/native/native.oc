@@ -8,6 +8,81 @@ package native;
 // convention: every argument and result is an int, pointers are passed as
 // addresses, and targets without the function return -1.
 
+// C structures, laid out as the target's C headers declare them. Blank
+// fields are padding or members the standard library does not read.
+
+// struct timespec on every 64-bit POSIX target.
+struct Timespec { Sec int; Nsec int; }
+
+// struct stat (struct stat64 layout on macOS).
+target x86_64/linux {
+    struct StatBuf {
+        Dev u64; Ino u64; Nlink u64; Mode u32; Uid u32; Gid u32; _ i32;
+        Rdev u64; Size int; Blksize int; Blocks int;
+        Atime Timespec; Mtime Timespec; Ctime Timespec; _ buffer<int, 3>;
+    }
+}
+target aarch64/linux, riscv64/linux {
+    struct StatBuf {
+        Dev u64; Ino u64; Mode u32; Nlink u32; Uid u32; Gid u32;
+        Rdev u64; _ u64; Size int; Blksize i32; _ i32; Blocks int;
+        Atime Timespec; Mtime Timespec; Ctime Timespec; _ buffer<i32, 2>;
+    }
+}
+target macos {
+    struct StatBuf {
+        Dev i32; Mode u16; Nlink u16; Ino u64; Uid u32; Gid u32; Rdev i32;
+        Atime Timespec; Mtime Timespec; Ctime Timespec; Birthtime Timespec;
+        Size int; Blocks int; Blksize i32; Flags u32; Gen u32; _ i32; _ buffer<int, 2>;
+    }
+}
+
+// struct dirent (the 64-bit inode layout on macOS).
+target linux { struct Dirent { Ino u64; Off int; Reclen u16; Type u8; Name buffer<i8, 256>; } }
+target macos { struct Dirent { Ino u64; Seekoff u64; Reclen u16; Namlen u16; Type u8; Name buffer<i8, 1024>; } }
+
+// sigset_t: glibc reserves 1024 bits; macOS uses one 32-bit word.
+target linux { struct Sigset { Bits buffer<u64, 16>; } }
+target macos { struct Sigset { Bits u32; } }
+
+// struct _stat64 from the Windows C runtime.
+struct Stat64 {
+    Dev u32; Ino u16; Mode u16; Nlink i16; Uid i16; Gid i16;
+    Rdev u32; Size int; Atime int; Mtime int; Ctime int;
+}
+
+// FILETIME: 100-nanosecond intervals since 1601-01-01, split into halves.
+struct Filetime { Low u32; High u32; }
+
+// Win32 and NT structures, as the Windows SDK lays them out on 64-bit targets.
+struct FileAttributeTagInfo { Attributes u32; ReparseTag u32; }
+struct FileBasicInfo { CreationTime, LastAccessTime, LastWriteTime, ChangeTime int; Attributes u32; }
+struct FileStandardInfo { AllocationSize, EndOfFile int; NumberOfLinks u32; DeletePending, Directory bool; }
+struct FileFullDirInfo {
+    NextEntryOffset, FileIndex u32;
+    CreationTime, LastAccessTime, LastWriteTime, ChangeTime, EndOfFile, AllocationSize int;
+    Attributes, NameLength, EaSize u32;
+    Name buffer<u16, 1>; // NameLength bytes, not terminated
+}
+struct UnicodeString { Length, MaximumLength u16; Buffer *void; }
+struct ObjectAttributes {
+    Length u32; RootDirectory *void; ObjectName *UnicodeString; Attributes u32;
+    SecurityDescriptor *void; SecurityQualityOfService *void;
+}
+struct IoStatusBlock { Status *void; Information uint; }
+struct SecurityAttributes { Length u32; SecurityDescriptor *void; InheritHandle i32; }
+struct TokenUser { Sid *void; Attributes u32; }
+struct GUID { Data1 u32; Data2, Data3 u16; Data4 buffer<u8, 8>; }
+struct ByHandleFileInformation {
+    Attributes u32; CreationTime, LastAccessTime, LastWriteTime Filetime;
+    VolumeSerialNumber, SizeHigh, SizeLow, NumberOfLinks, IndexHigh, IndexLow u32;
+}
+struct Win32FindData {
+    Attributes u32; CreationTime, LastAccessTime, LastWriteTime Filetime;
+    SizeHigh, SizeLow, Reserved0, Reserved1 u32;
+    FileName buffer<u16, 260>; AlternateFileName buffer<u16, 14>;
+}
+
 // errno and messages
 target linux { export extern *i32 __errno_location(); }
 target macos { export extern *i32 __error(); }
@@ -51,35 +126,35 @@ target macos {
     export extern i32 _NSGetExecutablePath(buffer<i8> buf, *u32 size);
 }
 target linux, aarch64/macos {
-    export extern i32 stat(buffer<const i8> path, *void st);
-    export extern i32 fstat(i32 fd, *void st);
-    export extern i32 lstat(buffer<const i8> path, *void st);
+    export extern i32 stat(buffer<const i8> path, *StatBuf st);
+    export extern i32 fstat(i32 fd, *StatBuf st);
+    export extern i32 lstat(buffer<const i8> path, *StatBuf st);
     export extern *void fdopendir(i32 fd);
     export extern *void opendir(buffer<const i8> path);
-    export extern *void readdir(*void directory);
+    export extern *Dirent readdir(*void directory);
     export extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved);
 }
 target x86_64/macos {
-    export extern i32 stat(buffer<const i8> path, *void st) asm("_stat$INODE64");
-    export extern i32 fstat(i32 fd, *void st) asm("_fstat$INODE64");
-    export extern i32 lstat(buffer<const i8> path, *void st) asm("_lstat$INODE64");
+    export extern i32 stat(buffer<const i8> path, *StatBuf st) asm("_stat$INODE64");
+    export extern i32 fstat(i32 fd, *StatBuf st) asm("_fstat$INODE64");
+    export extern i32 lstat(buffer<const i8> path, *StatBuf st) asm("_lstat$INODE64");
     export extern *void fdopendir(i32 fd) asm("_fdopendir$INODE64");
     export extern *void opendir(buffer<const i8> path) asm("_opendir$INODE64");
-    export extern *void readdir(*void directory) asm("_readdir$INODE64");
+    export extern *Dirent readdir(*void directory) asm("_readdir$INODE64");
     export extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved) asm("_realpath$DARWIN_EXTSN");
 }
 
 // POSIX: clocks and signals
 target linux, macos {
-    export extern i32 clock_gettime(i32 clock, *void time);
-    export extern i32 sigemptyset(*void set);
-    export extern i32 sigaddset(*void set, i32 signal);
-    export extern i32 sigismember(*const void set, i32 signal);
-    export extern i32 pthread_sigmask(i32 how, *const void set, *void old);
-    export extern i32 sigpending(*void set);
-    export extern i32 sigwait(*const void set, *i32 signal);
+    export extern i32 clock_gettime(i32 clock, *Timespec time);
+    export extern i32 sigemptyset(*Sigset set);
+    export extern i32 sigaddset(*Sigset set, i32 signal);
+    export extern i32 sigismember(*const Sigset set, i32 signal);
+    export extern i32 pthread_sigmask(i32 how, *const Sigset set, *Sigset old);
+    export extern i32 sigpending(*Sigset set);
+    export extern i32 sigwait(*const Sigset set, *i32 signal);
 }
-target linux { export extern i32 sigtimedwait(*const void set, *void info, *const void timeout); }
+target linux { export extern i32 sigtimedwait(*const Sigset set, *void info, *const Timespec timeout); }
 target macos {
     export extern bool os_unfair_lock_trylock(*void lock);
     export extern void os_unfair_lock_unlock(*void lock);
@@ -102,11 +177,11 @@ target windows {
     export extern i32 RemoveDirectoryW(buffer<const u16> path);
     export extern i32 DeleteFileW(buffer<const u16> path);
     export extern i32 MoveFileExW(buffer<const u16> from, buffer<const u16> to, u32 flags);
-    export extern i32 _wstat64(buffer<const u16> path, *void st);
+    export extern i32 _wstat64(buffer<const u16> path, *Stat64 st);
     export extern i32 _wchmod(buffer<const u16> path, i32 mode);
     export extern i32 CloseHandle(*void handle);
     export extern *void LocalFree(*void memory);
-    export extern void GetSystemTimePreciseAsFileTime(*void time);
+    export extern void GetSystemTimePreciseAsFileTime(*Filetime time);
     export extern i32 CompareStringOrdinal(buffer<const u16> a, i32 aLength, buffer<const u16> b, i32 bLength, i32 ignoreCase);
 }
 
@@ -156,18 +231,6 @@ func Chdir(a0 int) int {
     target linux, macos { return extern.chdir(a0 -> (buffer<i8>)) -> int; }
     return -1;
 }
-func Stat(a0 int, a1 int) int {
-    target linux, macos { return extern.stat(a0 -> (buffer<i8>), a1 -> (*void)) -> int; }
-    return -1;
-}
-func Fstat(a0 int, a1 int) int {
-    target linux, macos { return extern.fstat(a0 -> i32, a1 -> (*void)) -> int; }
-    return -1;
-}
-func Lstat(a0 int, a1 int) int {
-    target linux, macos { return extern.lstat(a0 -> (buffer<i8>), a1 -> (*void)) -> int; }
-    return -1;
-}
 func Mkdir(a0 int, a1 int) int {
     target linux { return extern.mkdir(a0 -> (buffer<i8>), a1 -> u32) -> int; }
     target macos { return extern.mkdir(a0 -> (buffer<i8>), a1 -> u16) -> int; }
@@ -206,10 +269,6 @@ func Opendir(a0 int) int {
     target linux, macos { return extern.opendir(a0 -> (buffer<i8>)) -> int; }
     return -1;
 }
-func Readdir(a0 int) int {
-    target linux, macos { return extern.readdir(a0 -> (*void)) -> int; }
-    return -1;
-}
 func Closedir(a0 int) int {
     target linux, macos { return extern.closedir(a0 -> (*void)) -> int; }
     return -1;
@@ -237,45 +296,6 @@ func Close(a0 int) int {
 func MacExecutablePath(a0 int, a1 int) int {
     target macos { return extern._NSGetExecutablePath(a0 -> (buffer<i8>), a1 -> (*u32)) -> int; }
     return -1;
-}
-func ClockGettime(a0 int, a1 int) int {
-    target linux, macos { return extern.clock_gettime(a0 -> i32, a1 -> (*void)) -> int; }
-    return -1;
-}
-func Sigemptyset(a0 int) int {
-    target linux, macos { return extern.sigemptyset(a0 -> (*void)) -> int; }
-    return -1;
-}
-func Sigaddset(a0 int, a1 int) int {
-    target linux, macos { return extern.sigaddset(a0 -> (*void), a1 -> i32) -> int; }
-    return -1;
-}
-func Sigismember(a0 int, a1 int) int {
-    target linux, macos { return extern.sigismember(a0 -> (*void), a1 -> i32) -> int; }
-    return -1;
-}
-func PthreadSigmask(a0 int, a1 int, a2 int) int {
-    target linux, macos { return extern.pthread_sigmask(a0 -> i32, a1 -> (*void), a2 -> (*void)) -> int; }
-    return -1;
-}
-func Sigtimedwait(a0 int, a1 int, a2 int) int {
-    target linux { return extern.sigtimedwait(a0 -> (*void), a1 -> (*void), a2 -> (*void)) -> int; }
-    return -1;
-}
-func Sigpending(a0 int) int {
-    target linux, macos { return extern.sigpending(a0 -> (*void)) -> int; }
-    return -1;
-}
-func Sigwait(a0 int, a1 int) int {
-    target linux, macos { return extern.sigwait(a0 -> (*void), a1 -> (*i32)) -> int; }
-    return -1;
-}
-func MacSignalTryLock(a0 int) int {
-    target macos { return extern.os_unfair_lock_trylock(a0 -> (*void)) ? 1 : 0; }
-    return -1;
-}
-func MacSignalUnlock(a0 int) {
-    target macos { extern.os_unfair_lock_unlock(a0 -> (*void)); }
 }
 func WinGetLastError() int {
     target windows { return extern.GetLastError() -> int; }
@@ -339,10 +359,6 @@ func WinMoveFileEx(a0 int, a1 int, a2 int) int {
     target windows { return extern.MoveFileExW(a0 -> (buffer<u16>), a1 -> (buffer<u16>), a2 -> u32) -> int; }
     return -1;
 }
-func WinStat(a0 int, a1 int) int {
-    target windows { return extern._wstat64(a0 -> (buffer<u16>), a1 -> (*void)) -> int; }
-    return -1;
-}
 func WinChmod(a0 int, a1 int) int {
     target windows { return extern._wchmod(a0 -> (buffer<u16>), a1 -> i32) -> int; }
     return -1;
@@ -354,7 +370,4 @@ func WinCloseHandle(a0 int) int {
 func WinLocalFree(a0 int) int {
     target windows { return extern.LocalFree(a0 -> (*void)) -> int; }
     return -1;
-}
-func WinSystemTime(a0 int) {
-    target windows { extern.GetSystemTimePreciseAsFileTime(a0 -> (*void)); }
 }

@@ -62,33 +62,30 @@ func statPath(operation string, path string, follow bool) Result<FileInfo> {
     argument := pathArgument(operation, path);
     if (argument.hasError()) return Result<FileInfo>.error(argument.error());
     data := argument.unwrap();
-    if (nativeWindows() && !follow) return windowsLstat(path, &data);
-    st := native.Zeroed(256);
-    base := native.Address(&st);
     info: FileInfo;
     info.Name = lastElement(path);
-    if (nativeWindows()) {
-        if (native.WinStat(native.Address(&data), base) != 0) {
+    target windows {
+        if (!follow) return windowsLstat(path, &data);
+        st: native.Stat64;
+        if (native._wstat64(data.data -> (buffer<u16>), &st) != 0) {
             detail := native.LastError();
             return Result<FileInfo>.error(operationError(operation, path, detail));
         }
-        info.Mode = native.ReadU16(base + 6);
-        info.Size = native.ReadI64(base + 24);
-        info.ModTime = native.ReadI64(base + 40) * 1000000000;
+        info.Mode = st.Mode -> int;
+        info.Size = st.Size;
+        info.ModTime = st.Mtime * 1000000000;
         return Result<FileInfo>.value(info);
     }
-    result := follow ? native.Stat(native.Address(&data), base) : native.Lstat(native.Address(&data), base);
-    if (result != 0) return Result<FileInfo>.error(nativeError(operation, path));
-    if (nativeMacOS()) {
-        info.Mode = native.ReadU16(base + 4);
-        info.Size = native.ReadI64(base + 96);
-        info.ModTime = native.ReadI64(base + 48) * 1000000000 + native.ReadI64(base + 56);
-    } else {
-        info.Mode = native.ReadU32(base + (Arch() == "x86_64" ? 24 : 16));
-        info.Size = native.ReadI64(base + 48);
-        info.ModTime = native.ReadI64(base + 88) * 1000000000 + native.ReadI64(base + 96);
+    target linux, macos {
+        st: native.StatBuf;
+        result := follow ? native.stat(data.data, &st) : native.lstat(data.data, &st);
+        if (result != 0) return Result<FileInfo>.error(nativeError(operation, path));
+        info.Mode = st.Mode -> int;
+        info.Size = st.Size;
+        info.ModTime = st.Mtime.Sec * 1000000000 + st.Mtime.Nsec;
+        return Result<FileInfo>.value(info);
     }
-    return Result<FileInfo>.value(info);
+    return Result<FileInfo>.error(unsupported(operation));
 }
 
 // Stat describes the file at path, following symbolic links.
@@ -122,20 +119,22 @@ func ListDir(path string) Result<[]string> {
 
 func listPosixDirectory(directory int, path string) Result<[]string> {
     names := make([]string);
-    offset := nativeMacOS() ? 21 : 19;
-    for (;;) {
-        native.SetErrno(0);
-        entry := native.Readdir(directory);
-        if (entry == 0 || entry == -1) {
-            code := native.Errno();
-            if (entry == -1 || code != 0) return Result<[]string>.error(operationError("readdir", path, native.ErrorText(code)));
-            break;
+    target linux, macos {
+        for (;;) {
+            native.SetErrno(0);
+            entry := native.readdir(directory -> (*void));
+            if ((entry -> int) == 0) {
+                code := native.Errno();
+                if (code != 0) return Result<[]string>.error(operationError("readdir", path, native.ErrorText(code)));
+                break;
+            }
+            name := native.FromC((&entry.Name) -> int);
+            if (name != "." && name != "..") names.append(name);
         }
-        name := native.FromC(entry + offset);
-        if (name != "." && name != "..") names.append(name);
+        sort.Strings(&names);
+        return Result<[]string>.value(names);
     }
-    sort.Strings(&names);
-    return Result<[]string>.value(names);
+    return Result<[]string>.error(unsupported("readdir"));
 }
 
 // Mkdir creates a directory with permissions 0777, less the umask. It fails
@@ -262,11 +261,12 @@ func posixRemoveStatus(path string, code int) Result<bool> {
 struct directoryIdentity { device int; inode int; }
 
 func posixDirectoryIdentity(directory int, path string) Result<directoryIdentity> {
-    data := native.Zeroed(256);
-    base := native.Address(&data);
-    if (native.Fstat(directory, base) != 0) return Result<directoryIdentity>.error(nativeError("fstat", path));
-    device := nativeMacOS() ? native.ReadI32(base) : native.ReadI64(base);
-    return Result<directoryIdentity>.value(directoryIdentity{device, native.ReadI64(base + 8)});
+    target linux, macos {
+        st: native.StatBuf;
+        if (native.fstat(directory -> i32, &st) != 0) return Result<directoryIdentity>.error(nativeError("fstat", path));
+        return Result<directoryIdentity>.value(directoryIdentity{st.Dev -> int, st.Ino -> int});
+    }
+    return Result<directoryIdentity>.error(unsupported("fstat"));
 }
 
 // Check that the final name still refers to the opened directory. POSIX

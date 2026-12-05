@@ -19,8 +19,10 @@ func TestPosixBridges(t *testing.T) {
     if (value == 0 || value == -1) t.Fatal("Getenv did not return a value");
     if (native.FromC(value) != "known value") t.Error("Getenv test value");
     missing := native.CString("/definitely/not/here");
-    st := native.Zeroed(256);
-    if (native.Stat(native.Address(&missing), native.Address(&st)) != -1) t.Error("Stat of a missing path should fail");
+    target linux, macos {
+        st: native.StatBuf;
+        if (native.stat(missing.data, &st) != -1) t.Error("stat of a missing path should fail");
+    }
     if (native.Errno() != 2) t.Errorf("errno = {}, want ENOENT", native.Errno());
     if (native.LastError() != "No such file or directory") t.Errorf("LastError = {}", native.LastError());
     if (native.Getpid() <= 0) t.Error("Getpid");

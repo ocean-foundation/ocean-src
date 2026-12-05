@@ -1,0 +1,10 @@
+package term;
+
+import "testing";
+
+func TestSettingsLayout(t *testing.T) {
+    target linux { if (sizeof(settings) != 36) t.Errorf("kernel termios size {}", sizeof(settings)); }
+    target macos { if (sizeof(settings) != 72) t.Errorf("termios size {}", sizeof(settings)); }
+    if (sizeof(windowSize) != 8) t.Error("winsize size");
+    if (sizeof(consoleInfo) != 22) t.Error("CONSOLE_SCREEN_BUFFER_INFO size");
+}
