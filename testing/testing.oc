@@ -4,6 +4,7 @@ import "threads";
 import "sync";
 import "os";
 import "time";
+import "internal/native";
 
 // Each package starts tests serially. Parallel marks and parks the calling
 // test until its parent serial phase ends. Execution slots are compiler-owned
@@ -29,10 +30,6 @@ struct T {
     cleanups []cleanupCallback;
     children []string;
 }
-struct clockValue { seconds int; nanos int; }
-extern i32 timespec_get(*clockValue value, i32 base);
-extern int read(i32 fd, buffer<i8> bytes, uint count);
-extern int write(i32 fd, buffer<const i8> bytes, uint count);
 lock: sync.Mutex;
 failures: int;
 testNames: []string;
@@ -42,9 +39,9 @@ workerCount: int;
 serialDone: bool;
 
 func now() int {
-    value: clockValue;
-    extern.timespec_get(&value, 1->i32);
-    return value.seconds * 1000000000 + value.nanos;
+    value: native.Timespec;
+    native.timespec_get(&value, 1); // TIME_UTC
+    return value.Sec * 1000000000 + value.Nsec;
 }
 func quote(text string) string {
     result := "\"";
@@ -77,7 +74,7 @@ func event(action string, name string, output string, elapsed int) {
     defer lock.Unlock();
     bytes := text->[]i8;
     for (offset := 0; offset < len(bytes);) {
-        n := extern.write(198->i32, (&bytes[offset])->(buffer<i8>), (len(bytes) - offset)->uint);
+        n := native.write(198, (&bytes[offset])->(buffer<i8>), (len(bytes) - offset)->(native.IOCount)) -> int;
         if (n <= 0) panic "test event stream closed";
         offset += n;
     }
@@ -127,7 +124,7 @@ func clean(t *T) {
 func acquire(t *T) {
     event("acquire", "", "", 0);
     byte: [1]i8;
-    for (extern.read(199->i32, byte.data, 1->uint) != 1) time.Sleep(time.Millisecond);
+    for (native.read(199, byte.data, 1) != 1) time.Sleep(time.Millisecond);
     t.slot = true;
 }
 func release(t *T) {

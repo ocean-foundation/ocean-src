@@ -7,8 +7,9 @@ package native;
 // C structures, laid out as the target's C headers declare them. Blank
 // fields are padding or members the standard library does not read.
 
-// struct timespec on every 64-bit POSIX target.
-struct Timespec { Sec int; Nsec int; }
+// struct timespec: the Windows C runtime's tv_nsec is a 32-bit long.
+target windows { struct Timespec { Sec int; Nsec i32; } }
+target !windows { struct Timespec { Sec int; Nsec int; } }
 
 // struct stat (struct stat64 layout on macOS).
 target x86_64/linux {
@@ -78,6 +79,22 @@ struct Win32FindData {
     SizeHigh, SizeLow, Reserved0, Reserved1 u32;
     FileName buffer<u16, 260>; AlternateFileName buffer<u16, 14>;
 }
+
+// C library functions shared by several standard packages. The Windows C
+// runtime's read and write take an unsigned int count and return int. Wasm
+// modules import them from the host.
+target !windows {
+    type IOCount = uint;
+    export extern int read(i32 fd, buffer<i8> buf, IOCount count);
+    export extern int write(i32 fd, buffer<const i8> buf, IOCount count);
+}
+target windows {
+    type IOCount = u32;
+    export extern i32 read(i32 fd, buffer<i8> buf, IOCount count);
+    export extern i32 write(i32 fd, buffer<const i8> buf, IOCount count);
+}
+export extern i32 timespec_get(*Timespec time, i32 base);
+export extern void free(*void memory);
 
 // errno and messages
 target linux { export extern *i32 __errno_location(); }

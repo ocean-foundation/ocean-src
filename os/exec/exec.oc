@@ -1,5 +1,6 @@
 package exec;
 
+import "internal/native" as libc;
 import "sync";
 import "time";
 
@@ -23,7 +24,6 @@ extern i32 ocean_process_start(*nativeCommand command, buffer<const i8> input, i
 extern i32 ocean_process_wait(int handle, int block, *int exitCode, *int signal);
 extern i32 ocean_process_kill(int handle);
 extern buffer<i8> ocean_process_lookpath(buffer<const i8> name);
-extern void free(*void pointer);
 
 // Timeout (nanoseconds, 0 for none) and Cancel bound how long Run and a
 // started Process's Wait may take; on expiry the process is killed. Process
@@ -138,7 +138,7 @@ func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Res
     c.ExitCode = native.exitCode;
     bytes := []i8{};
     if ((native.output -> int) != 0) {
-        defer extern.free(native.output -> (*void));
+        defer libc.free(native.output -> (*void));
         chunk: [4096]i8;
         for (offset := 0; offset < native.outputSize;) {
             count := native.outputSize - offset; if (count > 4096) count = 4096;
@@ -318,6 +318,6 @@ func LookPath(name string) Result<string> {
     input := (name + "\0") -> []i8;
     result := extern.ocean_process_lookpath(input.data);
     if ((result -> int) == 0) return Result<string>.error("exec: executable not found or resolves relative to current directory");
-    defer extern.free(result -> (*void));
+    defer libc.free(result -> (*void));
     return Result<string>.value(copyCString(result));
 }
