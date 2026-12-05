@@ -178,4 +178,12 @@ func TestParseLongInput(t *testing.T) {
     for (i := 0; i < 500000; i++) threes.append('3');
     many := threes -> string;
     if (bits32(io.ParseFloat32(many).unwrap()) != bits32(io.ParseFloat32("0.3333333333").unwrap())) t.Error("long input");
+    if (bits16(io.ParseFloat16(many).unwrap()) != bits16(io.ParseFloat16("0.3333333333").unwrap())) t.Error("long f16 input");
+    // The f16 midpoint between 1 and 1 + 2^-10, then zeros past its digit
+    // limit and a final nonzero digit, still rounds up.
+    halfZeros := "1.00048828125" -> []i8;
+    for (i := 0; i < 100; i++) halfZeros.append('0');
+    if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c00) t.Error("f16 midpoint ties to even");
+    halfZeros.append('1');
+    if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c01) t.Error("f16 midpoint plus a distant digit");
 }

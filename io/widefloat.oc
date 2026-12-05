@@ -407,7 +407,14 @@ func bigDivide(numerator []u64, divisor []u64) (varuint(128), bool) {
     return quotient, len(remainder) != 0;
 }
 
-maximumDigits: const int = 12000;
+// significantDigitLimit bounds the significant digits of every midpoint
+// between adjacent values, (2m+1) * 2^-(bias+precision-1) at the smallest,
+// with margin: (precision+1)*log10(2) + (bias+precision-1)*log10(5), using
+// upper bounds for both logarithms. It is 24 for f16, 115 for f32, 770 for
+// f64 and 11566 for f128.
+func (layout floatLayout) significantDigitLimit() int {
+    return ((layout.precision + 1) * 30103 + (layout.bias() + layout.precision - 1) * 69898) / 100000 + 3;
+}
 
 // parseBits parses text to the nearest value of the layout, ties to even, and
 // returns its raw bits. Finite values beyond the largest one are an error;
@@ -424,12 +431,12 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     if (decimal.special == 2) return Result<varuint(128)>.value(signBit | infinity);
     if (decimal.digits == "") return Result<varuint(128)>.value(signBit);
 
-    // Every midpoint between adjacent values of these formats has fewer than
-    // 11600 significant digits, so a longer input rounds like its first
-    // digits followed by any nonzero digit; this bounds the bignum work.
-    if (len(decimal.digits) > maximumDigits) {
-        dropped := len(decimal.digits) - maximumDigits;
-        decimal.digits = decimal.digits[:maximumDigits - 1] + "1";
+    // A longer input rounds like its first digits followed by any nonzero
+    // digit, which bounds the bignum work.
+    limit := layout.significantDigitLimit();
+    if (len(decimal.digits) > limit) {
+        dropped := len(decimal.digits) - limit;
+        decimal.digits = decimal.digits[:limit - 1] + "1";
         decimal.exponent += dropped;
     }
 
