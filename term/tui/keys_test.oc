@@ -161,4 +161,11 @@ func TestWidthEdgeCases(t *testing.T) {
     if (fuel != "⛽\x1b[0m") t.Fatalf("modifier after a non-base: {}", fuel);
     thumbs, ignored8 := frame("👍🏽👍🏽", term.Size{Width: 5, Height: 1});
     if (thumbs != "👍🏽👍🏽\x1b[0m") t.Fatal("wide modifier base");
+    // Enclosed alphanumerics such as U+1F100 are not pictographic, so a ZWJ
+    // between them joins nothing.
+    digits, ignored9 := frame("🄀\u200d🄀\u200d🄀\u200d🄀", term.Size{Width: 3, Height: 1});
+    if (digits != "🄀\u200d🄀\u200d\x1b[0m") t.Fatalf("ZWJ between non-pictographic symbols: {}", digits);
+    // A ZWJ after a flag does not absorb the next emoji.
+    flagJoin, ignored10 := frame("🇺🇸\u200d🙂ab", term.Size{Width: 5, Height: 1});
+    if (flagJoin != "🇺🇸\u200d🙂\x1b[0m") t.Fatalf("ZWJ after a flag: {}", flagJoin);
 }
