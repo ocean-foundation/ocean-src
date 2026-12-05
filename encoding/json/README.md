@@ -13,8 +13,9 @@ age := object["Age"].(json.Number).Int64().unwrap();
 ```
 
 - `Marshal(value any) Result<string>` encodes null, booleans, strings, all integer
-  widths, finite floats, structs, `map[string]any`, `mixed []any`, and dynamic
-  `[]string`, `[]int`, `[]float`, and `[]bool` arrays. Object keys are sorted.
+  widths, finite floats, structs (exported fields only), `map[string]any`,
+  `mixed []any`, and dynamic `[]string`, `[]int`, `[]float`, and `[]bool`
+  arrays. Object keys are sorted.
 - `Unmarshal(text string) Result<any>` decodes to null, bool, string, `Number`,
   `mixed []any`, or `map[string]any`. Duplicate object keys retain the last value.
 - `Valid(text string) bool` checks an entire JSON document.
@@ -28,8 +29,9 @@ Nesting is limited to 128 levels. Unsupported types return errors.
 
 Differences from Go: input and output are strings; Unmarshal returns a dynamic
 value rather than assigning through a pointer. Numbers always use Number rather
-than float64. Struct encoding includes all declared fields, including private
-fields, under their exact names; tags and custom marshalers are not implemented.
+than float64. Struct encoding includes exported fields (names starting with an uppercase
+letter) under their exact names, in declaration order; unexported fields are
+omitted. Struct tags are not implemented.
 Fixed arrays, pointers, concrete maps such as `map[string]int`, streaming
 encoders/decoders, indentation, and struct decoding are not implemented.
 

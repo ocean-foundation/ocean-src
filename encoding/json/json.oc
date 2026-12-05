@@ -20,6 +20,10 @@ func quote(text string) string {
     return out + "\"";
 }
 func Marshal(value any) Result<string> { return encode(value, 0); }
+
+// exported reports whether a struct field name starts with an uppercase
+// letter; only those fields are encoded.
+func exported(name string) bool { return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'; }
 func encode(value any, depth int) Result<string> {
     if (depth > 128) return Result<string>.error("json: maximum nesting exceeded");
     if (value == null) return Result<string>.value("null");
@@ -101,10 +105,13 @@ func encode(value any, depth int) Result<string> {
         default:
             if (reflect.IsStruct(value)) {
                 out := "{";
-                for (i, field := range reflect.Fields(value)) {
+                first := true;
+                for (_, field := range reflect.Fields(value)) {
+                    if (!exported(field.Name)) continue;
                     encoded := encode(field.Value, depth + 1);
                     if (encoded.hasError()) return encoded;
-                    out += (i == 0 ? "" : ",") + quote(field.Name) + ":" + encoded.unwrap();
+                    out += (first ? "" : ",") + quote(field.Name) + ":" + encoded.unwrap();
+                    first = false;
                 }
                 return Result<string>.value(out + "}");
             }
