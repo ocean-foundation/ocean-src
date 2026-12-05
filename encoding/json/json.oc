@@ -52,6 +52,9 @@ func encode(value any, depth int) Result<string> {
             if (produced.hasError()) return produced;
             compacted := Compact(produced.unwrap());
             if (compacted.hasError()) return Result<string>.error("json: MarshalJSON returned invalid JSON");
+            // The embedded document must fit in the nesting left at this depth.
+            nested := parser{compacted.unwrap(), 0};
+            if (nested.value(depth).hasError()) return Result<string>.error("json: maximum nesting exceeded");
             return compacted;
     }
     switch (value.(type)) {

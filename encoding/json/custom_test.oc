@@ -12,6 +12,13 @@ func (f failing) MarshalJSON() Result<string> { return Result<string>.error("fai
 
 struct reading { Label string; Temp celsius; }
 
+struct deep { levels int; }
+func (d deep) MarshalJSON() Result<string> {
+    text := "0";
+    for (i := 0; i < d.levels; i++) text = "[" + text + "]";
+    return Result<string>.value(text);
+}
+
 struct point { x int; y int; }
 func (p *point) UnmarshalJSON(text string) Result<bool> {
     decoded := Unmarshal(text);
@@ -44,6 +51,12 @@ func TestMarshaler(t *testing.T) {
     if (Marshal(items).unwrap() != "[{\"C\":1},2]") t.Fatal("Marshaler inside an array");
     bad := Marshal(broken{});
     if (!bad.hasError() || bad.error() != "json: MarshalJSON returned invalid JSON") t.Fatal("invalid MarshalJSON output");
+    if (Marshal(deep{128}).hasError()) t.Fatal("custom output at the nesting limit");
+    wrapped: mixed []any = {deep{128}};
+    tooDeep := Marshal(wrapped);
+    if (!tooDeep.hasError() || tooDeep.error() != "json: maximum nesting exceeded") t.Fatal("custom output must respect the remaining depth");
+    shallow: mixed []any = {deep{127}};
+    if (!Valid(Marshal(shallow).unwrap())) t.Fatal("custom output within the remaining depth");
     failed := Marshal(failing{});
     if (!failed.hasError() || failed.error() != "failing: no value") t.Fatal("MarshalJSON error is returned");
 }

@@ -33,7 +33,7 @@ func (e *Encoder) Encode(value any) Result<bool> {
 // Decoder reads a stream of JSON documents separated by optional whitespace,
 // such as newline-delimited JSON. It reads its source in chunks and buffers
 // only the document being decoded.
-struct Decoder { in Reader; buffer []i8; pos int; eof bool; failure string; }
+struct Decoder { in Reader; buffer []i8; pos int; eof bool; failure string; reported bool; }
 
 func NewDecoder(in Reader) Decoder { d: Decoder; d.in = in; return d; }
 
@@ -59,14 +59,21 @@ func (d *Decoder) skip() bool {
     for (;;) {
         for (d.pos < len(d.buffer) && blank(d.buffer[d.pos])) d.pos++;
         if (d.pos < len(d.buffer)) return true;
+        // Everything read so far is consumed whitespace; drop it before reading more.
+        d.buffer = {};
+        d.pos = 0;
         if (!d.fill()) return false;
     }
     return false;
 }
 
 // More reports whether another document follows. A read error also returns
-// true, so that the following Decode reports it.
-func (d *Decoder) More() bool { return d.skip() || d.failure != ""; }
+// true until a Decode has reported it.
+func (d *Decoder) More() bool { return d.skip() || (d.failure != "" && !d.reported); }
+
+// fail reports the pending read error; later calls repeat it, but More then
+// returns false so a reading loop ends.
+func (d *Decoder) fail() Result<any> { d.reported = true; return Result<any>.error(d.failure); }
 
 // Decode reads the next document and decodes it like Unmarshal. It returns
 // the EndOfInput error when the stream holds no more documents.
@@ -74,7 +81,7 @@ func (d *Decoder) Decode() Result<any> {
     // Drop consumed documents; no buffer indices are held at this point.
     if (d.pos > 65536) { d.buffer = d.buffer[d.pos:]; d.pos = 0; }
     if (!d.skip()) {
-        if (d.failure != "") return Result<any>.error(d.failure);
+        if (d.failure != "") return d.fail();
         return Result<any>.error(EndOfInput);
     }
     start := d.pos;
@@ -88,7 +95,9 @@ func (d *Decoder) Decode() Result<any> {
         for (end < 0) {
             if (i == len(d.buffer)) {
                 if (!d.fill()) {
-                    if (d.failure != "") return Result<any>.error(d.failure);
+                    // Consume the unfinished document so the next call ends the stream.
+                    d.pos = len(d.buffer);
+                    if (d.failure != "") return d.fail();
                     return Result<any>.error("json: unexpected end of input");
                 }
                 continue;
@@ -109,7 +118,7 @@ func (d *Decoder) Decode() Result<any> {
         for (end < 0) {
             if (i == len(d.buffer)) {
                 if (!d.fill()) {
-                    if (d.failure != "") return Result<any>.error(d.failure);
+                    if (d.failure != "") { d.pos = len(d.buffer); return d.fail(); }
                     end = i;
                 }
                 continue;
