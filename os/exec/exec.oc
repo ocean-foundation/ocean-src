@@ -6,23 +6,23 @@ import "time";
 // This narrow ABI is implemented by the matching compiler's embedded native
 // process runtime. The public command API and all validation remain in Ocean.
 struct nativeCommand {
-    path buffer<i8>;
-    argv *void;
-    directory buffer<i8>;
-    environment *void;
+    path buffer<const i8>;
+    argv *const void;
+    directory buffer<const i8>;
+    environment *const void;
     capture int;
     combined int;
     exitCode int;
     output buffer<i8>;
     outputSize int;
-    error buffer<i8>;
+    error buffer<const i8>;
 }
 extern i32 ocean_process_run(*nativeCommand command);
-extern i32 ocean_process_run_input(*nativeCommand command, buffer<i8> input, int size, int hasInput);
-extern i32 ocean_process_start(*nativeCommand command, buffer<i8> input, int size, int hasInput, *int handle, *int pid);
+extern i32 ocean_process_run_input(*nativeCommand command, buffer<const i8> input, int size, int hasInput);
+extern i32 ocean_process_start(*nativeCommand command, buffer<const i8> input, int size, int hasInput, *int handle, *int pid);
 extern i32 ocean_process_wait(int handle, int block, *int exitCode, *int signal);
 extern i32 ocean_process_kill(int handle);
-extern buffer<i8> ocean_process_lookpath(buffer<i8> name);
+extern buffer<i8> ocean_process_lookpath(buffer<const i8> name);
 extern void free(*void pointer);
 
 // Timeout (nanoseconds, 0 for none) and Cancel bound how long Run and a
@@ -48,7 +48,7 @@ func clean(text string) bool {
     for (_, c := range text) { if (c == 0) return false; }
     return true;
 }
-func copyCString(raw buffer<i8>) string {
+func copyCString(raw buffer<const i8>) string {
     bytes := []i8{};
     if ((raw -> int) != 0) { for (i := 0; raw[i] != 0; i++) bytes.append(raw[i]); }
     return bytes -> string;

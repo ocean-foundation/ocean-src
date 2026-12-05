@@ -32,7 +32,7 @@ struct T {
 struct clockValue { seconds int; nanos int; }
 extern i32 timespec_get(*clockValue value, i32 base);
 extern int read(i32 fd, buffer<i8> bytes, uint count);
-extern int write(i32 fd, buffer<i8> bytes, uint count);
+extern int write(i32 fd, buffer<const i8> bytes, uint count);
 lock: sync.Mutex;
 failures: int;
 testNames: []string;

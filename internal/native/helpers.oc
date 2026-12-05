@@ -4,8 +4,8 @@ package native;
 // strings for Win32, errno, and reads from native structures. This package is
 // internal to the standard library; its API may change without notice.
 
-// CString returns text as a NUL-terminated byte array. Pass its .data address
-// to a bridge and keep the array alive for the duration of the call.
+// CString returns text as a NUL-terminated byte array. Pass its .data to a C
+// function and keep the array alive for the duration of the call.
 func CString(text string) []i8 { bytes := text -> []i8; bytes.append(0); return bytes; }
 
 // HasNUL reports whether text contains a NUL byte, which C APIs cannot accept.
