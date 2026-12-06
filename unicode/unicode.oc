@@ -9,6 +9,8 @@ MaxRune: const int = 1114111;
 // ReplacementChar is U+FFFD, used in place of invalid input.
 ReplacementChar: const int = 65533;
 
+// inRanges reports whether c falls in one of the sorted [low, high] pairs
+// in table.
 func inRanges(table *[]int, c int) bool {
     lo := 0;
     hi := len(*table) / 2 - 1;
@@ -94,6 +96,8 @@ func IsIdentContinue(c int) bool {
     return inRanges(&identContinueRanges, c);
 }
 
+// mapCase maps c through table, whose entries are (start, end, stride,
+// delta): code points at stride steps from start get delta added.
 func mapCase(table *[]int, c int) int {
     lo := 0;
     hi := len(*table) / 4 - 1;

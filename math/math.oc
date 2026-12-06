@@ -5,30 +5,43 @@ E: const float = 2.71828182845904523536028747135266250;
 Ln2: const float = 0.693147180559945309417232121458176568;
 Sqrt2: const float = 1.41421356237309504880168872420969808;
 
+// Float64bits returns the IEEE binary64 bit pattern of x.
 func Float64bits(x float) uint {
     raw: *void = &x;
     return *(raw -> (*uint));
 }
+// Float64frombits returns the float with the IEEE binary64 bit pattern bits.
 func Float64frombits(bits uint) float {
     raw: *void = &bits;
     return *(raw -> (*float));
 }
+// NaN returns a quiet not-a-number value.
 func NaN() float { return Float64frombits(9221120237041090560); }
+// Inf returns positive infinity if sign >= 0, negative infinity otherwise.
 func Inf(sign int) float {
     return Float64frombits(sign < 0 ? 18442240474082181120 : 9218868437227405312);
 }
+// IsNaN reports whether x is not a number.
 func IsNaN(x float) bool { return x != x; }
+// IsInf reports whether x is an infinity: positive if sign > 0, negative
+// if sign < 0, and either if sign == 0.
 func IsInf(x float, sign int) bool {
     return (sign >= 0 && x == Inf(1)) || (sign <= 0 && x == Inf(-1));
 }
+// IsFinite reports whether x is neither NaN nor an infinity.
 func IsFinite(x float) bool {
     return !IsNaN(x) && !IsInf(x, 0);
 }
+// Signbit reports whether x is negative or negative zero.
 func Signbit(x float) bool { return (Float64bits(x) >> 63) != 0; }
+// Abs returns the absolute value of x.
 func Abs(x float) float { return Float64frombits(Float64bits(x) & 9223372036854775807); }
-func Copysign(x float, y float) float {
-    return Float64frombits((Float64bits(x) & 9223372036854775807) | (Float64bits(y) & 9223372036854775808));
+// Copysign returns a value with the magnitude of magnitude and the sign of
+// sign.
+func Copysign(magnitude float, sign float) float {
+    return Float64frombits((Float64bits(magnitude) & 9223372036854775807) | (Float64bits(sign) & 9223372036854775808));
 }
+// Trunc returns the integer value of x, rounding toward zero.
 func Trunc(x float) float {
     bits := Float64bits(x);
     exponent := ((bits >> 52) & 2047) -> int;
@@ -37,12 +50,16 @@ func Trunc(x float) float {
     mask: uint = (1 -> uint) << ((1075 - exponent) -> uint);
     return Float64frombits(bits & ~(mask - 1));
 }
+// Floor returns the greatest integer value less than or equal to x.
 func Floor(x float) float { y := Trunc(x); return x < y ? y - 1.0 : y; }
+// Ceil returns the least integer value greater than or equal to x.
 func Ceil(x float) float { y := Trunc(x); return x > y ? y + 1.0 : y; }
+// Clamp limits x to the range [min, max].
 func Clamp(x, min, max float) float {
     x = x < min ? min : x;
     return x > max ? max : x;
 }
+// ClampInt limits x to the range [min, max].
 func ClampInt(x, min, max int) int {
     x = x < min ? min : x;
     return x > max ? max : x;
@@ -53,11 +70,14 @@ func Round(x float) float {
     if (Abs(x - y) >= 0.5) return y + Copysign(1.0, x);
     return y;
 }
+// Min returns the smaller of x and y, or NaN if either is NaN. -0 is
+// smaller than +0.
 func Min(x float, y float) float {
     if (IsNaN(x) || IsNaN(y)) return NaN();
     if (x == y && Signbit(x)) return x;
     return x < y ? x : y;
 }
+// Max returns the larger of x and y, or NaN if either is NaN.
 func Max(x float, y float) float {
     if (IsNaN(x) || IsNaN(y)) return NaN();
     if (x == y && Signbit(x)) return y;
@@ -78,6 +98,7 @@ func Mod(x float, y float) float {
     }
     return Copysign(a, x);
 }
+// scale returns x * 2^exponent, rounding once.
 func scale(x float, exponent int) float {
     // Scale in normal factors so the final multiplication rounds subnormals.
     for (exponent > 1023) { x *= 8.98846567431158e307; exponent -= 1023; }
@@ -85,6 +106,7 @@ func scale(x float, exponent int) float {
     factor := Float64frombits(((exponent + 1023) -> uint) << 52);
     return x * factor;
 }
+// Exp returns e^x.
 func Exp(x float) float {
     if (IsNaN(x)) return x;
     if (x > 709.782712893384) return Inf(1);
@@ -95,6 +117,7 @@ func Exp(x float) float {
     for (k := 1; k <= 18; k++) { term *= r / k; sum += term; }
     return scale(sum, n);
 }
+// Exp2 returns 2^x.
 func Exp2(x float) float {
     if (IsNaN(x)) return x;
     if (x >= 1024) return Inf(1);
@@ -102,6 +125,7 @@ func Exp2(x float) float {
     n := Round(x) -> int;
     return scale(Exp((x - n) * 0.6931471805599453), n);
 }
+// Log returns the natural logarithm of x.
 func Log(x float) float {
     if (IsNaN(x) || x < 0) return NaN();
     if (x == 0) return Inf(-1);
@@ -117,9 +141,12 @@ func Log(x float) float {
     for (k := 3; k <= 39; k += 2) { term *= z2; sum += term / k; }
     return exponent * 0.6931471805599453 + 2.0 * sum;
 }
+// Log2 returns the base-2 logarithm of x.
 func Log2(x float) float { return Log(x) / 0.6931471805599453; }
+// Log10 returns the base-10 logarithm of x.
 func Log10(x float) float { return Log(x) / 2.302585092994046; }
 
+// positivePow returns x^y for positive finite x.
 func positivePow(x float, y float) float {
     result := 0.0;
     native := false;
@@ -144,6 +171,7 @@ func positivePow(x float, y float) float {
     if (native) return result;
     return Exp(y * Log(x));
 }
+// Pow returns x raised to the power y.
 func Pow(x float, y float) float {
     if (y == 0 || x == 1) return 1.0;
     if (IsNaN(x) || IsNaN(y)) return NaN();
@@ -180,6 +208,7 @@ func Pow(x float, y float) float {
     result := positivePow(a, y);
     return negative ? -result : result;
 }
+// Sqrt returns the square root of x, or NaN when x is negative.
 func Sqrt(x float) float {
     if (x == 0 || IsInf(x, 1)) return x;
     if (x < 0 || IsNaN(x)) return NaN();
@@ -212,6 +241,8 @@ func Sqrt(x float) float {
     for (i := 0; i < 7; i++) result = 0.5 * (result + x / result);
     return result * adjust;
 }
+// Hypot returns sqrt(x*x + y*y), avoiding intermediate overflow and
+// underflow.
 func Hypot(x float, y float) float {
     x = Abs(x); y = Abs(y);
     if (IsInf(x, 1) || IsInf(y, 1)) return Inf(1);
@@ -235,6 +266,7 @@ func Sin(x float) float {
     for (k := 1; k <= 12; k++) { term *= -r * r / ((2 * k) * (2 * k + 1)); sum += term; }
     return sum;
 }
+// Cos returns the cosine of x radians.
 func Cos(x float) float {
     if (IsNaN(x) || IsInf(x, 0)) return NaN();
     r := Abs(Mod(x, 6.2831853071795864769));
@@ -245,7 +277,9 @@ func Cos(x float) float {
     for (k := 1; k <= 12; k++) { term *= -r * r / ((2 * k - 1) * (2 * k)); sum += term; }
     return sign * sum;
 }
+// Tan returns the tangent of x radians.
 func Tan(x float) float { return Sin(x) / Cos(x); }
+// Atan returns the arctangent of x, in radians.
 func Atan(x float) float {
     if (IsNaN(x) || x == 0) return x;
     a := Abs(x); reciprocal := a > 1;
@@ -258,6 +292,8 @@ func Atan(x float) float {
     if (reciprocal) result = 1.5707963267948966 - result;
     return Copysign(result, x);
 }
+// Atan2 returns the angle of the point (x, y) from the positive x-axis, in
+// radians from -Pi to Pi.
 func Atan2(y float, x float) float {
     if (IsNaN(x) || IsNaN(y)) return NaN();
     if (y == 0) return Signbit(x) ? Copysign(3.141592653589793, y) : y;
@@ -267,10 +303,12 @@ func Atan2(y float, x float) float {
     if (x < 0) angle = 3.141592653589793 - angle;
     return Copysign(angle, y);
 }
+// Asin returns the arcsine of x, in radians, or NaN when |x| > 1.
 func Asin(x float) float {
     if (Abs(x) > 1) return NaN();
     return Atan2(x, Sqrt((1.0 - x) * (1.0 + x)));
 }
+// Acos returns the arccosine of x, in radians, or NaN when |x| > 1.
 func Acos(x float) float {
     if (Abs(x) > 1) return NaN();
     return Atan2(Sqrt((1.0 - x) * (1.0 + x)), x);

@@ -2,6 +2,7 @@ package os;
 
 args: []string;
 
+// setArgs stores argc NUL-terminated arguments read from stream.
 func setArgs(stream buffer<i8>, argc int) {
     arr := []string{};
     chars: []i8 = {};
@@ -21,6 +22,7 @@ func setArgs(stream buffer<i8>, argc int) {
     args = arr;
 }
 
+// Args returns the command-line arguments, starting with the program name.
 func Args() array<string> {
     return args.array();
 }

@@ -34,7 +34,9 @@ struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int;
 // Cancellation stops commands that use it from another thread. Keep it at a
 // stable address and never copy it after first use. Cancellation is permanent.
 struct Cancellation { mutex sync.Mutex; canceled bool; }
+// Cancel stops every command using c. It is safe to call from any thread.
 func (c *Cancellation) Cancel() { c.mutex.Lock(); c.canceled = true; c.mutex.Unlock(); }
+// Canceled reports whether Cancel has been called.
 func (c *Cancellation) Canceled() bool {
     c.mutex.Lock(); defer c.mutex.Unlock(); return c.canceled;
 }
@@ -43,11 +45,15 @@ func (c *Cancellation) Canceled() bool {
 // inheriting this process's. The text is staged in a temporary file, so any
 // amount can be supplied without blocking.
 func (c *Cmd) SetStdin(text string) { c.input = text; c.hasInput = true; }
+// Command returns a Cmd that runs the program name with args. No shell is
+// involved.
 func Command(name string, args ...string) Cmd { c: Cmd; c.Path = name; c.Args = args; c.ExitCode = -1; return c; }
+// clean reports whether text has no NUL bytes.
 func clean(text string) bool {
     for (_, c := range text) { if (c == 0) return false; }
     return true;
 }
+// copyCString copies a NUL-terminated C string. A null pointer gives "".
 func copyCString(raw buffer<const i8>) string {
     bytes := []i8{};
     if ((raw -> int) != 0) { for (i := 0; raw[i] != 0; i++) bytes.append(raw[i]); }
@@ -72,14 +78,19 @@ struct processState {
     interrupted string;
 }
 
+// deadlineFor returns the monotonic deadline timeout nanoseconds from now,
+// or 0 when timeout is not positive.
 func deadlineFor(timeout int) int {
     if (timeout <= 0) return 0;
     start := time.Monotonic();
     return timeout > 9223372036854775807 - start ? 9223372036854775807 : start + timeout;
 }
 
+// bounded reports whether the command has a Timeout or Cancel.
 func (c *Cmd) bounded() bool { return c.Timeout > 0 || c.Cancel != zero(*Cancellation); }
 
+// execute runs the command once. It captures stdout (and stderr when
+// combined) if capture is set, or starts it in the background into start.
 func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Result<string> {
     if (c.used) return panic "exec: command already started";
     c.used = true;
@@ -161,6 +172,8 @@ func (c *Cmd) Start() Result<Process> {
     return Result<Process>.value(process);
 }
 
+// collect reports whether the process has exited, without blocking, and
+// records its status.
 func (p *Process) collect() Result<bool> {
     if (!p.state.hasValue()) return panic "exec: process was not started";
     state := p.state.unwrap();
@@ -211,6 +224,8 @@ func (p *Process) interrupt(deadline int) string {
     return "";
 }
 
+// waitUntil waits for the process, killing it at limit or its own deadline
+// (whichever is earlier) or on cancellation.
 func (p *Process) waitUntil(limit int) Result<int> {
     if (!p.state.hasValue()) return panic "exec: process was not started";
     deadline := p.state.unwrap().deadline;
@@ -253,6 +268,7 @@ func (p *Process) Kill() Result<bool> {
     return Result<bool>.value(true);
 }
 
+// decimal formats a nonnegative n in base 10.
 func decimal(n int) string {
     if (n == 0) return "0";
     digits := []i8{};
@@ -260,6 +276,8 @@ func decimal(n int) string {
     return digits -> string;
 }
 
+// Run runs the command with inherited standard streams and waits for it.
+// It returns 0 on success; a nonzero exit is an error.
 func (c *Cmd) Run() Result<int> {
     if (c.bounded()) {
         forward panic started := c.Start();
@@ -287,7 +305,10 @@ func (c *Cmd) captured(combined bool) Result<string> {
     }
     forward panic return c.execute(true, combined, Optional<*Process>.none);
 }
+// Output runs the command and returns its standard output.
 func (c *Cmd) Output() Result<string> { forward panic return c.captured(false); }
+// CombinedOutput runs the command and returns its standard output and
+// standard error, interleaved in write order.
 func (c *Cmd) CombinedOutput() Result<string> { forward panic return c.captured(true); }
 
 // Pipeline runs commands in order, giving each one the previous command's
@@ -313,6 +334,9 @@ func Pipeline(commands ...*Cmd) Result<string> {
     return Result<string>.value(output);
 }
 
+// LookPath returns the path of the executable name, searching PATH unless
+// name contains a separator. Results relative to the current directory are
+// rejected.
 func LookPath(name string) Result<string> {
     if (name == "" || !clean(name)) return Result<string>.error("exec: invalid executable");
     input := (name + "\0") -> []i8;

@@ -14,6 +14,8 @@ func CurrentID() int {
     if (id < 0) panic "unregistered native thread";
     return id;
 }
+// Spawn runs job on a new thread and returns its ID. job receives copies
+// of its captured variables.
 func Spawn(job func()) int {
     id := compilerThreadSpawn(job);
     if (id < 0) panic "thread creation failed";
@@ -26,6 +28,7 @@ func Await(id int) {
     if (status == -1) panic "invalid thread ID";
     if (status == -2) panic "thread cannot await itself";
 }
+// IsDone reports whether the thread id has finished.
 func IsDone(id int) bool {
     status := extern.ocean_threads_is_done(id);
     if (status < 0) panic "invalid thread ID";
@@ -33,6 +36,8 @@ func IsDone(id int) bool {
 }
 // Parks until a Wake arrives while parked. Earlier wakes are discarded.
 func Yield() { extern.ocean_threads_yield(); }
+// Wake resumes thread id if it is parked in Yield; otherwise it does
+// nothing.
 func Wake(id int) {
     if (extern.ocean_threads_wake(id) < 0) panic "invalid thread ID";
 }

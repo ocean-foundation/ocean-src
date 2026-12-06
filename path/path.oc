@@ -12,6 +12,7 @@ import "unicode/utf8";
 
 func isSep(c i8, windows bool) bool { return c == '/' || (windows && c == '\\'); }
 
+// toSlash replaces '\\' with '/' on Windows.
 func toSlash(path string, windows bool) string {
     if (!windows) return path;
     bytes := path -> []i8;
@@ -19,6 +20,7 @@ func toSlash(path string, windows bool) string {
     return bytes -> string;
 }
 
+// isLetter reports whether c is an ASCII letter.
 func isLetter(c i8) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 
 // volume returns the length of a leading Windows volume: "C:" or "//server/share".
@@ -44,6 +46,7 @@ func rootLength(path string, windows bool) int {
     return v;
 }
 
+// isAbs is IsAbs for the given platform.
 func isAbs(path string, windows bool) bool {
     path = toSlash(path, windows);
     v := volume(path, windows);
@@ -52,6 +55,7 @@ func isAbs(path string, windows bool) bool {
     return len(path) > 0 && path[0] == '/';
 }
 
+// clean is Clean for the given platform.
 func clean(path string, windows bool) string {
     path = toSlash(path, windows);
     v := volume(path, windows);
@@ -83,6 +87,7 @@ func clean(path string, windows bool) string {
     return out -> string;
 }
 
+// join is Join for the given platform.
 func join(parts []string, windows bool) string {
     out := "";
     for (_, part := range parts) {
@@ -108,6 +113,7 @@ func join(parts []string, windows bool) string {
     return clean(out, windows);
 }
 
+// base is Base for the given platform.
 func base(path string, windows bool) string {
     path = toSlash(path, windows);
     path = path[volume(path, windows):];
@@ -119,6 +125,7 @@ func base(path string, windows bool) string {
     return path[i + 1:];
 }
 
+// dir is Dir for the given platform.
 func dir(path string, windows bool) string {
     path = toSlash(path, windows);
     v := volume(path, windows);
@@ -129,6 +136,7 @@ func dir(path string, windows bool) string {
     return result;
 }
 
+// ext is Ext for the given platform.
 func ext(path string, windows bool) string {
     path = toSlash(path, windows);
     for (i := len(path) - 1; i >= 0 && path[i] != '/'; i--) {
@@ -137,6 +145,7 @@ func ext(path string, windows bool) string {
     return "";
 }
 
+// splitParts splits the part of path after its root into elements.
 func splitParts(path string, root int) []string {
     parts := make([]string);
     if (path[root:] == "" || path[root:] == ".") return parts;
@@ -147,6 +156,8 @@ func splitParts(path string, root int) []string {
     return parts;
 }
 
+// samePathPart reports whether a and b name the same element; Windows
+// compares them without case.
 func samePathPart(a string, b string, windows bool) bool {
     if (a == b) return true;
     if (!windows) return false;
@@ -170,6 +181,7 @@ func samePathPart(a string, b string, windows bool) bool {
     return true;
 }
 
+// rel is Rel for the given platform.
 func rel(basePath string, target string, windows bool) Result<string> {
     b := clean(basePath, windows);
     t := clean(target, windows);
@@ -275,4 +287,5 @@ func Abs(path string) Result<string> {
     return Result<string>.value(join([]string{directory, path}, windows));
 }
 
+// onWindows reports whether the target is Windows.
 func onWindows() bool { target windows { return true; } return false; }

@@ -5,11 +5,15 @@ import "reflect";
 
 // Numbers preserve their source spelling when decoded and re-encoded.
 struct Number { Text string; }
+// Int64 parses the number as a base-10 int.
 func (n Number) Int64() Result<int> { return io.ParseInt(n.Text); }
+// Float64 parses the number to the nearest float.
 func (n Number) Float64() Result<float> { return io.ParseFloat(n.Text); }
 // Float32 and Float128 parse the number to the nearest f32 or f128.
 func (n Number) Float32() Result<f32> { return io.ParseFloat32(n.Text); }
 func (n Number) Float128() Result<f128> { return io.ParseFloat128(n.Text); }
+// quote returns text as a JSON string literal, escaping quotes,
+// backslashes, and control characters.
 func quote(text string) string {
     out := "\"";
     hex := "0123456789abcdef";
@@ -22,6 +26,8 @@ func quote(text string) string {
     }
     return out + "\"";
 }
+// Marshal encodes value as compact JSON, or returns an error for an
+// unsupported type, a non-finite float, or nesting deeper than 128 levels.
 func Marshal(value any) Result<string> { return encode(value, 0); }
 
 // Marshaler is implemented by types that encode themselves. Marshal calls
@@ -46,6 +52,7 @@ func UnmarshalTo(text string, target Unmarshaler) Result<bool> {
 // exported reports whether a struct field name starts with an uppercase
 // letter; only those fields are encoded.
 func exported(name string) bool { return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'; }
+// encode marshals value at the given nesting depth.
 func encode(value any, depth int) Result<string> {
     if (depth > 128) return Result<string>.error("json: maximum nesting exceeded");
     if (value == null) return Result<string>.value("null");
@@ -157,13 +164,16 @@ func encode(value any, depth int) Result<string> {
     }
 }
 struct parser { text string; pos int; }
+// space skips JSON whitespace.
 func (p *parser) space() {
     for (p.pos < len(p.text) && (p.text[p.pos] == ' ' || p.text[p.pos] == '\n' || p.text[p.pos] == '\r' || p.text[p.pos] == '\t')) p.pos++;
 }
+// take consumes c and reports true if it is the next byte.
 func (p *parser) take(c i8) bool {
     if (p.pos < len(p.text) && p.text[p.pos] == c) { p.pos++; return true; }
     return false;
 }
+// utf8 encodes the code point as UTF-8.
 func utf8(code int) string {
     b := []i8{};
     if (code < 128) b.append(code -> i8);
@@ -176,6 +186,7 @@ func utf8(code int) string {
     }
     return b -> string;
 }
+// hex4 reads the four hex digits of a \u escape.
 func (p *parser) hex4() Result<int> {
     code := 0;
     for (i := 0; i < 4; i++) {
@@ -190,6 +201,7 @@ func (p *parser) hex4() Result<int> {
     }
     return Result<int>.value(code);
 }
+// stringValue parses a quoted string, decoding escapes and surrogate pairs.
 func (p *parser) stringValue() Result<string> {
     if (!p.take('"')) return Result<string>.error("json: expected string");
     out := "";
@@ -225,7 +237,9 @@ func (p *parser) stringValue() Result<string> {
     }
     return Result<string>.error("json: unterminated string");
 }
+// digit reports whether the next byte is an ASCII digit.
 func (p *parser) digit() bool { return p.pos < len(p.text) && p.text[p.pos] >= '0' && p.text[p.pos] <= '9'; }
+// value parses one JSON value at the given nesting depth.
 func (p *parser) value(depth int) Result<any> {
     if (depth > 128) return Result<any>.error("json: maximum nesting exceeded");
     p.space();
@@ -281,6 +295,8 @@ func (p *parser) value(depth int) Result<any> {
     }
     return Result<any>.value(Number{p.text[start:p.pos]});
 }
+// Unmarshal decodes one JSON document into null, bool, string, Number,
+// mixed []any, or map[string]any. Trailing data is an error.
 func Unmarshal(text string) Result<any> {
     if (!validUTF8(text)) return Result<any>.error("json: invalid UTF-8");
     p := parser{text, 0}; r := p.value(0);
@@ -289,8 +305,10 @@ func Unmarshal(text string) Result<any> {
     if (p.pos != len(text)) return Result<any>.error("json: trailing data");
     return r;
 }
+// Valid reports whether text is exactly one well-formed JSON document.
 func Valid(text string) bool { return !Unmarshal(text).hasError(); }
 
+// encodeArray encodes items as a JSON array, one level deeper than depth.
 func encodeArray<T>(items array<T>, depth int) Result<string> {
     out := "[";
     for (i, item := range items) {
@@ -299,6 +317,8 @@ func encodeArray<T>(items array<T>, depth int) Result<string> {
     }
     return Result<string>.value(out + "]");
 }
+// validUTF8 reports whether text is well-formed UTF-8, rejecting overlong
+// forms, surrogates, and code points above U+10FFFF.
 func validUTF8(text string) bool {
     for (i := 0; i < len(text);) {
         first := (text[i] -> u8) -> int;

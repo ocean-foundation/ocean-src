@@ -22,10 +22,13 @@ func ParseInt(text string) Result<int> {
     return Result<int>.value(negative ? value : -value);
 }
 
+// parseFloatFromBits reinterprets IEEE binary64 bits as a float.
 func parseFloatFromBits(bits uint) float {
     raw: *void = &bits;
     return *(raw -> (*float));
 }
+// parseFloatWord reports whether text from start to the end equals word,
+// ignoring ASCII case. word must be lower case.
 func parseFloatWord(text string, start int, word string) bool {
     if (len(text) - start != len(word)) return false;
     for (i := 0; i < len(word); i++) {
@@ -50,6 +53,8 @@ func compareParsedDecimal(digits string, exponent int, midpoint string, scale in
     return 0;
 }
 
+// parseFloatDecimal returns the exact decimal digits and exponent of
+// mantissa * 2^exponent.
 func parseFloatDecimal(mantissa uint, exponent int) (string, int) { return decimalDigits(mantissa -> varuint(128), exponent); }
 
 // Exact midpoint between adjacent positive binary64 encodings (also 0/minsubnormal
@@ -65,6 +70,9 @@ func parseFloatMidpoint(lower uint) (string, int) {
     return parseFloatDecimal(mantissa * 2 + 1, exponent - 1);
 }
 
+// ParseFloat parses text as a float, rounding to nearest with ties to even.
+// It accepts an optional sign, decimal digits with an optional point and
+// exponent, or nan, inf, and infinity in any case.
 func ParseFloat(text string) Result<float> {
     if (len(text) == 0) return Result<float>.error("invalid float");
     index := 0;

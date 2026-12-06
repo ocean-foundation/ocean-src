@@ -22,7 +22,9 @@ struct batchMsg { commands []Cmd; }
 
 // Use NoCmd for updates without an effect (zero function values also work).
 func NoCmd() Msg { return NoneMsg{}; }
+// Quit is a command that stops the program.
 func Quit() Msg { return QuitMsg{}; }
+// Batch returns a command that runs commands concurrently.
 func Batch(commands ...Cmd) Cmd {
     return func() Msg { return batchMsg{commands}; };
 }
@@ -30,6 +32,7 @@ func Batch(commands ...Cmd) Cmd {
 // Sequence executes effects in order, delivering each result before starting
 // the next effect. Updates process those results on the application thread.
 struct sequenceMsg { commands []Cmd; }
+// Sequence returns a command that runs commands one after another.
 func Sequence(commands ...Cmd) Cmd {
     return func() Msg { return sequenceMsg{commands}; };
 }

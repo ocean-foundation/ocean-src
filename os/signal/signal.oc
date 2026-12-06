@@ -28,6 +28,8 @@ target linux, macos {
     }
 }
 
+// mask applies pthread_sigmask with operation how to SIGINT, SIGTERM and
+// SIGHUP.
 func mask(how int) Result<bool> {
     target linux, macos {
         set := signalSet();

@@ -5,6 +5,8 @@ struct File { slot int; generation int; }
 struct fileRecord { handle int; readable bool; writable bool; closed bool; generation int; binary bool; readEnded bool; seekVersion int; }
 files: []fileRecord;
 
+// registerFile adds a native handle to the file registry, reusing a closed
+// slot when possible.
 func registerFile(handle int, readable bool, writable bool) File {
     for (i := 0; i < len(files); i++) {
         if (files[i].closed && files[i].generation < 9223372036854775807) {
@@ -22,26 +24,32 @@ func FromDescriptor(handle int, readable bool, writable bool) File {
     if (handle < 0) return panic "invalid file descriptor";
     return registerFile(handle, readable, writable);
 }
+// IsOpen reports whether file has not been closed.
 func (file File) IsOpen() bool {
     index := file.slot;
     return index >= 0 && index < len(files) && !files[index].closed && files[index].generation == file.generation;
 }
+// CanRead reports whether file is open and readable.
 func (file File) CanRead() bool {
     if (!file.IsOpen()) return false;
     index := file.slot;
     return files[index].readable;
 }
+// CanWrite reports whether file is open and writable.
 func (file File) CanWrite() bool {
     if (!file.IsOpen()) return false;
     index := file.slot;
     return files[index].writable;
 }
+// NativeHandle returns the native descriptor or handle. It panics if file is
+// closed.
 func (file File) NativeHandle() int {
     if (!file.IsOpen()) return panic "file is closed";
     index := file.slot;
     return files[index].handle;
 }
 
+// standardFile opens standard stream number (0, 1 or 2).
 func standardFile(number int, readable bool) Result<File> {
     result := number;
     selector := -10 - number;
@@ -86,6 +94,7 @@ standardError: File;
 inputInitialized := false;
 outputInitialized := false;
 errorInitialized := false;
+// Stdin returns the standard input stream.
 func Stdin() Result<File> {
     if (!inputInitialized) {
         opened := standardFile(0, true);
@@ -95,6 +104,7 @@ func Stdin() Result<File> {
     if (!standardInput.IsOpen()) return Result<File>.error("standard stream is closed");
     return Result<File>.value(standardInput);
 }
+// Stdout returns the standard output stream.
 func Stdout() Result<File> {
     if (!outputInitialized) {
         opened := standardFile(1, false);
@@ -104,6 +114,7 @@ func Stdout() Result<File> {
     if (!standardOutput.IsOpen()) return Result<File>.error("standard stream is closed");
     return Result<File>.value(standardOutput);
 }
+// Stderr returns the standard error stream.
 func Stderr() Result<File> {
     if (!errorInitialized) {
         opened := standardFile(2, false);
@@ -358,6 +369,8 @@ func (file File) PollRead() Result<int> {
     return Result<int>.value(result > 0 ? 4096 : 0);
 }
 
+// pipeAvailable returns how many bytes a Windows pipe can provide without
+// blocking, at most 4096.
 func pipeAvailable(handle int) Result<int> {
     result := -1;
     asm x86_64/windows {
@@ -427,6 +440,8 @@ func pipeAvailable(handle int) Result<int> {
     return Result<int>.value(result > 4096 ? 4096 : result);
 }
 
+// consoleEventCount returns how many input events a Windows console has
+// queued.
 func consoleEventCount(handle int) Result<int> {
     result := -1;
     asm x86_64/windows {
@@ -473,6 +488,8 @@ func consoleEventCount(handle int) Result<int> {
     return Result<int>.value(result);
 }
 
+// peekConsole copies up to count queued console input records into data
+// without removing them, and returns how many it copied.
 func peekConsole(handle int, data *void, count int) Result<int> {
     result := -1;
     asm x86_64/windows {
@@ -527,6 +544,7 @@ func peekConsole(handle int, data *void, count int) Result<int> {
     return Result<int>.value(result);
 }
 
+// consoleMode returns the Windows console input mode of handle.
 func consoleMode(handle int) Result<int> {
     result := -1;
     asm x86_64/windows {
@@ -572,6 +590,8 @@ func consoleMode(handle int) Result<int> {
     return Result<int>.value(result);
 }
 
+// consoleAvailable returns how many bytes a Windows console can provide
+// without blocking, or 0 when the next read would wait.
 func consoleAvailable(handle int) Result<int> {
     mode := consoleMode(handle);
     if (mode == Result<int>.error) return mode;
@@ -715,6 +735,8 @@ func (file File) Write(text string) Result<int> {
     return Result<int>.value(offset);
 }
 
+// Close closes the native handle and invalidates every copy of file.
+// Closing a closed file does nothing; a native failure panics.
 func (file File) Close() {
     if (!file.IsOpen()) return;
     handle := file.NativeHandle();

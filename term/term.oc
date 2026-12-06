@@ -6,6 +6,7 @@ struct Size { Width int; Height int; }
 struct savedTerminal { file os.File; state settings; active bool; }
 saved: []savedTerminal;
 
+// failure describes a negative terminal operation status.
 func failure(status int) string {
     if (status == -4096) return "terminal operations are unsupported on this architecture/platform";
     if (status == -9) return "invalid terminal descriptor";
@@ -13,6 +14,7 @@ func failure(status int) string {
     return "terminal operation failed";
 }
 
+// getSettings reads the terminal settings of file.
 func getSettings(file os.File) Result<settings> {
     if (!file.IsOpen()) return Result<settings>.error("file is closed");
     state: settings;
@@ -22,6 +24,7 @@ func getSettings(file os.File) Result<settings> {
     if (status < 0) return Result<settings>.error(failure(status));
     return Result<settings>.value(state);
 }
+// setSettings applies state to the terminal of file.
 func setSettings(file os.File, state settings) Result<bool> {
     if (!file.IsOpen()) return Result<bool>.error("file is closed");
     status := -4096;
@@ -63,6 +66,7 @@ func IsTerminal(file os.File) Result<bool> {
     return Result<bool>.value(true);
 }
 
+// savedIndex returns the index of the saved state for file's terminal, or -1.
 func savedIndex(file os.File) int {
     for (i := 0; i < len(saved); i++) {
         if (saved[i].active && !saved[i].file.IsOpen()) saved[i].active = false;
@@ -120,6 +124,8 @@ func Restore(file os.File) Result<bool> {
     return result;
 }
 
+// readLine reads bytes up to a newline or EOF, dropping the newline (and a
+// carriage return on Windows).
 func readLine(file os.File) Result<string> {
     bytes := []i8{};
     for (;;) {
@@ -161,6 +167,7 @@ func ReadPassword(file os.File) Result<string> {
     return password;
 }
 
+// restoreOnExit restores state unless *restored is already true.
 func restoreOnExit(file os.File, state settings, restored *bool) {
     if (!*restored) setSettings(file, state).unwrap();
 }

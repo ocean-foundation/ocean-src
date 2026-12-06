@@ -12,23 +12,36 @@ extern void ocean_threads_group_close(*void state);
 
 // Zero values are ready to use. Keep at a stable address; never copy after use.
 struct Mutex { state uint; }
+// Lock waits until the mutex is unlocked and locks it.
 func (mutex *Mutex) Lock() { extern.ocean_threads_mutex_lock(&mutex.state); }
+// TryLock locks the mutex if it is unlocked and reports whether it did.
 func (mutex *Mutex) TryLock() bool { return extern.ocean_threads_mutex_try_lock(&mutex.state) != 0; }
+// Unlock unlocks the mutex. It panics if the mutex is not locked.
 func (mutex *Mutex) Unlock() {
     if (extern.ocean_threads_mutex_unlock(&mutex.state) < 0) panic "unlock of an unlocked Mutex";
 }
+// Destroy releases the mutex's native resources. Use it only after every
+// thread has finished with the mutex.
 func (mutex *Mutex) Destroy() { extern.ocean_threads_mutex_destroy(&mutex.state); }
+// Close is Destroy.
 func (mutex *Mutex) Close() { extern.ocean_threads_mutex_close(&mutex.state); }
 
 // Add work before spawning it. Reuse only after previous Wait calls return.
 struct WaitGroup { state uint; }
+// Add adds delta to the count of unfinished work. It panics if the count
+// would go negative or overflow.
 func (group *WaitGroup) Add(delta int) {
     status := extern.ocean_threads_group_add(&group.state, delta);
     if (status == -1) panic "negative WaitGroup counter";
     if (status == -2) panic "WaitGroup counter overflow";
     if (status == -3) panic "WaitGroup reused before Wait returned";
 }
+// Done marks one unit of work finished.
 func (group *WaitGroup) Done() { group.Add(-1); }
+// Wait blocks until the count of unfinished work is zero.
 func (group *WaitGroup) Wait() { extern.ocean_threads_group_wait(&group.state); }
+// Destroy releases the wait group's native resources. Use it only after
+// every thread has finished with the group.
 func (group *WaitGroup) Destroy() { extern.ocean_threads_group_destroy(&group.state); }
+// Close is Destroy.
 func (group *WaitGroup) Close() { extern.ocean_threads_group_close(&group.state); }

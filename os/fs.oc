@@ -30,6 +30,8 @@ func (info FileInfo) IsSymlink() bool { return (info.Mode & ModeType) == ModeSym
 // Perm returns the permission bits, such as 0644 (420).
 func (info FileInfo) Perm() int { return info.Mode & ModePerm; }
 
+// lastElement returns the final element of path, ignoring trailing
+// separators.
 func lastElement(path string) string {
     end := len(path);
     for (end > 1 && (path[end - 1] == '/' || (nativeWindows() && path[end - 1] == '\\'))) end--;
@@ -46,17 +48,22 @@ func wideArgument(operation string, path string) Result<[]i8> {
     return converted;
 }
 
+// cArgument converts path to a C string, rejecting embedded NULs.
 func cArgument(operation string, path string) Result<[]i8> {
     if (native.HasNUL(path)) return Result<[]i8>.error("os: " + operation + " " + path + ": path contains NUL");
     return Result<[]i8>.value(native.CString(path));
 }
 
+// pathArgument converts path for the native API: UTF-16 on Windows, a C
+// string elsewhere.
 func pathArgument(operation string, path string) Result<[]i8> {
     if (path == "") return Result<[]i8>.error("os: " + operation + ": empty path");
     if (nativeWindows()) return wideArgument(operation, path);
     return cArgument(operation, path);
 }
 
+// statPath returns information about path, following a final symbolic
+// link when follow is set.
 func statPath(operation string, path string, follow bool) Result<FileInfo> {
     if (nativeWindows() && !follow && !windowsUNCShareRoot(path)) path = trimDirectorySeparators(path, true);
     argument := pathArgument(operation, path);
@@ -152,6 +159,7 @@ func Mkdir(path string) Result<bool> {
     return Result<bool>.value(true);
 }
 
+// parentOf returns path without its final element.
 func parentOf(path string) string {
     end := len(path);
     for (end > 0 && (path[end - 1] == '/' || (nativeWindows() && path[end - 1] == '\\'))) end--;
@@ -204,6 +212,8 @@ func Remove(path string) Result<bool> {
     return Result<bool>.error(unsupported("remove"));
 }
 
+// trimDirectorySeparators removes trailing separators, keeping a root or
+// drive root intact.
 func trimDirectorySeparators(path string, windows bool) string {
     end := len(path);
     for (end > 1 && (path[end - 1] == '/' || (windows && path[end - 1] == '\\'))) {
@@ -213,6 +223,8 @@ func trimDirectorySeparators(path string, windows bool) string {
     return path[:end];
 }
 
+// isRemovalRootOrDot reports whether path is a root, "." or "..", which
+// RemoveAll refuses to delete.
 func isRemovalRootOrDot(path string, leaf string, windows bool) bool {
     return leaf == "" || leaf == "." || leaf == ".." || (windows && windowsRemoveRootOrDot(path, leaf));
 }
@@ -277,6 +289,8 @@ target linux, macos {
     searchDirectoryFlags: const i32 = directoryFlags | searchOnly;
 }
 
+// posixRemoveStatus turns an errno from removing path into a result. A
+// missing path counts as success.
 func posixRemoveStatus(path string, code int) Result<bool> {
     if (code == 0 || code == 2) return Result<bool>.value(true); // ENOENT
     return Result<bool>.error(operationError("remove", path, native.ErrorText(code)));
@@ -557,6 +571,8 @@ func TempDir() string {
     return "/tmp";
 }
 
+// validPrefix reports whether prefix can begin a temporary name: it has no
+// separators or NUL bytes.
 func validPrefix(prefix string) bool {
     for (i := 0; i < len(prefix); i++) {
         if (prefix[i] == '/' || prefix[i] == '\\' || prefix[i] == 0 || (nativeWindows() && prefix[i] == ':')) return false;
@@ -564,12 +580,15 @@ func validPrefix(prefix string) bool {
     return true;
 }
 
+// joinNativePath joins directory and name with the native separator.
 func joinNativePath(directory string, name string) string {
     last := directory[len(directory) - 1];
     if (last == '/' || (nativeWindows() && last == '\\')) return directory + name;
     return directory + (nativeWindows() ? "\\" : "/") + name;
 }
 
+// mkdirTempIn creates a new directory in directory whose name starts with
+// prefix, and returns its path.
 func mkdirTempIn(directory string, prefix string, operation string) Result<string> {
     target windows { return windowsCreateTemp(directory, prefix, true, operation); }
     target linux, macos {

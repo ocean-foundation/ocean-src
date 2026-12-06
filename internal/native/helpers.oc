@@ -65,6 +65,7 @@ func ErrorText(code int) string {
 // LastError describes errno after a failed C call.
 func LastError() string { return ErrorText(Errno()); }
 
+// decimal formats n in base 10.
 func decimal(n int) string {
     if (n == 0) return "0";
     negative := n < 0;

@@ -9,21 +9,31 @@ package io;
 // decimal digits that round-trips every value of the format.
 struct floatLayout { precision int; exponentBits int; explicitLead bool; digits int; }
 
+// f16Layout describes IEEE binary16.
 func f16Layout() floatLayout { return floatLayout{11, 5, false, 5}; }
+// bf16Layout describes bfloat16.
 func bf16Layout() floatLayout { return floatLayout{8, 8, false, 4}; }
+// f32Layout describes IEEE binary32.
 func f32Layout() floatLayout { return floatLayout{24, 8, false, 9}; }
+// f64Layout describes IEEE binary64.
 func f64Layout() floatLayout { return floatLayout{53, 11, false, 17}; }
+// f80Layout describes the x87 80-bit extended format.
 func f80Layout() floatLayout { return floatLayout{64, 15, true, 21}; }
+// f128Layout describes IEEE binary128.
 func f128Layout() floatLayout { return floatLayout{113, 15, false, 36}; }
 
+// fractionBits returns the number of stored significand bits.
 func (layout floatLayout) fractionBits() int { return layout.explicitLead ? layout.precision : layout.precision - 1; }
+// bias returns the exponent bias.
 func (layout floatLayout) bias() int { return (1 << (layout.exponentBits - 1)) - 1; }
 
+// wideOne returns 1 as a 128-bit value.
 func wideOne() varuint(128) { return 1 -> varuint(128); }
 // Shifts by a variable count work on the 64-bit halves: a variable 128-bit
 // shift would need compiler-rt helpers that WebAssembly hosts must supply.
 // Constant shifts by 64 compile inline.
 func joinHalves(high u64, low u64) varuint(128) { return ((high -> varuint(128)) << 64) | (low -> varuint(128)); }
+// shl shifts value left by count bits; counts of 128 or more give 0.
 func shl(value varuint(128), count int) varuint(128) {
     if (count <= 0) return value;
     if (count >= 128) return 0;
@@ -33,6 +43,7 @@ func shl(value varuint(128), count int) varuint(128) {
     bits := count -> u64;
     return joinHalves((high << bits) | (low >> (64 - bits)), low << bits);
 }
+// shr shifts value right by count bits; counts of 128 or more give 0.
 func shr(value varuint(128), count int) varuint(128) {
     if (count <= 0) return value;
     if (count >= 128) return 0;
@@ -42,8 +53,10 @@ func shr(value varuint(128), count int) varuint(128) {
     bits := count -> u64;
     return joinHalves(high >> bits, (low >> bits) | (high << (64 - bits)));
 }
+// lowMask returns a value with the low bits bits set.
 func lowMask(bits int) varuint(128) { return shl(wideOne(), bits) - 1; }
 
+// wideBitLength returns the number of bits needed to represent value.
 func wideBitLength(value varuint(128)) int {
     length := 0;
     for (; value != 0; value >>= 1) length++;
@@ -244,6 +257,8 @@ func sprintWideFloat(item any) (string, bool) {
 // optional point and an optional signed e/E exponent.
 struct decimalText { negative bool; special int; digits string; exponent int; }
 
+// scanDecimal splits text into sign, special value, significant digits,
+// and decimal exponent.
 func scanDecimal(text string) Result<decimalText> {
     result: decimalText;
     if (len(text) == 0) return Result<decimalText>.error("invalid float");
@@ -307,6 +322,7 @@ func scanDecimal(text string) Result<decimalText> {
 // product plus carry never overflows.
 func bigTrim(a *[]u64) { for (len(*a) > 0 && (*a)[len(*a) - 1] == 0) (*a).pop(); }
 
+// bigMulAdd sets a to a * factor + addend.
 func bigMulAdd(a *[]u64, factor u64, addend u64) {
     carry := addend;
     for (i := 0; i < len(*a); i++) {
@@ -317,6 +333,7 @@ func bigMulAdd(a *[]u64, factor u64, addend u64) {
     for (; carry > 0; carry >>= 32) (*a).append(carry & 4294967295);
 }
 
+// bigFromDigits converts a string of decimal digits to a big integer.
 func bigFromDigits(digits string) []u64 {
     value := []u64{};
     for (i := 0; i < len(digits);) {
@@ -333,6 +350,7 @@ func bigFromDigits(digits string) []u64 {
     return value;
 }
 
+// bigMulPow10 multiplies a by 10^power.
 func bigMulPow10(a *[]u64, power int) {
     for (; power >= 9; power -= 9) bigMulAdd(a, 1000000000, 0);
     factor := 1 -> u64;
@@ -340,6 +358,7 @@ func bigMulPow10(a *[]u64, power int) {
     if (factor > 1) bigMulAdd(a, factor, 0);
 }
 
+// bigBitLength returns the number of bits needed to represent a.
 func bigBitLength(a []u64) int {
     if (len(a) == 0) return 0;
     top := a[len(a) - 1];
@@ -348,12 +367,14 @@ func bigBitLength(a []u64) int {
     return length;
 }
 
+// bigBit reports whether bit index of a is set.
 func bigBit(a []u64, index int) bool {
     limb := index / 32;
     if (index < 0 || limb >= len(a)) return false;
     return ((a[limb] >> ((index % 32) -> u64)) & 1) != 0;
 }
 
+// bigShiftLeft returns a shifted left by count bits.
 func bigShiftLeft(a []u64, count int) []u64 {
     words := count / 32;
     bits := (count % 32) -> u64;
@@ -369,6 +390,7 @@ func bigShiftLeft(a []u64, count int) []u64 {
     return result;
 }
 
+// bigShiftRightOne shifts a right by one bit in place.
 func bigShiftRightOne(a *[]u64) {
     for (i := 0; i < len(*a); i++) {
         next := i + 1 < len(*a) ? (*a)[i + 1] & 1 : 0;
@@ -377,6 +399,8 @@ func bigShiftRightOne(a *[]u64) {
     bigTrim(a);
 }
 
+// bigCompare returns -1, 0, or 1 as a is less than, equal to, or greater
+// than b.
 func bigCompare(a []u64, b []u64) int {
     if (len(a) != len(b)) return len(a) < len(b) ? -1 : 1;
     for (i := len(a) - 1; i >= 0; i--) {

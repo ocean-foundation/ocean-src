@@ -1,14 +1,18 @@
 package io;
 import "reflect";
 
+// appendNull returns oceanString with a NUL terminator added.
 func appendNull(oceanString string) string {
     oceanString += "\0";
     return oceanString;
 }
 
+// Print writes the items to stdout as Sprint formats them and returns the
+// number of bytes written.
 func Print(items ...any) Result<int> {
     return writeStdout(Sprint(items...));
 }
+// Println behaves like Print and adds a newline.
 func Println(items ...any) Result<int> {
     written := Print(items...);
     if (written == Result<int>.error) return written;
@@ -28,6 +32,8 @@ func Printfln(format string, items ...any) Result<int> {
     forward panic return Printf(format + "\n", items...);
 }
 
+// Sprint formats each item and concatenates them, adding a space between
+// adjacent items when neither is a string.
 func Sprint(items ...any) string {
     totalString := "";
     for (i, item := range items) {
@@ -75,11 +81,13 @@ func Sprintf(format string, items ...any) Result<string> {
     return Result<string>.value(str);
 }
 
+// isString reports whether item holds a string.
 func isString(item any) bool {
     _, ok := item.(string);
     return ok;
 }
 
+// sprintItem formats one value of any type.
 func sprintItem(item any) string {
     switch (item.(type)) {
         case int:
@@ -155,6 +163,7 @@ func sprintItem(item any) string {
     }
 }
 
+// digitToChar returns the ASCII character for a digit from 0 to 9.
 func digitToChar(x int) i8 {
     if (x < 0 || x > 9) return panic "digitToChar() called with invalid value (<0 or >9)";
     c := x->i8;
@@ -172,6 +181,7 @@ func sprintUint(x uint) string {
     return str;
 }
 
+// sprintInt formats x in base 10.
 func sprintInt(x int) string {
     negative := x < 0;
     // Keep the magnitude negative so the smallest signed integer is representable.

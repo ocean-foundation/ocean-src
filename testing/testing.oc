@@ -38,11 +38,13 @@ jobs: []testJob;
 workerCount: int;
 serialDone: bool;
 
+// now returns the wall-clock time in nanoseconds.
 func now() int {
     value: native.Timespec;
     native.timespec_get(&value, 1); // TIME_UTC
     return value.Sec * 1000000000 + value.Nsec;
 }
+// quote returns text as a JSON string literal.
 func quote(text string) string {
     result := "\"";
     hex := "0123456789abcdef";
@@ -61,12 +63,14 @@ func quote(text string) string {
     }
     return result + "\"";
 }
+// duration formats elapsed nanoseconds as seconds with nine decimals.
 func duration(elapsed int) string {
     if (elapsed < 0) elapsed = 0;
     fraction := io.Sprint(elapsed % 1000000000);
     for (len(fraction) < 9) fraction = "0" + fraction;
     return io.Sprint(elapsed / 1000000000) + "." + fraction;
 }
+// event writes one JSON test event to the runner.
 func event(action string, name string, output string, elapsed int) {
     text := "{\"Action\":" + quote(action) + ",\"Test\":" + quote(name) +
         ",\"Output\":" + quote(output) + ",\"Elapsed\":" + duration(elapsed) + "}\n";
@@ -79,30 +83,50 @@ func event(action string, name string, output string, elapsed int) {
         offset += n;
     }
 }
+// Name returns the test's full name, with subtests separated by '/'.
 func (t *T) Name() string { return t.name; }
+// Failed reports whether the test has failed.
 func (t *T) Failed() bool {
     t.gate.Lock(); defer t.gate.Unlock(); return t.failed;
 }
+// Skipped reports whether the test was skipped.
 func (t *T) Skipped() bool {
     t.gate.Lock(); defer t.gate.Unlock(); return t.skipped;
 }
+// Fail marks the test failed and continues running it.
 func (t *T) Fail() { t.gate.Lock(); t.failed = true; t.gate.Unlock(); }
+// Log records the items, formatted as io.Sprint does, in the test output.
 func (t *T) Log(items ...any) { event("output", t.name, io.Sprint(items...) + "\n", 0); }
+// Logf records a {}-formatted message in the test output.
 func (t *T) Logf(format string, items ...any) { t.Log(io.Sprintf(format, items...).unwrap()); }
+// Error is Log followed by Fail.
 func (t *T) Error(items ...any) { t.Fail(); t.Log(items...); }
+// Errorf is Logf followed by Fail.
 func (t *T) Errorf(format string, items ...any) { t.Fail(); t.Logf(format, items...); }
+// FailNow marks the test failed and stops it, running its defers and
+// cleanups.
 func (t *T) FailNow() { t.Fail(); threads.Return(); }
+// Fatal is Log followed by FailNow.
 func (t *T) Fatal(items ...any) { t.Error(items...); threads.Return(); }
+// Fatalf is Logf followed by FailNow.
 func (t *T) Fatalf(format string, items ...any) { t.Errorf(format, items...); threads.Return(); }
+// SkipNow marks the test skipped and stops it.
 func (t *T) SkipNow() {
     t.gate.Lock(); t.skipped = true; t.gate.Unlock(); threads.Return();
 }
+// Skip is Log followed by SkipNow.
 func (t *T) Skip(items ...any) { t.Log(items...); t.SkipNow(); }
+// Skipf is Logf followed by SkipNow.
 func (t *T) Skipf(format string, items ...any) { t.Logf(format, items...); t.SkipNow(); }
+// Cleanup registers callback to run after the test and its subtests
+// finish. Callbacks run in reverse order.
 func (t *T) Cleanup(callback func()) {
     t.gate.Lock(); t.cleanups.append(callback); t.gate.Unlock();
 }
+// Helper marks the caller as a helper. It currently has no effect.
 func (t *T) Helper() { }
+// runCleanups runs t's cleanup callbacks, last registered first, even if
+// one of them panics.
 func runCleanups(t *T) {
     t.gate.Lock();
     if (len(t.cleanups) == 0) { t.gate.Unlock(); return; }
@@ -113,6 +137,7 @@ func runCleanups(t *T) {
     defer runCleanups(t);
     cleanup();
 }
+// clean runs t's cleanups, failing t if one panics.
 func clean(t *T) {
     t.gate.Lock(); t.cleaning = true; t.gate.Unlock();
     defer func() {
@@ -121,16 +146,20 @@ func clean(t *T) {
     }();
     runCleanups(t);
 }
+// acquire waits for a worker slot from the runner.
 func acquire(t *T) {
     event("acquire", "", "", 0);
     byte: [1]i8;
     for (native.read(199, byte.data, 1) != 1) time.Sleep(time.Millisecond);
     t.slot = true;
 }
+// release returns t's worker slot to the runner.
 func release(t *T) {
     if (t.slot) { t.slot = false; event("release", "", "", 0); }
 }
+// releaseChild awaits a subtest's thread and frees it.
 func releaseChild(child childTask) { threads.Await(child.id); child.test.gate.Destroy(); free(child.test); }
+// finish waits for t's subtests, then runs its cleanups.
 func finish(t *T) {
     t.gate.Lock(); t.childrenReady = true; hasChildren := len(t.pending) > 0; t.gate.Unlock();
     if (hasChildren) release(t);
@@ -143,6 +172,7 @@ func finish(t *T) {
     if (!t.slot) acquire(t);
     clean(t);
 }
+// report records t's result, propagating a failure to its parent.
 func report(t *T, start int) {
     failed := t.Failed();
     if (failed) {
@@ -152,6 +182,7 @@ func report(t *T, start int) {
     event(failed ? "fail" : (t.Skipped() ? "skip" : "pass"), t.name, "", now() - start - t.paused);
     t.gate.Lock(); t.signaled = true; t.gate.Unlock();
 }
+// execute runs callback as test t on the current thread.
 func execute(t *T, callback func(*T)) {
     acquire(t);
     t.owner = threads.CurrentID();
@@ -168,6 +199,7 @@ func execute(t *T, callback func(*T)) {
     }();
     callback(t);
 }
+// newChild allocates a subtest named name, made unique among t's subtests.
 func (t *T) newChild(name string) Optional<*T> {
     t.gate.Lock();
     if (t.cleaning) {
@@ -186,6 +218,8 @@ func (t *T) newChild(name string) Optional<*T> {
     child.parent = Optional<*T>.value(t);
     return Optional<*T>.value(child);
 }
+// Run runs callback as a subtest named name and waits until it finishes
+// or calls Parallel. It reports whether the subtest has not failed.
 func (t *T) Run(name string, callback func(*T)) bool {
     maybeChild := t.newChild(name);
     if (!maybeChild.hasValue()) return false;
@@ -231,6 +265,7 @@ func Start() {
     }
     event("start", "", "", 0);
 }
+// RunTest registers a top-level test, making its name unique.
 func RunTest(name string, callback func(*T)) {
     base := name;
     index := 0;
@@ -240,6 +275,7 @@ func RunTest(name string, callback func(*T)) {
     testNames.append(name);
     jobs.append(testJob{name, callback});
 }
+// Finish runs the registered tests and returns the number that failed.
 func Finish() int {
     tasks := []childTask{};
     for (i := 0; i < len(jobs); i++) {

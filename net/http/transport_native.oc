@@ -36,6 +36,8 @@ struct versionInfo { age i32; version *void; number u32; host *void; features i3
 
 initializationMutex: sync.Mutex;
 initialized: bool;
+// initialize checks the libcurl version and features and initializes it
+// once. It reports whether libcurl is usable.
 func initialize() bool {
     initializationMutex.Lock(); defer initializationMutex.Unlock();
     if (initialized) return true;
@@ -46,11 +48,14 @@ func initialize() bool {
     if (extern.curl_global_init(3) != 0) return false;
     initialized = true; return true;
 }
+// setLong sets a libcurl option that takes a C long.
 func setLong(handle *void, option i32, value int) bool {
     // C long is 32 bits on Windows, 64 bits on the Unix targets.
     target windows { return extern.curl_easy_setopt(handle, option, value -> i32) == 0; }
     return extern.curl_easy_setopt(handle, option, value) == 0;
 }
+// pollBudget returns how many milliseconds to poll before checking the
+// deadline again: at most 10.
 func pollBudget(deadline int) i32 {
     if (deadline == 0) return 10;
     remaining := deadline - time.Monotonic();
@@ -58,6 +63,8 @@ func pollBudget(deadline int) i32 {
     if (remaining >= 10000000) return 10;
     return ((remaining + 999999) / 1000000) -> i32;
 }
+// exchange sends the request through libcurl and reads the response,
+// stopping at the deadline or on cancellation.
 func exchange(client Client, request Request, wire string, deadline int) Result<Response> {
     reason := interruption(request.Cancel, deadline);
     if (reason != "") return Result<Response>.error(reason);

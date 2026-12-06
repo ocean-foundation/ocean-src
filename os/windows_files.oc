@@ -44,6 +44,7 @@ func windowsModule(name string, load bool) int {
     return result;
 }
 
+// windowsSymbol returns the address of the export name in module, or 0.
 func windowsSymbol(module int, name string) int {
     if (module == 0) return 0;
     bytes := (name+"\0") -> []i8;
@@ -76,11 +77,14 @@ func windowsSymbol(module int, name string) int {
     return result;
 }
 
+// windowsCall calls the Win32 function at address with four arguments and
+// returns its result.
 func windowsCall(address int, first int, second int, third int, fourth int) int {
     value, ignored := windowsCallWithError(address,first,second,third,fourth);
     return value;
 }
 
+// windowsCallWithError is windowsCall, also returning GetLastError.
 func windowsCallWithError(address int, first int, second int, third int, fourth int) (int, u32) {
     return windowsCallArgs(address, [7]int{first,second,third,fourth,0,0,0});
 }
@@ -169,6 +173,8 @@ func windowsPath(path string) Result<[]i8> {
     return Result<[]i8>.value(wide);
 }
 
+// windowsUTF8 converts a NUL-terminated UTF-16 string to UTF-8, replacing
+// unpaired surrogates with U+FFFD.
 func windowsUTF8(wide buffer<u16>) string {
     bytes := []i8{};
     for (i := 0; wide[i] != 0; i++) {
@@ -194,6 +200,7 @@ func windowsUTF8(wide buffer<u16>) string {
     return bytes -> string;
 }
 
+// windowsKernelSymbol returns the address of a kernel32.dll export, or 0.
 func windowsKernelSymbol(name string) int {
     return windowsSymbol(windowsModule("kernel32.dll",false),name);
 }
@@ -272,10 +279,13 @@ func WindowsKnownFolder(folderID string) Result<string> {
 
 struct WindowsPathInfo { Exists bool; Directory bool; }
 
+// windowsPathSeparator reports whether byte is '/' or '\\'.
 func windowsPathSeparator(byte i8) bool {
     return byte == '/' || byte == 92;
 }
 
+// windowsRemoveRootOrDot reports whether path names a root or a leaf that
+// Win32 normalizes to "." or "..".
 func windowsRemoveRootOrDot(path string, leaf string) bool {
     if (windowsUNCShareRoot(path)) return true;
     // A DOS device path with only its device name can denote a volume root.
@@ -291,6 +301,8 @@ func windowsRemoveRootOrDot(path string, leaf string) bool {
     return true;
 }
 
+// windowsUNCShareRoot reports whether path is exactly a UNC share root such
+// as \\server\share.
 func windowsUNCShareRoot(path string) bool {
     if (len(path) < 5 || !windowsPathSeparator(path[0]) || !windowsPathSeparator(path[1])) return false;
     server := 2;
@@ -309,6 +321,8 @@ func windowsUNCShareRoot(path string) bool {
     return end == len(path);
 }
 
+// windowsStatShareRoot reports whether a UNC share root exists and is a
+// directory.
 func windowsStatShareRoot(wide []i8) Result<WindowsPathInfo> {
     query := windowsKernelSymbol("GetFileInformationByHandle");
     close := windowsKernelSymbol("CloseHandle");

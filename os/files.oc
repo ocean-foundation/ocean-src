@@ -42,6 +42,8 @@ func widePath(path string) Result<[]i8> {
     return Result<[]i8>.value(result);
 }
 
+// windowsCreateFile calls CreateFileW on the wide path data. It returns the
+// handle, or -1 on failure.
 func windowsCreateFile(data *void, access int, creation int, flags int) int {
     parameters := [3]int{access,creation,flags};
     options := parameters.data -> int;
