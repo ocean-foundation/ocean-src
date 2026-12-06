@@ -36,21 +36,46 @@ func IsNaN(z complex128) bool {
     return math.IsNaN(real(z)) || math.IsNaN(imag(z));
 }
 
+// ldexp returns x * 2^exponent, scaling in steps so no factor overflows.
+func ldexp(x float, exponent int) float {
+    for (exponent > 1000) { x *= math.Float64frombits((2023 -> uint) << 52); exponent -= 1000; }
+    for (exponent < -1000) { x *= math.Float64frombits((23 -> uint) << 52); exponent += 1000; }
+    return x * math.Float64frombits(((exponent + 1023) -> uint) << 52);
+}
+
+// expTimes returns t * e^a without forming e^a, which can overflow or
+// underflow while the product fits: e^a = m * 2^k with m in [1, 2).
+func expTimes(a float, t float) float {
+    if (math.Abs(a) <= 700 || math.IsNaN(a) || math.IsInf(a, 0)) return t * math.Exp(a);
+    k := math.Floor(a / math.Ln2) -> int;
+    // Cody-Waite: k * ln2 in two parts keeps the reduced argument exact.
+    m := math.Exp((a - (k -> float) * 6.93147180369123816490e-01) - (k -> float) * 1.90821492927058770002e-10);
+    if (k > 0) return ldexp(t, k) * m;
+    return ldexp(t * m, k);
+}
+
 // Exp returns e^z.
 func Exp(z complex128) complex128 {
     if (imag(z) == 0) return complex(math.Exp(real(z)), imag(z));
-    // e^x can overflow where e^x * cos(y) does not: scale by e^(x/2) twice.
-    half := math.Exp(real(z) / 2);
-    return complex((half * math.Cos(imag(z))) * half, (half * math.Sin(imag(z))) * half);
+    return complex(expTimes(real(z), math.Cos(imag(z))), expTimes(real(z), math.Sin(imag(z))));
+}
+
+// scaledAbs returns |z| / 2^shift and shift, scaling very large or small
+// parts by exact powers of two so the magnitude neither overflows nor
+// loses bits as a subnormal.
+func scaledAbs(z complex128) (float, int) {
+    largest := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
+    shift := 0;
+    if (largest > 1e300) shift = 600;
+    else if (largest < 1e-300 && largest > 0) shift = -600;
+    return math.Hypot(ldexp(real(z), -shift), ldexp(imag(z), -shift)), shift;
 }
 
 // Log returns the natural logarithm of z.
 func Log(z complex128) complex128 {
-    magnitude := Abs(z);
-    // |z| can overflow for finite parts; log|z| = log|z/2| + log 2.
-    if (math.IsInf(magnitude, 1) && !IsInf(z))
-        return complex(math.Log(math.Hypot(real(z) / 2, imag(z) / 2)) + math.Ln2, Phase(z));
-    return complex(math.Log(magnitude), Phase(z));
+    if (IsInf(z)) return complex(math.Inf(1), Phase(z));
+    magnitude, shift := scaledAbs(z);
+    return complex(math.Log(magnitude) + (shift -> float) * math.Ln2, Phase(z));
 }
 
 // Log10 returns the base-10 logarithm of z.
@@ -69,41 +94,76 @@ func Sqrt(z complex128) complex128 {
         return complex(0.0, math.Copysign(math.Sqrt(-x), y));
     }
     if (math.IsInf(y, 0)) return complex(math.Inf(1), y);
-    // Halve before adding, so the sum cannot overflow.
-    t := math.Sqrt(Abs(z) / 2 + math.Abs(x) / 2);
-    if (x >= 0) return complex(t, y / (2 * t));
-    return complex(math.Abs(y) / (2 * t), math.Copysign(t, y));
+    // Scale by an even power of two so neither |z| nor the halves below
+    // overflow or vanish, then scale the root back by its square root.
+    largest := math.Max(math.Abs(x), math.Abs(y));
+    shift := 0;
+    if (largest > 1e300) shift = 600;
+    else if (largest < 1e-300) shift = -600;
+    x = ldexp(x, -shift);
+    y = ldexp(y, -shift);
+    t := math.Sqrt(math.Hypot(x, y) / 2 + math.Abs(x) / 2);
+    if (x >= 0) return complex(ldexp(t, shift / 2), ldexp(y / (2 * t), shift / 2));
+    return complex(ldexp(math.Abs(y) / (2 * t), shift / 2), ldexp(math.Copysign(t, y), shift / 2));
 }
 
 // Pow returns x^y. Pow(0, y) is 1 for y == 0, 0 when real(y) > 0, and
-// complex infinity otherwise.
+// complex infinity otherwise. Real bases with real exponents, and powers of
+// 1, -1, i and -i with integer exponents, are exact where math.Pow is.
 func Pow(x complex128, y complex128) complex128 {
     if (x == complex(0.0, 0.0)) {
         if (y == complex(0.0, 0.0)) return complex(1.0, 0.0);
         if (real(y) > 0) return complex(0.0, 0.0);
         return Inf();
     }
+    n := real(y);
+    if (imag(y) == 0 && math.Trunc(n) == n && (real(x) == 0 || imag(x) == 0)) {
+        // An axis base: |x|^n times a unit power that n mod 4 selects, with
+        // no phase product to overflow.
+        onReal := imag(x) == 0;
+        axis := onReal ? real(x) : imag(x);
+        magnitude := math.Pow(math.Abs(axis), n);
+        quarter := axis < 0 ? 2 : 0;
+        if (!onReal) quarter += 1;
+        turn := ((math.Mod(math.Mod(n, 4.0) * (quarter -> float), 4.0) + 4) -> int) % 4;
+        if (turn == 0) return complex(magnitude, 0.0);
+        if (turn == 1) return complex(0.0, magnitude);
+        if (turn == 2) return complex(-magnitude, 0.0);
+        return complex(0.0, -magnitude);
+    }
     theta := Phase(x);
-    if (imag(y) == 0) return Rect(math.Pow(Abs(x), real(y)), theta * real(y));
+    // log|x|, scaled so it stays finite for any finite x.
+    magnitude, shift := scaledAbs(x);
+    logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
     // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
-    // while their product is finite, so combine them as logarithms.
-    logModulus := real(Log(x));
-    r := math.Exp(real(y) * logModulus - imag(y) * theta);
-    return Rect(r, theta * real(y) + imag(y) * logModulus);
+    // while their product is finite, so combine them as one exponent, and
+    // apply it to the phase factors without forming the radius.
+    angle := reducedProduct(theta, n) + imag(y) * logModulus;
+    if (imag(y) == 0 && shift == 0) {
+        // math.Pow is more accurate than e^(n log|x|) when the radius fits.
+        r := math.Pow(magnitude, n);
+        if (r != 0 && !math.IsInf(r, 0)) return complex(r * math.Cos(angle), r * math.Sin(angle));
+    }
+    exponent := n * logModulus - imag(y) * theta;
+    return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
 }
 
-// coshSinh returns cosh(x) and sinh(x), keeping sinh accurate near zero.
+// reducedProduct returns theta * n modulo 2*Pi when the product would
+// overflow; |theta| <= Pi, so halving n until it fits keeps it exact up to
+// the precision the product has anyway.
+func reducedProduct(theta float, n float) float {
+    product := theta * n;
+    if (!math.IsInf(product, 0)) return product;
+    return math.Mod(math.Mod(theta * (n / 4), 2 * math.Pi) * 4, 2 * math.Pi);
+}
+
+// coshSinh returns cosh(x) and sinh(x) for |x| <= 20, keeping sinh accurate
+// near zero.
 func coshSinh(x float) (float, float) {
     if (math.Abs(x) < 0.25) {
         square := x * x;
         sinh := x * (1 + square / 6 * (1 + square / 20 * (1 + square / 42 * (1 + square / 72))));
         return math.Sqrt(1 + sinh * sinh), sinh;
-    }
-    if (math.Abs(x) > 20) {
-        // e^|x| can overflow where e^|x|/2 does not.
-        half := math.Exp(math.Abs(x) / 2);
-        large := (half / 2) * half;
-        return large, math.Copysign(large, x);
     }
     e := math.Exp(x);
     return (e + 1 / e) / 2, (e - 1 / e) / 2;
@@ -111,15 +171,36 @@ func coshSinh(x float) (float, float) {
 
 // Sin returns the sine of z.
 func Sin(z complex128) complex128 {
-    c, s := coshSinh(imag(z));
-    return complex(math.Sin(real(z)) * c, math.Cos(real(z)) * s);
+    x := real(z);
+    y := imag(z);
+    if (math.Abs(y) > 20) {
+        // cosh(y) and |sinh(y)| are e^|y|/2 to double precision here; apply
+        // the trigonometric factors before the exponential can overflow.
+        return complex(expTimes(math.Abs(y), math.Sin(x) / 2), math.Copysign(expTimes(math.Abs(y), math.Cos(x) / 2), y));
+    }
+    c, s := coshSinh(y);
+    return complex(math.Sin(x) * c, math.Cos(x) * s);
 }
 
 // Cos returns the cosine of z.
 func Cos(z complex128) complex128 {
-    c, s := coshSinh(imag(z));
-    return complex(math.Cos(real(z)) * c, -math.Sin(real(z)) * s);
+    x := real(z);
+    y := imag(z);
+    if (math.Abs(y) > 20) {
+        return complex(expTimes(math.Abs(y), math.Cos(x) / 2), -math.Copysign(expTimes(math.Abs(y), math.Sin(x) / 2), y));
+    }
+    c, s := coshSinh(y);
+    return complex(math.Cos(x) * c, -math.Sin(x) * s);
 }
 
 // Tan returns the tangent of z.
-func Tan(z complex128) complex128 { return Sin(z) / Cos(z); }
+func Tan(z complex128) complex128 {
+    y := imag(z);
+    if (math.Abs(y) <= 20) return Sin(z) / Cos(z);
+    // tan z = (sin 2x + i sinh 2y) / (cos 2x + cosh 2y). Dividing through by
+    // e^(2|y|)/2, with e = e^(-2|y|), keeps every term bounded.
+    x2 := 2 * real(z);
+    e := math.Exp(-2 * math.Abs(y));
+    denominator := 1 + e * e + 2 * math.Cos(x2) * e;
+    return complex(2 * math.Sin(x2) * e / denominator, math.Copysign((1 - e * e) / denominator, y));
+}

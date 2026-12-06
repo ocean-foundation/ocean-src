@@ -12,7 +12,7 @@ func TestBasics(t *testing.T) {
     if (cmplx.Conj(z) != complex(3.0, -4.0)) t.Error("Conj");
     r, theta := cmplx.Polar(z);
     if (!near(cmplx.Rect(r, theta), z)) t.Error("Polar and Rect");
-    if (math.Abs(cmplx.Phase(complex(-1.0, 0.0)) - math.Pi) > 1e-15) t.Error("Phase of -1");
+    if (!(math.Abs(cmplx.Phase(complex(-1.0, 0.0)) - math.Pi) <= 1e-15)) t.Error("Phase of -1");
     if (!cmplx.IsInf(cmplx.Inf()) || cmplx.IsNaN(cmplx.Inf()) || !cmplx.IsNaN(cmplx.NaN())) t.Error("classification");
 }
 
@@ -41,10 +41,44 @@ func TestLargeArguments(t *testing.T) {
     root := cmplx.Sqrt(complex(1e308, 1.0));
     if (!close(real(root), 1e154) || !close(imag(root), 5e-155)) t.Error("Sqrt of a large value");
     if (!close(real(cmplx.Log(complex(1.7e308, 1.7e308))), math.Log(1.7e308) + math.Ln2 / 2)) t.Error("Log of a large value");
+    // e^710 * cos(Pi/4), from an exact decimal expansion of e^710.
     e := cmplx.Exp(complex(710.0, math.Pi / 4));
-    if (math.IsInf(real(e), 0) || !close(real(e), imag(e))) t.Error("Exp near overflow");
+    if (!close(real(e), 1.5796728482882015e308) || !close(imag(e), 1.5796728482882015e308)) t.Error("Exp near overflow");
     s := cmplx.Sin(complex(0.0, 710.0));
     if (real(s) != 0 || math.IsInf(imag(s), 0) || !close(imag(s), 1.1169973830808557e308)) t.Error("Sin near overflow");
     p := cmplx.Pow(complex(-2.0, 0.0), complex(2048.0, 452.0));
     if (cmplx.IsNaN(p) || !close(cmplx.Abs(p), math.Exp(2048 * math.Ln2 - 452 * math.Pi))) t.Error("Pow with offsetting factors");
+}
+
+// Components that fit stay finite when another part or an intermediate
+// does not.
+func TestExtremeArguments(t *testing.T) {
+    tiny := math.Float64frombits(1); // 2^-1074
+    e := cmplx.Exp(complex(1430.0, tiny));
+    if (!math.IsInf(real(e), 1) || !close(imag(e), math.Exp(1430 - 1074 * math.Ln2))) t.Error("Exp with an overflowing real part");
+    l := cmplx.Log(complex(tiny, tiny));
+    if (!close(real(l), (-1074 + 0.5) * math.Ln2)) t.Error("Log of a subnormal value");
+    root := cmplx.Sqrt(complex(0.0, tiny));
+    // sqrt(i * 2^-1074) = 2^-537 * (1 + i) / sqrt(2).
+    if (!close(real(root), math.Sqrt(tiny) / math.Sqrt2) || !close(imag(root), math.Sqrt(tiny) / math.Sqrt2)) t.Error("Sqrt of a subnormal value");
+    big := cmplx.Sqrt(complex(1.7e308, 1.7e308));
+    expected := cmplx.Sqrt(complex(1.7, 1.7));
+    if (!close(real(big), real(expected) * 1e154) || !close(imag(big), imag(expected) * 1e154)) t.Error("Sqrt of a large value");
+    half := cmplx.Pow(complex(1.7e308, 1.7e308), complex(0.5, 0.0));
+    if (!close(real(half), real(big)) || !close(imag(half), imag(big))) t.Error("Pow with an overflowing |x|");
+    if (cmplx.Pow(complex(-1.0, 0.0), complex(1e308, 0.0)) != complex(1.0, 0.0)) t.Error("(-1)^1e308");
+    if (cmplx.Pow(complex(0.0, 1.0), complex(1e308, 0.0)) != complex(1.0, 0.0)) t.Error("i^1e308");
+    if (cmplx.Pow(complex(0.0, 2.0), complex(3.0, 0.0)) != complex(0.0, -8.0)) t.Error("(2i)^3");
+    if (cmplx.Pow(complex(2.0, 0.0), complex(10.0, 0.0)) != complex(1024.0, 0.0)) t.Error("2^10");
+    p := cmplx.Pow(complex(0.0, 1.0), complex(0.5, -710 / (math.Pi / 2)));
+    // i^y = e^(i*Pi/2*y): radius e^710, angle Pi/4.
+    if (!close(real(p), 1.5796728482882015e308) || !close(imag(p), 1.5796728482882015e308)) t.Error("Pow with an overflowing radius");
+    s := cmplx.Sin(complex(math.Pi / 4, 710.6));
+    c := cmplx.Cos(complex(math.Pi / 4, 710.6));
+    if (math.IsInf(real(s), 0) || !close(real(s), imag(s)) || !close(real(c), -imag(c)) || !close(real(s), real(c))) t.Error("Sin and Cos near overflow");
+    // e^710.6 / 2 * sin(Pi/4), from an exact decimal expansion.
+    if (!close(real(s), 1.4391757976661779e308)) t.Error("Sin magnitude");
+    tangent := cmplx.Tan(complex(0.0, 1000.0));
+    if (tangent != complex(0.0, 1.0)) t.Error("Tan with a large imaginary part");
+    if (!near(cmplx.Tan(complex(0.3, 25.0)), cmplx.Sin(complex(0.3, 25.0)) / cmplx.Cos(complex(0.3, 25.0)))) t.Error("Tan identity");
 }
