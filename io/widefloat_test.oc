@@ -85,7 +85,7 @@ func TestFloat32(t *testing.T) {
         for (i := 0; i < 20000; i++) {
             text := r.decimal();
             parsed := io.ParseFloat32(text);
-            expected := extern.strtof(text.data, zero(*void));
+            expected := extern.strtof((text + "\0").data, zero(*void));
             if ((bits32(expected) & 0x7fffffff) == 0x7f800000) {
                 if (!parsed.hasError()) t.Fatalf("ParseFloat32({}) should overflow", text);
                 continue;
@@ -99,7 +99,11 @@ func TestFloat32(t *testing.T) {
 func TestFloat128(t *testing.T) {
     r := random{11};
     for (i := 0; i < 300; i++) {
-        bits := ((r.next() -> varuint(128)) << 64) | (r.next() -> varuint(128)) | ((r.next() & 1) -> varuint(128));
+        // next() gives 53 bits: combine two per 64-bit half so the sign and
+        // every exponent bit vary.
+        high := (r.next() << 32) ^ r.next();
+        low := (r.next() << 32) ^ r.next();
+        bits := ((high -> varuint(128)) << 64) | (low -> varuint(128));
         if (((bits >> 112) & 32767) == 32767) continue;
         text := io.FormatFloat128(fromBits128(bits));
         if (bits128(io.ParseFloat128(text).unwrap()) != bits) t.Fatalf("f128 formatted as {}", text);
@@ -112,7 +116,7 @@ func TestFloat128(t *testing.T) {
         for (i := 0; i < 1500; i++) {
             text := r.decimal();
             parsed := io.ParseFloat128(text);
-            expected := extern.strtof128(text.data, zero(*void));
+            expected := extern.strtof128((text + "\0").data, zero(*void));
             if (((bits128(expected) >> 112) & 32767) == 32767) {
                 if (!parsed.hasError()) t.Fatalf("ParseFloat128({}) should overflow", text);
                 continue;
@@ -137,7 +141,7 @@ func TestFloat80(t *testing.T) {
             for (i := 0; i < 1500; i++) {
                 text := r.decimal();
                 parsed := io.ParseFloat80(text);
-                expected := extern.strtold(text.data, zero(*void));
+                expected := extern.strtold((text + "\0").data, zero(*void));
                 if (((bits80(expected) >> 64) & 32767) == 32767) {
                     if (!parsed.hasError()) t.Fatalf("ParseFloat80({}) should overflow", text);
                     continue;

@@ -2,9 +2,26 @@ package term;
 
 import "testing";
 
+func layoutOffset(field *void, base *void) int { return (field -> int) - (base -> int); }
+
+// The kernel and console API write these in place, so field order matters
+// as much as size.
 func TestSettingsLayout(t *testing.T) {
-    target linux { if (sizeof(settings) != 36) t.Errorf("kernel termios size {}", sizeof(settings)); }
-    target macos { if (sizeof(settings) != 72) t.Errorf("termios size {}", sizeof(settings)); }
-    if (sizeof(windowSize) != 8) t.Error("winsize size");
+    state: settings;
+    target linux {
+        if (sizeof(settings) != 36) t.Errorf("kernel termios size {}", sizeof(settings));
+        if (layoutOffset(&state.lflag, &state) != 12 || layoutOffset(&state.cc, &state) != 17) t.Error("kernel termios offsets");
+    }
+    target macos {
+        if (sizeof(settings) != 72) t.Errorf("termios size {}", sizeof(settings));
+        if (layoutOffset(&state.lflag, &state) != 24 || layoutOffset(&state.cc, &state) != 32) t.Error("termios offsets");
+    }
+    size: windowSize;
+    if (sizeof(windowSize) != 8 || layoutOffset(&size.rows, &size) != 0 || layoutOffset(&size.columns, &size) != 2)
+        t.Error("winsize layout: ws_row, then ws_col");
+    info: consoleInfo;
     if (sizeof(consoleInfo) != 22) t.Error("CONSOLE_SCREEN_BUFFER_INFO size");
+    if (layoutOffset(&info.left, &info) != 10 || layoutOffset(&info.top, &info) != 12 ||
+        layoutOffset(&info.right, &info) != 14 || layoutOffset(&info.bottom, &info) != 16)
+        t.Error("CONSOLE_SCREEN_BUFFER_INFO srWindow offsets");
 }

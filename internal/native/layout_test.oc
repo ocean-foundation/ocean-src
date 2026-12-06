@@ -9,6 +9,10 @@ func offset(field *void, base *void) int { return (field -> int) - (base -> int)
 // writes them in place.
 func TestStructLayouts(t *testing.T) {
     if (sizeof(native.Timespec) != 16) t.Errorf("timespec size {}", sizeof(native.Timespec));
+    stamp: native.Timespec;
+    if (offset(&stamp.Nsec, &stamp) != 8) t.Error("timespec tv_nsec offset");
+    target windows { if (sizeof(stamp.Nsec) != 4) t.Error("Windows tv_nsec is a 32-bit long"); }
+    target !windows { if (sizeof(stamp.Nsec) != 8) t.Error("tv_nsec is a 64-bit long"); }
     if (sizeof(native.Stat64) != 56) t.Errorf("_stat64 size {}", sizeof(native.Stat64));
     s64: native.Stat64;
     if (offset(&s64.Mode, &s64) != 6 || offset(&s64.Size, &s64) != 24 || offset(&s64.Mtime, &s64) != 40)
