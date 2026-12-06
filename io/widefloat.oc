@@ -20,9 +20,28 @@ func (layout floatLayout) fractionBits() int { return layout.explicitLead ? layo
 func (layout floatLayout) bias() int { return (1 << (layout.exponentBits - 1)) - 1; }
 
 func wideOne() varuint(128) { return 1 -> varuint(128); }
-// Shift counts must be unsigned, or the result widens to a signed type.
-func shl(value varuint(128), count int) varuint(128) { return value << (count -> uint); }
-func shr(value varuint(128), count int) varuint(128) { return value >> (count -> uint); }
+// Shifts by a variable count work on the 64-bit halves: a variable 128-bit
+// shift would need compiler-rt helpers that WebAssembly hosts must supply.
+// Constant shifts by 64 compile inline.
+func joinHalves(high u64, low u64) varuint(128) { return ((high -> varuint(128)) << 64) | (low -> varuint(128)); }
+func shl(value varuint(128), count int) varuint(128) {
+    if (count <= 0) return value;
+    if (count >= 128) return 0;
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    if (count >= 64) return joinHalves(low << ((count - 64) -> u64), 0);
+    bits := count -> u64;
+    return joinHalves((high << bits) | (low >> (64 - bits)), low << bits);
+}
+func shr(value varuint(128), count int) varuint(128) {
+    if (count <= 0) return value;
+    if (count >= 128) return 0;
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    if (count >= 64) return joinHalves(0, high >> ((count - 64) -> u64));
+    bits := count -> u64;
+    return joinHalves(high >> bits, (low >> bits) | (high << (64 - bits)));
+}
 func lowMask(bits int) varuint(128) { return shl(wideOne(), bits) - 1; }
 
 func wideBitLength(value varuint(128)) int {
@@ -44,9 +63,7 @@ func divideSmall(value varuint(128), divisor u64) (varuint(128), u64) {
         chunks[i] = current / divisor;
         remainder = current % divisor;
     }
-    quotientHigh := (chunks[0] << 32) | chunks[1];
-    quotientLow := (chunks[2] << 32) | chunks[3];
-    return ((quotientHigh -> varuint(128)) << 64) | (quotientLow -> varuint(128)), remainder;
+    return joinHalves((chunks[0] << 32) | chunks[1], (chunks[2] << 32) | chunks[3]), remainder;
 }
 
 // decimalDigits returns mantissa * 2^exponent exactly: decimal digits without
