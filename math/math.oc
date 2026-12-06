@@ -21,6 +21,9 @@ func IsNaN(x float) bool { return x != x; }
 func IsInf(x float, sign int) bool {
     return (sign >= 0 && x == Inf(1)) || (sign <= 0 && x == Inf(-1));
 }
+func IsFinite(x float) bool {
+    return !IsNaN(x) && !IsInf(x, 0);
+}
 func Signbit(x float) bool { return (Float64bits(x) >> 63) != 0; }
 func Abs(x float) float { return Float64frombits(Float64bits(x) & 9223372036854775807); }
 func Copysign(x float, y float) float {
@@ -36,6 +39,14 @@ func Trunc(x float) float {
 }
 func Floor(x float) float { y := Trunc(x); return x < y ? y - 1.0 : y; }
 func Ceil(x float) float { y := Trunc(x); return x > y ? y + 1.0 : y; }
+func Clamp(x, min, max float) float {
+    x = x < min ? min : x;
+    return x > max ? max : x;
+}
+func ClampInt(x, min, max int) int {
+    x = x < min ? min : x;
+    return x > max ? max : x;
+}
 // Round rounds halfway cases away from zero.
 func Round(x float) float {
     y := Trunc(x);
