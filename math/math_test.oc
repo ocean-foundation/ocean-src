@@ -277,6 +277,87 @@ func TestRootsAndHelpers(t *testing.T) {
     }
 }
 
+func TestClamp(t *testing.T) {
+    t.Parallel();
+    tests := []mathCase{
+        {"clamp within", func(t *testing.T) {
+            near(t, "clamp within", math.Clamp(0.5, -1.0, 1.0), 0.5, 0.0);
+        }},
+        {"clamp below", func(t *testing.T) {
+            near(t, "clamp below", math.Clamp(-3.5, -1.0, 1.0), -1.0, 0.0);
+        }},
+        {"clamp above", func(t *testing.T) {
+            near(t, "clamp above", math.Clamp(7.25, -1.0, 1.0), 1.0, 0.0);
+        }},
+        {"clamp at bounds", func(t *testing.T) {
+            if (math.Clamp(-1.0, -1.0, 1.0) != -1.0 || math.Clamp(1.0, -1.0, 1.0) != 1.0) t.Fatal("clamp at bounds");
+        }},
+        {"clamp infinities", func(t *testing.T) {
+            if (math.Clamp(math.Inf(1), 0.0, 2.0) != 2.0 || math.Clamp(math.Inf(-1), 0.0, 2.0) != 0.0) t.Fatal("clamp infinities");
+        }},
+        {"clamp NaN", func(t *testing.T) {
+            if (!math.IsNaN(math.Clamp(math.NaN(), 0.0, 1.0))) t.Fatal("clamp NaN");
+        }},
+    };
+    for (_, test := range tests) {
+        t.Run(test.name, func(t *testing.T) {
+            t.Parallel();
+            test.run(t);
+        });
+    }
+}
+
+func TestClampInt(t *testing.T) {
+    t.Parallel();
+    tests := []mathCase{
+        {"clamp int within", func(t *testing.T) {
+            if (math.ClampInt(5, 0, 10) != 5) t.Fatal("clamp int within");
+        }},
+        {"clamp int below", func(t *testing.T) {
+            if (math.ClampInt(-20, -10, 10) != -10) t.Fatal("clamp int below");
+        }},
+        {"clamp int above", func(t *testing.T) {
+            if (math.ClampInt(11, 0, 10) != 10) t.Fatal("clamp int above");
+        }},
+        {"clamp int at bounds", func(t *testing.T) {
+            if (math.ClampInt(0, 0, 10) != 0 || math.ClampInt(10, 0, 10) != 10) t.Fatal("clamp int at bounds");
+        }},
+        {"clamp int extremes", func(t *testing.T) {
+            smallest := -9223372036854775807 - 1;
+            if (math.ClampInt(smallest, -1, 1) != -1 || math.ClampInt(9223372036854775807, -1, 1) != 1) t.Fatal("clamp int extremes");
+        }},
+    };
+    for (_, test := range tests) {
+        t.Run(test.name, func(t *testing.T) {
+            t.Parallel();
+            test.run(t);
+        });
+    }
+}
+
+func TestIsFinite(t *testing.T) {
+    t.Parallel();
+    tiny := math.Float64frombits(1);
+    largest := math.Float64frombits(9218868437227405311);
+    tests := []mathCase{
+        {"finite values", func(t *testing.T) {
+            if (!math.IsFinite(0.0) || !math.IsFinite(-2.5) || !math.IsFinite(tiny) || !math.IsFinite(largest) || !math.IsFinite(-largest)) t.Fatal("finite values");
+        }},
+        {"non-finite values", func(t *testing.T) {
+            if (math.IsFinite(math.NaN()) || math.IsFinite(math.Inf(1)) || math.IsFinite(math.Inf(-1))) t.Fatal("non-finite values");
+        }},
+        {"overflow is not finite", func(t *testing.T) {
+            if (math.IsFinite(largest * 2.0)) t.Fatal("overflow is not finite");
+        }},
+    };
+    for (_, test := range tests) {
+        t.Run(test.name, func(t *testing.T) {
+            t.Parallel();
+            test.run(t);
+        });
+    }
+}
+
 func TestReferenceValues(t *testing.T) {
     t.Parallel();
     tests := []mathCase{
