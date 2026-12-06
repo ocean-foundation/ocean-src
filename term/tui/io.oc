@@ -16,6 +16,8 @@ func Read(file os.File, count int) Cmd {
         return ReadMsg{bytes, len(bytes) == 0};
     };
 }
+// Write returns a command that writes text to file and reports a WriteMsg
+// or ErrorMsg.
 func Write(file os.File, text string) Cmd {
     return func() Msg {
         written := file.Write(text);

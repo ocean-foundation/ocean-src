@@ -20,12 +20,14 @@ func main() {
 | Powers and logarithms | `Pow(x, y)`, `Exp`, `Exp2`, `Log` (natural), `Log2`, `Log10`, `Sqrt`, `Hypot(x, y)` |
 | Rounding and arithmetic | `Abs`, `Copysign`, `Trunc`, `Floor`, `Ceil`, `Round`, `Min`, `Max`, `Mod` |
 | IEEE helpers | `NaN()`, `Inf(sign int)`, `IsNaN`, `IsInf(x, sign int)`, `Signbit`, `Float64bits`, `Float64frombits` |
+| Other float bits | `Float32bits`/`Float32frombits` (`u32`), `Float16bits`/`Float16frombits` and `BFloat16bits`/`BFloat16frombits` (`u16`), `Float128bits`/`Float128frombits` (`varuint(128)`), and on x86-64 `Float80bits`/`Float80frombits` (`varuint(80)`) |
 
 Mathematical inputs and outputs are `float`, including **`Pow(x float, y float)
 float`**. Classification functions return `bool`; bit conversion uses `uint`.
 `Inf` returns negative infinity for a negative sign and positive infinity otherwise.
 `IsInf` accepts either infinity when sign is zero, and the specified sign otherwise.
-Constants are ordinary exported bindings; treat them as read-only by convention.
+Complex functions are in [math/cmplx](cmplx/README.md).
+Constants are `const float` bindings.
 
 `Round` rounds ties away from zero. `Mod` uses a quotient truncated toward zero
 and preserves the dividend's sign, including signed zero. `Min` and `Max`

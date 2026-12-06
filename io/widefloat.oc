@@ -1,0 +1,586 @@
+package io;
+
+// Formatting and parsing for every IEEE binary format Ocean has: f16, bf16,
+// f32, f64, the x87 80-bit f80, and binary128 f128. Values are handled as raw
+// bits, so results are exact and independent of the target's float support.
+
+// precision counts significand bits including the leading one; explicitLead
+// marks f80, which stores that bit. digits is the number of significant
+// decimal digits that round-trips every value of the format.
+struct floatLayout { precision int; exponentBits int; explicitLead bool; digits int; }
+
+// f16Layout describes IEEE binary16.
+func f16Layout() floatLayout { return floatLayout{11, 5, false, 5}; }
+// bf16Layout describes bfloat16.
+func bf16Layout() floatLayout { return floatLayout{8, 8, false, 4}; }
+// f32Layout describes IEEE binary32.
+func f32Layout() floatLayout { return floatLayout{24, 8, false, 9}; }
+// f64Layout describes IEEE binary64.
+func f64Layout() floatLayout { return floatLayout{53, 11, false, 17}; }
+// f80Layout describes the x87 80-bit extended format.
+func f80Layout() floatLayout { return floatLayout{64, 15, true, 21}; }
+// f128Layout describes IEEE binary128.
+func f128Layout() floatLayout { return floatLayout{113, 15, false, 36}; }
+
+// fractionBits returns the number of stored significand bits.
+func (layout floatLayout) fractionBits() int { return layout.explicitLead ? layout.precision : layout.precision - 1; }
+// bias returns the exponent bias.
+func (layout floatLayout) bias() int { return (1 << (layout.exponentBits - 1)) - 1; }
+
+// wideOne returns 1 as a 128-bit value.
+func wideOne() varuint(128) { return 1 -> varuint(128); }
+// Shifts by a variable count work on the 64-bit halves: a variable 128-bit
+// shift would need compiler-rt helpers that WebAssembly hosts must supply.
+// Constant shifts by 64 compile inline.
+func joinHalves(high u64, low u64) varuint(128) { return ((high -> varuint(128)) << 64) | (low -> varuint(128)); }
+// shl shifts value left by count bits; counts of 128 or more give 0.
+func shl(value varuint(128), count int) varuint(128) {
+    if (count <= 0) return value;
+    if (count >= 128) return 0;
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    if (count >= 64) return joinHalves(low << ((count - 64) -> u64), 0);
+    bits := count -> u64;
+    return joinHalves((high << bits) | (low >> (64 - bits)), low << bits);
+}
+// shr shifts value right by count bits; counts of 128 or more give 0.
+func shr(value varuint(128), count int) varuint(128) {
+    if (count <= 0) return value;
+    if (count >= 128) return 0;
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    if (count >= 64) return joinHalves(0, high >> ((count - 64) -> u64));
+    bits := count -> u64;
+    return joinHalves(high >> bits, (low >> bits) | (high << (64 - bits)));
+}
+// lowMask returns a value with the low bits bits set.
+func lowMask(bits int) varuint(128) { return shl(wideOne(), bits) - 1; }
+
+// wideBitLength returns the number of bits needed to represent value.
+func wideBitLength(value varuint(128)) int {
+    length := 0;
+    for (; value != 0; value >>= 1) length++;
+    return length;
+}
+
+// divideSmall divides by a divisor below 2^32 in 32-bit steps on 64-bit
+// halves. A 128-bit division would need compiler-rt helpers that WebAssembly
+// hosts must otherwise supply.
+func divideSmall(value varuint(128), divisor u64) (varuint(128), u64) {
+    high := (value >> 64) -> u64;
+    low := value -> u64;
+    chunks := [4]u64{high >> 32, high & 4294967295, low >> 32, low & 4294967295};
+    remainder := 0 -> u64;
+    for (i := 0; i < 4; i++) {
+        current := (remainder << 32) | chunks[i];
+        chunks[i] = current / divisor;
+        remainder = current % divisor;
+    }
+    return joinHalves((chunks[0] << 32) | chunks[1], (chunks[2] << 32) | chunks[3]), remainder;
+}
+
+// decimalDigits returns mantissa * 2^exponent exactly: decimal digits without
+// leading zeros and a scale, so the value is digits * 10^-scale. Base-1e9
+// limbs and chunked powers keep extreme exponents fast; every intermediate
+// stays below signed 64-bit overflow.
+func decimalDigits(mantissa varuint(128), exponent int) (string, int) {
+    limbs := []int{};
+    for (; mantissa > 0;) {
+        quotient, remainder := divideSmall(mantissa, 1000000000);
+        limbs.append(remainder -> int);
+        mantissa = quotient;
+    }
+    if (len(limbs) == 0) limbs.append(0);
+    negative := exponent < 0;
+    remaining := negative ? -exponent : exponent;
+    stride := negative ? 12 : 29;
+    for (; remaining > 0;) {
+        factor := negative ? 244140625 : 536870912; // 5^12, 2^29
+        steps := remaining > stride ? stride : remaining;
+        if (steps < stride) {
+            factor = 1;
+            for (i := 0; i < steps; i++) factor *= negative ? 5 : 2;
+        }
+        carry := 0;
+        for (i := 0; i < len(limbs); i++) {
+            product := limbs[i] * factor + carry;
+            limbs[i] = product % 1000000000;
+            carry = product / 1000000000;
+        }
+        for (; carry > 0; carry /= 1000000000) limbs.append(carry % 1000000000);
+        remaining -= steps;
+    }
+    bytes := []i8{};
+    for (i := len(limbs) - 1; i >= 0; i--) {
+        part := sprintInt(limbs[i]);
+        if (i < len(limbs) - 1) {
+            for (pad := len(part); pad < 9; pad++) bytes.append('0');
+        }
+        for (j := 0; j < len(part); j++) bytes.append(part[j]);
+    }
+    return bytes -> string, negative ? -exponent : 0;
+}
+
+// formatBits formats the raw bits of a value in the given layout. decimals
+// >= 0 gives that many fixed decimal places; -1 gives the layout's
+// round-trip significant digits, in exponent form for very large or small
+// magnitudes. Rounding is to nearest, ties to even.
+func formatBits(bits varuint(128), layout floatLayout, decimals int) string {
+    if (decimals < -1 || decimals > 2147483647) return panic "invalid decimal count";
+    fractionBits := layout.fractionBits();
+    maxExponent := (1 << layout.exponentBits) - 1;
+    negative := (shr(bits, fractionBits + layout.exponentBits) & 1) != 0;
+    sign := negative ? "-" : "";
+    exponent := (shr(bits, fractionBits) & lowMask(layout.exponentBits)) -> int;
+    mantissa := bits & lowMask(fractionBits);
+    if (exponent == maxExponent) {
+        payload := layout.explicitLead ? mantissa & lowMask(fractionBits - 1) : mantissa;
+        return sign + (payload == 0 ? "inf" : "nan");
+    }
+    if (exponent == 0 && mantissa == 0) {
+        result := sign + "0";
+        if (decimals != 0) result += ".";
+        count := decimals == -1 ? 1 : decimals;
+        for (i := 0; i < count; i++) result += "0";
+        return result;
+    }
+    binaryExponent := (exponent == 0 ? 1 : exponent) - layout.bias() - (layout.precision - 1);
+    if (!layout.explicitLead && exponent != 0) mantissa |= shl(wideOne(), fractionBits);
+    digits, scale := decimalDigits(mantissa, binaryExponent);
+    return formatDecimal(sign, digits, scale, decimals, layout.digits);
+}
+
+// formatDecimal prints sign digits * 10^-scale with fixed decimals, or with
+// at most significantDigits digits when decimals is -1.
+func formatDecimal(sign string, digits string, scale int, decimals int, significantDigits int) string {
+    if (decimals >= 0) {
+        rounded := roundDecimal(digits, scale - decimals);
+        result := "";
+        for (i := 0; i < decimals + 1 - len(rounded); i++) result += "0";
+        result += rounded;
+        out := sign;
+        for (i := 0; i < len(result); i++) {
+            if (decimals > 0 && i == len(result) - decimals) out += ".";
+            out += result[i];
+        }
+        return out;
+    }
+    decimalExponent := len(digits) - scale - 1;
+    rounded := roundDecimal(digits, len(digits) - significantDigits);
+    if (len(rounded) > significantDigits) {
+        decimalExponent++;
+        shorter := "";
+        for (i := 0; i < significantDigits; i++) shorter += rounded[i];
+        rounded = shorter;
+    }
+    significant := len(rounded);
+    for (; significant > 1 && rounded[significant - 1] == 48; significant--) {}
+    out := sign;
+    if (decimalExponent < -4 || decimalExponent >= significantDigits) {
+        out += rounded[0];
+        if (significant > 1) out += ".";
+        for (i := 1; i < significant; i++) out += rounded[i];
+        magnitude := decimalExponent < 0 ? -decimalExponent : decimalExponent;
+        out += decimalExponent < 0 ? "e-" : "e+";
+        if (magnitude < 10) out += "0";
+        return out + sprintInt(magnitude);
+    }
+    for (i := 0; i < -decimalExponent; i++) {
+        if (i == 0) out += "0.";
+        else out += "0";
+    }
+    for (i := 0; i < significant || i <= decimalExponent; i++) {
+        if (decimalExponent >= 0 && i == decimalExponent + 1) out += ".";
+        out += i < significant ? rounded[i] : '0';
+    }
+    if (decimalExponent >= 0 && significant <= decimalExponent + 1) out += ".0";
+    return out;
+}
+
+// Raw bits of each format. f80 occupies the low 80 bits of its 16 bytes.
+func f16Bits(x f16) varuint(128) { raw: *void = &x; return (*(raw -> (*u16))) -> varuint(128); }
+func bf16Bits(x bf16) varuint(128) { raw: *void = &x; return (*(raw -> (*u16))) -> varuint(128); }
+func f32Bits(x f32) varuint(128) { raw: *void = &x; return (*(raw -> (*u32))) -> varuint(128); }
+func f64Bits(x float) varuint(128) { raw: *void = &x; return (*(raw -> (*uint))) -> varuint(128); }
+func f128Bits(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
+target x86_64 {
+    func f80Bits(x f80) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))) & lowMask(80); }
+}
+
+// FormatFloat32, FormatFloat16, FormatBFloat16 and FormatFloat128 return
+// locale-independent text that parses back to the same value with the
+// matching Parse function; FormatFloat80 does so for f80 on x86-64.
+func FormatFloat32(value f32) string { return formatBits(f32Bits(value), f32Layout(), -1); }
+func FormatFloat16(value f16) string { return formatBits(f16Bits(value), f16Layout(), -1); }
+func FormatBFloat16(value bf16) string { return formatBits(bf16Bits(value), bf16Layout(), -1); }
+func FormatFloat128(value f128) string { return formatBits(f128Bits(value), f128Layout(), -1); }
+target x86_64 {
+    func FormatFloat80(value f80) string { return formatBits(f80Bits(value), f80Layout(), -1); }
+}
+
+// complexText prints a complex value from its parts, as (re+imi).
+func complexText(re string, im string) string {
+    if (len(im) == 0 || im[0] != '-') im = "+" + im;
+    return "(" + re + im + "i)";
+}
+
+// sprintWideFloat prints the floats and complex values that sprintItem does
+// not list, with two decimal places, or returns false.
+func sprintWideFloat(item any) (string, bool) {
+    switch (item.(type)) {
+        case f16: return formatBits(f16Bits(item.(f16)), f16Layout(), 2), true;
+        case bf16: return formatBits(bf16Bits(item.(bf16)), bf16Layout(), 2), true;
+        case f128: return formatBits(f128Bits(item.(f128)), f128Layout(), 2), true;
+        case complex<f16>:
+            z := item.(complex<f16>);
+            return complexText(formatBits(f16Bits(real(z)), f16Layout(), 2), formatBits(f16Bits(imag(z)), f16Layout(), 2)), true;
+        case complex64:
+            z := item.(complex64);
+            return complexText(sprintFloat(real(z) -> float, 2), sprintFloat(imag(z) -> float, 2)), true;
+        case complex128:
+            z := item.(complex128);
+            return complexText(sprintFloat(real(z), 2), sprintFloat(imag(z), 2)), true;
+        case complex<f128>:
+            z := item.(complex<f128>);
+            return complexText(formatBits(f128Bits(real(z)), f128Layout(), 2), formatBits(f128Bits(imag(z)), f128Layout(), 2)), true;
+    }
+    target x86_64 {
+        if (x, ok := item.(f80); ok) return formatBits(f80Bits(x), f80Layout(), 2), true;
+        if (z, ok := item.(complex<f80>); ok)
+            return complexText(formatBits(f80Bits(real(z)), f80Layout(), 2), formatBits(f80Bits(imag(z)), f80Layout(), 2)), true;
+    }
+    return "", false;
+}
+
+// Parsing. scanDecimal reads the same grammar as ParseFloat: an optional
+// sign, then nan, inf or infinity (any case), or decimal digits with an
+// optional point and an optional signed e/E exponent.
+struct decimalText { negative bool; special int; digits string; exponent int; }
+
+// scanDecimal splits text into sign, special value, significant digits,
+// and decimal exponent.
+func scanDecimal(text string) Result<decimalText> {
+    result: decimalText;
+    if (len(text) == 0) return Result<decimalText>.error("invalid float");
+    index := 0;
+    result.negative = text[0] == '-';
+    if (text[0] == '-' || text[0] == '+') index++;
+    if (index == len(text)) return Result<decimalText>.error("invalid float");
+    if (parseFloatWord(text, index, "nan")) { result.special = 1; return Result<decimalText>.value(result); }
+    if (parseFloatWord(text, index, "inf") || parseFloatWord(text, index, "infinity")) {
+        result.special = 2;
+        return Result<decimalText>.value(result);
+    }
+    bytes := []i8{};
+    point := false;
+    fraction := 0;
+    for (; index < len(text); index++) {
+        character := text[index];
+        if (character >= '0' && character <= '9') {
+            bytes.append(character);
+            if (point) fraction++;
+        } else if (character == '.' && !point) point = true;
+        else break;
+    }
+    if (len(bytes) == 0) return Result<decimalText>.error("invalid float");
+    exponent := 0;
+    if (index < len(text) && (text[index] == 'e' || text[index] == 'E')) {
+        index++;
+        exponentNegative := false;
+        if (index < len(text) && (text[index] == '+' || text[index] == '-')) {
+            exponentNegative = text[index] == '-'; index++;
+        }
+        start := index;
+        // Saturate far beyond any format's range, so long inputs cannot overflow.
+        limit := len(text) + 100000;
+        for (; index < len(text); index++) {
+            character := text[index];
+            if (character < '0' || character > '9') break;
+            digit := (character - '0') -> int;
+            if (exponent < limit) {
+                if (exponent > (limit - digit) / 10) exponent = limit;
+                else exponent = exponent * 10 + digit;
+            }
+        }
+        if (index == start) return Result<decimalText>.error("invalid float");
+        if (exponentNegative) exponent = -exponent;
+    }
+    if (index != len(text)) return Result<decimalText>.error("invalid float");
+    first := 0;
+    for (; first < len(bytes) && bytes[first] == '0'; first++) {}
+    if (first == len(bytes)) return Result<decimalText>.value(result);
+    last := len(bytes);
+    for (; last > first + 1 && bytes[last - 1] == '0'; last--) {}
+    significant := []i8{};
+    for (i := first; i < last; i++) significant.append(bytes[i]);
+    result.digits = significant -> string;
+    result.exponent = exponent + len(bytes) - last - fraction;
+    return Result<decimalText>.value(result);
+}
+
+// Unsigned big integers: little-endian 32-bit limbs held in u64, so a limb
+// product plus carry never overflows.
+func bigTrim(a *[]u64) { for (len(*a) > 0 && (*a)[len(*a) - 1] == 0) (*a).pop(); }
+
+// bigMulAdd sets a to a * factor + addend.
+func bigMulAdd(a *[]u64, factor u64, addend u64) {
+    carry := addend;
+    for (i := 0; i < len(*a); i++) {
+        product := (*a)[i] * factor + carry;
+        (*a)[i] = product & 4294967295;
+        carry = product >> 32;
+    }
+    for (; carry > 0; carry >>= 32) (*a).append(carry & 4294967295);
+}
+
+// bigFromDigits converts a string of decimal digits to a big integer.
+func bigFromDigits(digits string) []u64 {
+    value := []u64{};
+    for (i := 0; i < len(digits);) {
+        chunk := 0 -> u64;
+        scale := 1 -> u64;
+        for (j := 0; j < 9 && i < len(digits); j++) {
+            chunk = chunk * 10 + ((digits[i] - '0') -> u64);
+            scale *= 10;
+            i++;
+        }
+        bigMulAdd(&value, scale, chunk);
+    }
+    bigTrim(&value);
+    return value;
+}
+
+// bigMulPow10 multiplies a by 10^power.
+func bigMulPow10(a *[]u64, power int) {
+    for (; power >= 9; power -= 9) bigMulAdd(a, 1000000000, 0);
+    factor := 1 -> u64;
+    for (i := 0; i < power; i++) factor *= 10;
+    if (factor > 1) bigMulAdd(a, factor, 0);
+}
+
+// bigBitLength returns the number of bits needed to represent a.
+func bigBitLength(a []u64) int {
+    if (len(a) == 0) return 0;
+    top := a[len(a) - 1];
+    length := (len(a) - 1) * 32;
+    for (; top != 0; top >>= 1) length++;
+    return length;
+}
+
+// bigBit reports whether bit index of a is set.
+func bigBit(a []u64, index int) bool {
+    limb := index / 32;
+    if (index < 0 || limb >= len(a)) return false;
+    return ((a[limb] >> ((index % 32) -> u64)) & 1) != 0;
+}
+
+// bigShiftLeft returns a shifted left by count bits.
+func bigShiftLeft(a []u64, count int) []u64 {
+    words := count / 32;
+    bits := (count % 32) -> u64;
+    result := []u64{};
+    for (i := 0; i < words; i++) result.append(0);
+    carry := 0 -> u64;
+    for (i := 0; i < len(a); i++) {
+        result.append(((a[i] << bits) & 4294967295) | carry);
+        carry = bits == 0 ? 0 : a[i] >> (32 - bits);
+    }
+    if (carry != 0) result.append(carry);
+    bigTrim(&result);
+    return result;
+}
+
+// bigShiftRightOne shifts a right by one bit in place.
+func bigShiftRightOne(a *[]u64) {
+    for (i := 0; i < len(*a); i++) {
+        next := i + 1 < len(*a) ? (*a)[i + 1] & 1 : 0;
+        (*a)[i] = ((*a)[i] >> 1) | (next << 31);
+    }
+    bigTrim(a);
+}
+
+// bigCompare returns -1, 0, or 1 as a is less than, equal to, or greater
+// than b.
+func bigCompare(a []u64, b []u64) int {
+    if (len(a) != len(b)) return len(a) < len(b) ? -1 : 1;
+    for (i := len(a) - 1; i >= 0; i--) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+// bigSubtract sets a to a - b, for a >= b.
+func bigSubtract(a *[]u64, b []u64) {
+    borrow := 0 -> u64;
+    for (i := 0; i < len(*a); i++) {
+        subtrahend := (i < len(b) ? b[i] : 0) + borrow;
+        if ((*a)[i] >= subtrahend) { (*a)[i] -= subtrahend; borrow = 0; }
+        else { (*a)[i] = (*a)[i] + 4294967296 - subtrahend; borrow = 1; }
+    }
+    bigTrim(a);
+}
+
+// bigTop returns a >> drop, which must fit in 128 bits, and whether any
+// dropped bit was set.
+func bigTop(a []u64, drop int) (varuint(128), bool) {
+    value := 0 -> varuint(128);
+    for (i := bigBitLength(a) - 1; i >= drop; i--) value = shl(value, 1) | (bigBit(a, i) ? wideOne() : 0 -> varuint(128));
+    sticky := false;
+    for (i := 0; i < drop && i < bigBitLength(a); i++) { if (bigBit(a, i)) { sticky = true; break; } }
+    return value, sticky;
+}
+
+// bigDivide returns the quotient of numerator / divisor, which must fit in
+// 128 bits, and whether the remainder is nonzero.
+func bigDivide(numerator []u64, divisor []u64) (varuint(128), bool) {
+    shift := bigBitLength(numerator) - bigBitLength(divisor);
+    quotient := 0 -> varuint(128);
+    if (shift < 0) return quotient, len(numerator) != 0;
+    remainder := numerator;
+    shifted := bigShiftLeft(divisor, shift);
+    for (i := shift; i >= 0; i--) {
+        if (bigCompare(remainder, shifted) >= 0) {
+            bigSubtract(&remainder, shifted);
+            quotient |= shl(wideOne(), i);
+        }
+        bigShiftRightOne(&shifted);
+    }
+    return quotient, len(remainder) != 0;
+}
+
+// significantDigitLimit bounds the significant digits of every midpoint
+// between adjacent values, (2m+1) * 2^-(bias+precision-1) at the smallest,
+// with margin: (precision+1)*log10(2) + (bias+precision-1)*log10(5), using
+// upper bounds for both logarithms. It is 24 for f16, 115 for f32, 770 for
+// f64 and 11566 for f128.
+func (layout floatLayout) significantDigitLimit() int {
+    return ((layout.precision + 1) * 30103 + (layout.bias() + layout.precision - 1) * 69898) / 100000 + 3;
+}
+
+// parseBits parses text to the nearest value of the layout, ties to even, and
+// returns its raw bits. Finite values beyond the largest one are an error;
+// values below half the smallest subnormal become a signed zero.
+func parseBits(text string, layout floatLayout) Result<varuint(128)> {
+    scanned := scanDecimal(text);
+    if (scanned.hasError()) return Result<varuint(128)>.error(scanned.error());
+    decimal := scanned.unwrap();
+    fractionBits := layout.fractionBits();
+    signBit := decimal.negative ? shl(wideOne(), fractionBits + layout.exponentBits) : 0 -> varuint(128);
+    infinity := shl(lowMask(layout.exponentBits), fractionBits);
+    if (layout.explicitLead) infinity |= shl(wideOne(), fractionBits - 1);
+    if (decimal.special == 1) return Result<varuint(128)>.value(signBit | infinity | shl(wideOne(), layout.precision - 2));
+    if (decimal.special == 2) return Result<varuint(128)>.value(signBit | infinity);
+    if (decimal.digits == "") return Result<varuint(128)>.value(signBit);
+
+    // A longer input rounds like its first digits followed by any nonzero
+    // digit, which bounds the bignum work.
+    limit := layout.significantDigitLimit();
+    if (len(decimal.digits) > limit) {
+        dropped := len(decimal.digits) - limit;
+        decimal.digits = decimal.digits[:limit - 1] + "1";
+        decimal.exponent += dropped;
+    }
+
+    bias := layout.bias();
+    minExponent := 1 - bias;
+    // The value lies in [10^magnitude, 10^(magnitude+1)); log10(2) < 0.30103.
+    magnitude := len(decimal.digits) - 1 + decimal.exponent;
+    if (magnitude > (bias + 1) * 30103 / 100000 + 1) return Result<varuint(128)>.error("float out of range");
+    if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 2) return Result<varuint(128)>.value(signBit);
+
+    // value = (quotient + a nonzero fraction if sticky) * 2^exponent, with
+    // at least precision + 2 quotient bits unless the value is exact.
+    number := bigFromDigits(decimal.digits);
+    quotient := 0 -> varuint(128);
+    sticky := false;
+    exponent := 0;
+    if (decimal.exponent >= 0) {
+        bigMulPow10(&number, decimal.exponent);
+        drop := bigBitLength(number) - (layout.precision + 2);
+        if (drop < 0) drop = 0;
+        quotient, sticky = bigTop(number, drop);
+        exponent = drop;
+    } else {
+        divisor := []u64{1};
+        bigMulPow10(&divisor, -decimal.exponent);
+        // Scale so the quotient has precision + 3 or + 4 bits.
+        shift := layout.precision + 3 + bigBitLength(divisor) - bigBitLength(number);
+        if (shift >= 0) number = bigShiftLeft(number, shift);
+        else divisor = bigShiftLeft(divisor, -shift);
+        quotient, sticky = bigDivide(number, divisor);
+        exponent = -shift;
+    }
+
+    // Keep precision bits, or fewer for a subnormal, rounding once.
+    length := wideBitLength(quotient);
+    leading := exponent + length - 1;
+    keep := layout.precision;
+    if (leading < minExponent) keep -= minExponent - leading;
+    drop := length - keep;
+    rounded := quotient;
+    if (drop > 0) {
+        if (drop > length) { rounded = 0; }
+        else {
+            rounded = shr(quotient, drop);
+            guard := (shr(quotient, drop - 1) & 1) != 0;
+            lower := sticky || (quotient & lowMask(drop - 1)) != 0;
+            if (guard && (lower || (rounded & 1) != 0)) rounded++;
+        }
+        exponent += drop;
+    } else if (drop < 0) {
+        rounded = shl(quotient, -drop);
+        exponent += drop;
+    }
+    if (rounded == 0) return Result<varuint(128)>.value(signBit);
+    length = wideBitLength(rounded);
+    if (length > layout.precision) { rounded >>= 1; exponent++; length--; }
+    leading = exponent + length - 1;
+    if (leading > bias) return Result<varuint(128)>.error("float out of range");
+    if (leading < minExponent) return Result<varuint(128)>.value(signBit | rounded); // subnormal
+    rounded = shl(rounded, layout.precision - length);
+    if (!layout.explicitLead) rounded &= lowMask(fractionBits);
+    biased := (leading + bias) -> varuint(128);
+    return Result<varuint(128)>.value(signBit | shl(biased, fractionBits) | rounded);
+}
+
+// ParseFloat32, ParseFloat16, ParseBFloat16 and ParseFloat128 parse text with
+// ParseFloat's grammar, rounding once to the nearest value of their type,
+// ties to even. Finite values beyond the type's range are an error.
+func ParseFloat32(text string) Result<f32> {
+    bits := parseBits(text, f32Layout());
+    if (bits.hasError()) return Result<f32>.error(bits.error());
+    raw := bits.unwrap() -> u32;
+    pointer: *void = &raw;
+    return Result<f32>.value(*(pointer -> (*f32)));
+}
+func ParseFloat16(text string) Result<f16> {
+    bits := parseBits(text, f16Layout());
+    if (bits.hasError()) return Result<f16>.error(bits.error());
+    raw := bits.unwrap() -> u16;
+    pointer: *void = &raw;
+    return Result<f16>.value(*(pointer -> (*f16)));
+}
+func ParseBFloat16(text string) Result<bf16> {
+    bits := parseBits(text, bf16Layout());
+    if (bits.hasError()) return Result<bf16>.error(bits.error());
+    raw := bits.unwrap() -> u16;
+    pointer: *void = &raw;
+    return Result<bf16>.value(*(pointer -> (*bf16)));
+}
+func ParseFloat128(text string) Result<f128> {
+    bits := parseBits(text, f128Layout());
+    if (bits.hasError()) return Result<f128>.error(bits.error());
+    raw := bits.unwrap();
+    pointer: *void = &raw;
+    return Result<f128>.value(*(pointer -> (*f128)));
+}
+target x86_64 {
+    // ParseFloat80 parses text to the nearest f80 (x86-64 only).
+    func ParseFloat80(text string) Result<f80> {
+        bits := parseBits(text, f80Layout());
+        if (bits.hasError()) return Result<f80>.error(bits.error());
+        raw := bits.unwrap();
+        pointer: *void = &raw;
+        return Result<f80>.value(*(pointer -> (*f80)));
+    }
+}

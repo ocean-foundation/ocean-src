@@ -104,9 +104,11 @@ func LinearSearch(n int, found func(int) bool) int {
     return -1;
 }
 
+// lessInt orders integers increasingly.
 func lessInt(a int, b int) bool { return a < b; }
 // NaN orders before every other value, so the order stays total.
 func lessFloat(a float, b float) bool { return a < b || (a != a && b == b); }
+// lessString orders strings by bytes.
 func lessString(a string, b string) bool { return a < b; }
 
 // Ints sorts integers in increasing order.

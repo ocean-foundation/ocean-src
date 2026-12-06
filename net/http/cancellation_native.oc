@@ -3,7 +3,9 @@ import "sync";
 // Keep Cancellation at a stable address. Never copy it after first use.
 // It is caller-owned and can cancel several requests; cancellation is permanent.
 struct Cancellation { mutex sync.Mutex; canceled bool; }
+// Cancel cancels every request using c. It is safe to call from any thread.
 func (c *Cancellation) Cancel() { c.mutex.Lock(); c.canceled = true; c.mutex.Unlock(); }
+// Canceled reports whether Cancel has been called.
 func (c *Cancellation) Canceled() bool {
     c.mutex.Lock(); defer c.mutex.Unlock(); return c.canceled;
 }

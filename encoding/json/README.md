@@ -13,9 +13,11 @@ age := object["Age"].(json.Number).Int64().unwrap();
 ```
 
 - `Marshal(value any) Result<string>` encodes null, booleans, strings, all integer
-  widths, finite floats, structs (exported fields only), `map[string]any`,
+  widths, finite floats of every width (`f128` and `f80` with all their
+  digits), structs (exported fields only), `map[string]any`,
   `mixed []any`, and dynamic `[]string`, `[]int`, `[]float`, and `[]bool`
-  arrays. Object keys are sorted.
+  arrays. Object keys are sorted. Complex numbers have no JSON form and are
+  errors.
 - `Unmarshal(text string) Result<any>` decodes to null, bool, string, `Number`,
   `mixed []any`, or `map[string]any`. Duplicate object keys retain the last value.
 - `Valid(text string) bool` checks an entire JSON document.
@@ -82,8 +84,9 @@ point: Point;
 json.UnmarshalTo("[3, 4]", &point).unwrap();
 ```
 - `Number { Text string }` preserves the original JSON number, including large
-  integers and exponents. `Int64() Result<int>` and `Float64() Result<float>`
-  convert it with range checking. Marshal validates Number before emitting it.
+  integers and exponents. `Int64() Result<int>`, `Float64() Result<float>`,
+  `Float32() Result<f32>` and `Float128() Result<f128>` convert it with range
+  checking. Marshal validates Number before emitting it.
 
 Strings require valid UTF-8. Escapes, including UTF-16 surrogate pairs, are
 validated; isolated surrogates are errors. NaN and infinities are rejected.

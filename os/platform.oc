@@ -1,9 +1,29 @@
 package os;
 
-// Target predicates used throughout the package.
-func nativeMacOS() bool { return OS() == "macos"; }
-func nativeLinux() bool { return OS() == "linux"; }
-func nativeWasm() bool { return OS() == "js"; }
+// OS returns the target operating system: linux, macos, windows, or js.
+func OS() string {
+    target linux { return "linux"; }
+    target macos { return "macos"; }
+    target windows { return "windows"; }
+    target js { return "js"; }
+    return "unknown";
+}
+
+// Arch returns the target architecture: x86_64, aarch64, riscv64, or wasm.
+func Arch() string {
+    target x86_64 { return "x86_64"; }
+    target aarch64 { return "aarch64"; }
+    target riscv64 { return "riscv64"; }
+    target wasm { return "wasm"; }
+    return "unknown";
+}
+
+// Target predicates for code that differs only in data, such as path
+// separators. Code that calls a platform's own functions uses target blocks.
+func nativeWindows() bool { target windows { return true; } return false; }
+func nativeMacOS() bool { target macos { return true; } return false; }
+func nativeLinux() bool { target linux { return true; } return false; }
+func nativeWasm() bool { target js { return true; } return false; }
 
 // ExeSuffix is the file-name suffix of native executables: ".exe" on
 // Windows, otherwise empty.

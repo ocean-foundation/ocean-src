@@ -1,5 +1,7 @@
 package os;
 
+import "internal/native";
+
 // Only load system libraries. The default Ocean link already supplies kernel32.
 func windowsModule(name string, load bool) int {
     bytes := (name+"\0") -> []i8;
@@ -42,6 +44,7 @@ func windowsModule(name string, load bool) int {
     return result;
 }
 
+// windowsSymbol returns the address of the export name in module, or 0.
 func windowsSymbol(module int, name string) int {
     if (module == 0) return 0;
     bytes := (name+"\0") -> []i8;
@@ -74,11 +77,14 @@ func windowsSymbol(module int, name string) int {
     return result;
 }
 
+// windowsCall calls the Win32 function at address with four arguments and
+// returns its result.
 func windowsCall(address int, first int, second int, third int, fourth int) int {
     value, ignored := windowsCallWithError(address,first,second,third,fourth);
     return value;
 }
 
+// windowsCallWithError is windowsCall, also returning GetLastError.
 func windowsCallWithError(address int, first int, second int, third int, fourth int) (int, u32) {
     return windowsCallArgs(address, [7]int{first,second,third,fourth,0,0,0});
 }
@@ -167,6 +173,8 @@ func windowsPath(path string) Result<[]i8> {
     return Result<[]i8>.value(wide);
 }
 
+// windowsUTF8 converts a NUL-terminated UTF-16 string to UTF-8, replacing
+// unpaired surrogates with U+FFFD.
 func windowsUTF8(wide buffer<u16>) string {
     bytes := []i8{};
     for (i := 0; wide[i] != 0; i++) {
@@ -192,6 +200,7 @@ func windowsUTF8(wide buffer<u16>) string {
     return bytes -> string;
 }
 
+// windowsKernelSymbol returns the address of a kernel32.dll export, or 0.
 func windowsKernelSymbol(name string) int {
     return windowsSymbol(windowsModule("kernel32.dll",false),name);
 }
@@ -250,8 +259,8 @@ func WindowsKnownFolder(folderID string) Result<string> {
     if (lookup == 0 || parse == 0 || initialize == 0 || uninitialize == 0 || free == 0) {
         return Result<string>.error("Windows known-folder APIs are unavailable");
     }
-    id := [4]u32; // GUID is 16 bytes, aligned to 4 bytes.
-    if ((windowsCall(parse,guid.data -> int,id.data -> int,0,0) -> i32) < 0) {
+    id: native.GUID;
+    if ((windowsCall(parse,guid.data -> int,(&id) -> int,0,0) -> i32) < 0) {
         return Result<string>.error("invalid Windows known-folder GUID");
     }
     status := windowsCall(initialize,0,2,0,0) -> i32; // COINIT_APARTMENTTHREADED
@@ -259,7 +268,7 @@ func WindowsKnownFolder(folderID string) Result<string> {
     if (status < 0 && status != -2147417850) return Result<string>.error("could not initialize COM");
     initialized := status >= 0;
     path: buffer<u16> = 0 -> buffer<u16>;
-    status = windowsCall(lookup,id.data -> int,16384,0,(&path) -> int) -> i32; // KF_FLAG_DONT_VERIFY
+    status = windowsCall(lookup,(&id) -> int,16384,0,(&path) -> int) -> i32; // KF_FLAG_DONT_VERIFY
     folder := "";
     if (status >= 0 && (path -> int) != 0) folder = windowsUTF8(path);
     windowsCall(free,path -> int,0,0,0);
@@ -270,10 +279,30 @@ func WindowsKnownFolder(folderID string) Result<string> {
 
 struct WindowsPathInfo { Exists bool; Directory bool; }
 
+// windowsPathSeparator reports whether byte is '/' or '\\'.
 func windowsPathSeparator(byte i8) bool {
     return byte == '/' || byte == 92;
 }
 
+// windowsRemoveRootOrDot reports whether path names a root or a leaf that
+// Win32 normalizes to "." or "..".
+func windowsRemoveRootOrDot(path string, leaf string) bool {
+    if (windowsUNCShareRoot(path)) return true;
+    // A DOS device path with only its device name can denote a volume root.
+    if (len(path) >= 4 && windowsPathSeparator(path[0]) && windowsPathSeparator(path[1]) &&
+        (path[2] == '?' || path[2] == '.') && windowsPathSeparator(path[3])) {
+        if (path[4:] == leaf) return true;
+        if (path[2] == '?') return false;
+    }
+    // Win32 normalizes ordinary paths with trailing spaces and dots.
+    for (i := 0; i < len(leaf); i++) {
+        if (leaf[i] != ' ' && leaf[i] != '.') return false;
+    }
+    return true;
+}
+
+// windowsUNCShareRoot reports whether path is exactly a UNC share root such
+// as \\server\share.
 func windowsUNCShareRoot(path string) bool {
     if (len(path) < 5 || !windowsPathSeparator(path[0]) || !windowsPathSeparator(path[1])) return false;
     server := 2;
@@ -292,6 +321,8 @@ func windowsUNCShareRoot(path string) bool {
     return end == len(path);
 }
 
+// windowsStatShareRoot reports whether a UNC share root exists and is a
+// directory.
 func windowsStatShareRoot(wide []i8) Result<WindowsPathInfo> {
     query := windowsKernelSymbol("GetFileInformationByHandle");
     close := windowsKernelSymbol("CloseHandle");
@@ -300,12 +331,11 @@ func windowsStatShareRoot(wide []i8) Result<WindowsPathInfo> {
     handle := windowsCreateFile(wide.data,0,3,33554432);
     if (handle == -1) return Result<WindowsPathInfo>.error("could not open Windows share root");
     defer windowsCall(close,handle,0,0,0);
-    // BY_HANDLE_FILE_INFORMATION has 13 DWORDs, starting with the file attributes.
-    information := [13]u32;
-    if ((windowsCall(query,handle,information.data -> int,0,0) -> u32) == 0) {
+    information: native.ByHandleFileInformation;
+    if ((windowsCall(query,handle,(&information) -> int,0,0) -> u32) == 0) {
         return Result<WindowsPathInfo>.error("could not read Windows file attributes");
     }
-    return Result<WindowsPathInfo>.value(WindowsPathInfo{Exists:true,Directory:(information[0] & 16) != 0});
+    return Result<WindowsPathInfo>.value(WindowsPathInfo{Exists:true,Directory:(information.Attributes & 16) != 0});
 }
 
 // WindowsStat reports the path's existence and directory attribute. A missing
@@ -392,9 +422,8 @@ func WindowsReadDir(folder string) Result<[]WindowsDirEntry> {
     next := windowsSymbol(kernel,"FindNextFileW");
     close := windowsSymbol(kernel,"FindClose");
     if (first == 0 || next == 0 || close == 0) return Result<[]WindowsDirEntry>.error("Windows directory enumeration is unavailable");
-    // WIN32_FIND_DATAW is 592 bytes, with cFileName at byte 44.
-    data := [148]u32;
-    handle, status := windowsCallWithError(first,wide.data -> int,data.data -> int,0,0);
+    data: native.Win32FindData;
+    handle, status := windowsCallWithError(first,wide.data -> int,(&data) -> int,0,0);
     entries := []WindowsDirEntry{};
     if (handle == -1) {
         if (status == 2) return Result<[]WindowsDirEntry>.value(entries); // No matches.
@@ -402,9 +431,10 @@ func WindowsReadDir(folder string) Result<[]WindowsDirEntry> {
     }
     defer windowsCall(close,handle,0,0,0);
     for (;;) {
-        name := windowsUTF8(((data.data -> int)+44) -> buffer<u16>);
-        if (name != "." && name != "..") entries.append(WindowsDirEntry{Name:name,Directory:(data[0] & 16) != 0});
-        more, nextStatus := windowsCallWithError(next,handle,data.data -> int,0,0);
+        data.FileName[259] = 0; // FindFirstFileW terminates it; keep the read bounded regardless.
+        name := windowsUTF8((&data.FileName) -> (buffer<u16>));
+        if (name != "." && name != "..") entries.append(WindowsDirEntry{Name:name,Directory:(data.Attributes & 16) != 0});
+        more, nextStatus := windowsCallWithError(next,handle,(&data) -> int,0,0);
         if ((more -> u32) != 0) continue;
         if (nextStatus == 18) return Result<[]WindowsDirEntry>.value(entries); // ERROR_NO_MORE_FILES
         return Result<[]WindowsDirEntry>.error("could not finish reading Windows directory");

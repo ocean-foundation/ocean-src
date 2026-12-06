@@ -10,6 +10,8 @@ func responseComplete(text string, head bool) Result<bool> {
     if (n != len(text)) return Result<bool>.error("http: trailing response data");
     return Result<bool>.value(true);
 }
+// frameEnd returns the length of the complete response at the start of
+// text, skipping informational responses, or -1 if more input is needed.
 func frameEnd(text string, head bool, depth int) Result<int> {
     if (depth > 16) return Result<int>.error("http: too many informational responses");
     end := index(text, "\r\n\r\n");
@@ -51,6 +53,8 @@ func frameEnd(text string, head bool, depth int) Result<int> {
     if (n > len(text) - offset) return Result<int>.value(-1);
     return Result<int>.value(offset + n);
 }
+// chunkEnd returns the length of a complete chunked body, including
+// trailers, or -1 if more input is needed.
 func chunkEnd(text string) Result<int> {
     pos := 0;
     for (;;) {

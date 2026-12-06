@@ -2,37 +2,45 @@ package http;
 import "io";
 
 struct Header { values map[string][]string; }
+// lower returns s with ASCII letters in lower case.
 func lower(s string) string {
     bytes := s -> []i8;
     for (i := 0; i < len(bytes); i++) { if (bytes[i] >= 'A' && bytes[i] <= 'Z') bytes[i] += 32; }
     return bytes -> string;
 }
+// trim removes leading and trailing spaces and tabs.
 func trim(s string) string {
     a := 0; b := len(s);
     for (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
     for (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
     return s[a:b];
 }
+// index returns the offset of the first needle in s, or -1.
 func index(s string, needle string) int {
     for (i := 0; i <= len(s) - len(needle); i++) { if (s[i:i + len(needle)] == needle) return i; }
     return -1;
 }
+// Set replaces the values of key with value. Keys ignore case.
 func (h *Header) Set(key string, value string) { h.values[lower(key)] = []string{value}; }
+// Add appends value to the values of key.
 func (h *Header) Add(key string, value string) {
     k := lower(key); values, ok := h.values[k];
     if (!ok) values = []string{};
     values.append(value); h.values[k] = values;
 }
+// Get returns the first value of key, or an empty string.
 func (h Header) Get(key string) string {
     values, ok := h.values[lower(key)];
     if (!ok || len(values) == 0) return "";
     return values[0];
 }
+// Values returns every value of key.
 func (h Header) Values(key string) []string {
     values, ok := h.values[lower(key)];
     if (!ok) return []string{};
     return values;
 }
+// Del removes every value of key.
 func (h *Header) Del(key string) { delete(h.values, lower(key)); }
 struct Request { Method string; URL string; Header Header; Body string; Cancel *Cancellation; Deadline int; ResponseLimit int; }
 struct Response { Status string; StatusCode int; Header Header; Body string; }
@@ -40,6 +48,8 @@ struct Response { Status string; StatusCode int; Header Header; Body string; }
 interface RoundTripper { func RoundTrip(request Request) Result<Response>; }
 struct Client { MaxResponseBytes int; Timeout int; TLSClientConfig TLSConfig; Transport RoundTripper; }
 struct TLSConfig { RootCAFile string; }
+// token reports whether text is a valid HTTP token, such as a method or
+// header name.
 func token(text string) bool {
     if (len(text) == 0) return false;
     for (_, c := range text) {
@@ -47,11 +57,14 @@ func token(text string) bool {
     }
     return true;
 }
+// safeValue reports whether text has no control characters other than tab.
 func safeValue(text string) bool {
     for (_, c := range text) { if (((c -> u8) < 32 && c != '\t') || (c -> u8) == 127) return false; }
     return true;
 }
 struct target { host string; port string; path string; authority string; }
+// parseURL splits an http:// or https:// URL into host, port, path, and
+// authority, dropping any fragment.
 func parseURL(url string) Result<target> {
     prefix := 7; portDefault := "80";
     if (len(url) >= 8 && url[:8] == "https://") { prefix = 8; portDefault = "443"; }
@@ -72,18 +85,24 @@ func parseURL(url string) Result<target> {
     for (_, c := range path) { if ((c -> u8) <= 32 || (c -> u8) == 127) return Result<target>.error("http: URL requires escaping"); }
     return Result<target>.value(target{host, port, path, authority});
 }
+// NewRequest validates method and url and returns a request. An empty
+// method means GET.
 func NewRequest(method string, url string, body string) Result<Request> {
     if (method == "") method = "GET";
     if (!token(method)) return Result<Request>.error("http: invalid method");
     parsed := parseURL(url); if (parsed.hasError()) return Result<Request>.error(parsed.error());
     r: Request; r.Method = method; r.URL = url; r.Body = body; return Result<Request>.value(r);
 }
+// Get sends a GET request to url with a default Client.
 func Get(url string) Result<Response> { client: Client; return client.Get(url); }
+// Post sends body to url with the given Content-Type, using a default Client.
 func Post(url string, contentType string, body string) Result<Response> { client: Client; return client.Post(url, contentType, body); }
+// Get sends a GET request to url.
 func (c Client) Get(url string) Result<Response> {
     r := NewRequest("GET", url, ""); if (r.hasError()) return Result<Response>.error(r.error());
     forward panic return c.Do(r.unwrap());
 }
+// Post sends body to url with the given Content-Type.
 func (c Client) Post(url string, contentType string, body string) Result<Response> {
     r := NewRequest("POST", url, body); if (r.hasError()) return Result<Response>.error(r.error());
     request := r.unwrap(); request.Header.Set("Content-Type", contentType);
@@ -127,11 +146,13 @@ func (c Client) Do(request Request) Result<Response> {
     return result;
 }
 
+// decimal parses an unsigned base-10 length.
 func decimal(text string) Result<int> {
     if (len(text) == 0) return Result<int>.error("http: empty length");
     for (_, c := range text) { if (c < '0' || c > '9') return Result<int>.error("http: invalid length"); }
     return io.ParseInt(text);
 }
+// unchunk decodes a chunked transfer-encoded body and validates its trailers.
 func unchunk(text string) Result<string> {
     out := ""; pos := 0;
     for (;;) {
@@ -166,7 +187,11 @@ func unchunk(text string) Result<string> {
         pos += 2;
     }
 }
+// parseResponse parses a complete HTTP response. head marks a reply to a
+// HEAD request, which has no body.
 func parseResponse(text string, head bool) Result<Response> { return responseDepth(text, head, 0); }
+// responseDepth is parseResponse, skipping at most 16 informational
+// responses.
 func responseDepth(text string, head bool, depth int) Result<Response> {
     if (depth > 16) return Result<Response>.error("http: too many informational responses");
     end := index(text, "\r\n\r\n");

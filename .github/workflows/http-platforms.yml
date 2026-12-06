@@ -117,6 +117,7 @@ jobs:
           python3 ocean-src/threads/tests/test_threads.py
           python3 ocean-src/time/tests/test_time.py
           python3 ocean-src/os/tests/remove_all/test_remove_all.py ocean/build/ocean-stage2
+          python3 ocean-src/os/tests/library/test_library.py ocean/build/ocean-stage2
           python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
       - if: matrix.os == 'windows'
         name: Build and test Windows

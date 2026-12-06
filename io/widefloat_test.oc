@@ -1,0 +1,193 @@
+package io_test;
+
+import "io";
+import "testing";
+
+target linux {
+    extern f32 strtof(buffer<const i8> text, *void end);
+    extern f128 strtof128(buffer<const i8> text, *void end);
+}
+target x86_64/linux { extern f80 strtold(buffer<const i8> text, *void end); }
+
+func bits16(x f16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
+func bitsB16(x bf16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
+func bits32(x f32) u32 { raw: *void = &x; return *(raw -> (*u32)); }
+func bits128(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
+func fromBits16(bits u16) f16 { raw: *void = &bits; return *(raw -> (*f16)); }
+func fromBitsB16(bits u16) bf16 { raw: *void = &bits; return *(raw -> (*bf16)); }
+func fromBits32(bits u32) f32 { raw: *void = &bits; return *(raw -> (*f32)); }
+func fromBits128(bits varuint(128)) f128 { raw: *void = &bits; return *(raw -> (*f128)); }
+
+struct random { state uint; }
+func (r *random) next() uint {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407;
+    return r.state >> 11;
+}
+
+// decimal returns a random decimal string with up to 40 digits and an
+// exponent spread across every format's range.
+func (r *random) decimal() string {
+    text := r.next() % 2 == 0 ? "" : "-";
+    count := (r.next() % 40 + 1) -> int;
+    for (i := 0; i < count; i++) {
+        text += ('0' + (r.next() % 10) -> int) -> i8;
+        if (i == 0 && count > 1) text += ".";
+    }
+    exponent := (r.next() % 10000) -> int - 5000;
+    switch (r.next() % 4) {
+        case 0: exponent = exponent % 50;
+        case 1: exponent = exponent % 330;
+        case 2: exponent = exponent % 40;
+    }
+    return text + "e" + io.Sprint(exponent);
+}
+
+func TestFloat16RoundTrip(t *testing.T) {
+    for (bits := 0; bits < 65536; bits++) {
+        value := fromBits16(bits -> u16);
+        text := io.FormatFloat16(value);
+        parsed := io.ParseFloat16(text);
+        if (parsed.hasError()) { t.Fatalf("ParseFloat16({}): {}", text, parsed.error()); }
+        back := bits16(parsed.unwrap());
+        exponent := (bits >> 10) & 31;
+        if (exponent == 31 && (bits & 1023) != 0) {
+            if ((back & 0x7c00) != 0x7c00 || (back & 1023) == 0) t.Fatalf("NaN {} came back as {}", bits, back);
+        } else if (back != bits -> u16) t.Fatalf("f16 bits {} formatted as {} parsed as {}", bits, text, back);
+    }
+    if (io.FormatFloat16(fromBits16(0x7bff)) != "65504.0") t.Errorf("max f16: {}", io.FormatFloat16(fromBits16(0x7bff)));
+    if (io.FormatFloat16(fromBits16(1)) != "5.9605e-08") t.Errorf("min f16: {}", io.FormatFloat16(fromBits16(1)));
+    if (!io.ParseFloat16("65520").hasError()) t.Error("65520 rounds past the largest f16");
+    if (bits16(io.ParseFloat16("65519.99").unwrap()) != 0x7bff) t.Error("65519.99 rounds to the largest f16");
+    if (bits16(io.ParseFloat16("2.98e-08").unwrap()) != 0) t.Error("below half the smallest subnormal");
+    if (bits16(io.ParseFloat16("2.99e-08").unwrap()) != 1) t.Error("above half the smallest subnormal");
+}
+
+func TestBFloat16RoundTrip(t *testing.T) {
+    for (bits := 0; bits < 65536; bits++) {
+        exponent := (bits >> 7) & 255;
+        if (exponent == 255 && (bits & 127) != 0) continue;
+        value := fromBitsB16(bits -> u16);
+        text := io.FormatBFloat16(value);
+        back := bitsB16(io.ParseBFloat16(text).unwrap());
+        if (back != bits -> u16) t.Fatalf("bf16 bits {} formatted as {} parsed as {}", bits, text, back);
+    }
+}
+
+func TestFloat32(t *testing.T) {
+    r := random{7};
+    for (i := 0; i < 20000; i++) {
+        bits := r.next() -> u32;
+        if ((bits & 0x7f800000) == 0x7f800000) continue;
+        text := io.FormatFloat32(fromBits32(bits));
+        if (bits32(io.ParseFloat32(text).unwrap()) != bits) t.Fatalf("f32 bits {} formatted as {}", bits, text);
+    }
+    target linux {
+        for (i := 0; i < 20000; i++) {
+            text := r.decimal();
+            parsed := io.ParseFloat32(text);
+            expected := extern.strtof((text + "\0").data, zero(*void));
+            if ((bits32(expected) & 0x7fffffff) == 0x7f800000) {
+                if (!parsed.hasError()) t.Fatalf("ParseFloat32({}) should overflow", text);
+                continue;
+            }
+            if (parsed.hasError()) t.Fatalf("ParseFloat32({}): {}", text, parsed.error());
+            if (bits32(parsed.unwrap()) != bits32(expected)) t.Fatalf("ParseFloat32({}) = {}, strtof = {}", text, bits32(parsed.unwrap()), bits32(expected));
+        }
+    }
+}
+
+func TestFloat128(t *testing.T) {
+    r := random{11};
+    for (i := 0; i < 300; i++) {
+        // next() gives 53 bits: combine two per 64-bit half so the sign and
+        // every exponent bit vary.
+        high := (r.next() << 32) ^ r.next();
+        low := (r.next() << 32) ^ r.next();
+        bits := ((high -> varuint(128)) << 64) | (low -> varuint(128));
+        if (((bits >> 112) & 32767) == 32767) continue;
+        text := io.FormatFloat128(fromBits128(bits));
+        if (bits128(io.ParseFloat128(text).unwrap()) != bits) t.Fatalf("f128 formatted as {}", text);
+    }
+    // Formatting prints the 36 digits that round-trip any f128.
+    if (io.FormatFloat128(io.ParseFloat128("0.1").unwrap()) != "0.100000000000000000000000000000000005") t.Error("f128 0.1");
+    if (io.FormatFloat128(io.ParseFloat128("123.25").unwrap()) != "123.25") t.Error("f128 123.25");
+    if (!io.ParseFloat128("1.2e4933").hasError()) t.Error("f128 overflow");
+    target linux {
+        for (i := 0; i < 1500; i++) {
+            text := r.decimal();
+            parsed := io.ParseFloat128(text);
+            expected := extern.strtof128((text + "\0").data, zero(*void));
+            if (((bits128(expected) >> 112) & 32767) == 32767) {
+                if (!parsed.hasError()) t.Fatalf("ParseFloat128({}) should overflow", text);
+                continue;
+            }
+            if (parsed.hasError()) t.Fatalf("ParseFloat128({}): {}", text, parsed.error());
+            if (bits128(parsed.unwrap()) != bits128(expected)) t.Fatalf("ParseFloat128({}) differs from strtof128", text);
+        }
+    }
+}
+
+target x86_64 {
+    func bits80(x f80) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))) & (((1 -> varuint(128)) << 80) - 1); }
+}
+
+func TestFloat80(t *testing.T) {
+    target !x86_64 { t.Skip("f80 is x86-64 only"); }
+    target x86_64 {
+        if (io.FormatFloat80(io.ParseFloat80("0.1").unwrap()) != "0.100000000000000000001") t.Error("f80 0.1");
+        if (io.Sprint(io.ParseFloat80("-2.5").unwrap()) != "-2.50") t.Error("f80 printing");
+        r := random{13};
+        target linux {
+            for (i := 0; i < 1500; i++) {
+                text := r.decimal();
+                parsed := io.ParseFloat80(text);
+                expected := extern.strtold((text + "\0").data, zero(*void));
+                if (((bits80(expected) >> 64) & 32767) == 32767) {
+                    if (!parsed.hasError()) t.Fatalf("ParseFloat80({}) should overflow", text);
+                    continue;
+                }
+                if (parsed.hasError()) t.Fatalf("ParseFloat80({}): {}", text, parsed.error());
+                if (bits80(parsed.unwrap()) != bits80(expected)) t.Fatalf("ParseFloat80({}) differs from strtold", text);
+                if (bits80(io.ParseFloat80(io.FormatFloat80(parsed.unwrap())).unwrap()) != bits80(expected))
+                    t.Fatalf("f80 round trip of {}", text);
+            }
+        }
+    }
+}
+
+func TestPrintWideTypes(t *testing.T) {
+    a: f16 = 1.5;
+    b: bf16 = -2.25;
+    c: f128 = 0.1;
+    z := complex(1.5, -2.0);
+    w := complex(1.0 -> f32, 2.0 -> f32);
+    if (io.Sprint(a, " ", b, " ", c) != "1.50 -2.25 0.10") t.Errorf("floats: {}", io.Sprint(a, " ", b, " ", c));
+    if (io.Sprint(z, " ", w) != "(1.50-2.00i) (1.00+2.00i)") t.Errorf("complex: {}", io.Sprint(z, " ", w));
+    if (io.Sprintf("{}", c).unwrap() != "0.10") t.Error("Sprintf f128");
+    values := []f16{a, a};
+    if (io.Sprint(values) != "[1.50 1.50]") t.Errorf("array: {}", io.Sprint(values));
+}
+
+// Digits past the significant limit only decide the rounding direction.
+func TestParseLongInput(t *testing.T) {
+    // 1 + 2^-24 is the midpoint between 1 and the next f32: it rounds to even
+    // (1) unless any later digit is nonzero.
+    midpoint := "1.000000059604644775390625";
+    zeros := midpoint -> []i8;
+    for (i := 0; i < 20000; i++) zeros.append('0');
+    long := zeros -> string;
+    if (bits32(io.ParseFloat32(long).unwrap()) != 0x3f800000) t.Error("exact midpoint with trailing zeros");
+    if (bits32(io.ParseFloat32(long + "1").unwrap()) != 0x3f800001) t.Error("midpoint plus a distant digit");
+    threes := []i8{'0', '.'};
+    for (i := 0; i < 500000; i++) threes.append('3');
+    many := threes -> string;
+    if (bits32(io.ParseFloat32(many).unwrap()) != bits32(io.ParseFloat32("0.3333333333").unwrap())) t.Error("long input");
+    if (bits16(io.ParseFloat16(many).unwrap()) != bits16(io.ParseFloat16("0.3333333333").unwrap())) t.Error("long f16 input");
+    // The f16 midpoint between 1 and 1 + 2^-10, then zeros past its digit
+    // limit and a final nonzero digit, still rounds up.
+    halfZeros := "1.00048828125" -> []i8;
+    for (i := 0; i < 100; i++) halfZeros.append('0');
+    if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c00) t.Error("f16 midpoint ties to even");
+    halfZeros.append('1');
+    if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c01) t.Error("f16 midpoint plus a distant digit");
+}

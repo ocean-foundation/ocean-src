@@ -6,12 +6,14 @@ import "time";
 import "io";
 import "os";
 
+// now returns the monotonic time in nanoseconds.
 func now() int { return time.Monotonic(); }
 struct chunkMsg { text string; }
 struct endMsg {}
 struct tickMsg {}
 struct clearMsg {}
 struct finishMsg {}
+// readEvents reads whatever event text is available from file.
 func readEvents(file os.File) tui.Msg {
     ready := file.PollRead();
     if (ready.hasError()) return endMsg{};
@@ -23,6 +25,7 @@ func readEvents(file os.File) tui.Msg {
     if (bytes.hasError() || len(bytes.unwrap()) == 0) return endMsg{};
     return chunkMsg{bytes.unwrap()->string};
 }
+// split splits text at every delimiter byte.
 func split(text string, delimiter i8) []string {
     result := []string{};
     word := []i8{};
@@ -33,6 +36,7 @@ func split(text string, delimiter i8) []string {
     result.append(word->string);
     return result;
 }
+// unhex decodes lower-case hexadecimal text.
 func unhex(text string) string {
     result := []i8{};
     for (i := 0; i + 1 < len(text); i += 2) {
@@ -67,10 +71,12 @@ struct display {
     offset int;
     follow bool;
 }
+// Init starts reading events and the spinner timer.
 func (model *display) Init() tui.Cmd {
     model.started = now();
     return tui.Batch(model.readCommand(), tui.Tick(80 * time.Millisecond, tickMsg{}));
 }
+// readCommand returns a command that reads the next event chunk.
 func (model *display) readCommand() tui.Cmd {
     file := model.events;
     return func() tui.Msg { return readEvents(file); };
@@ -82,6 +88,8 @@ func descendant(name string, parent string) bool {
     for (i := 0; i < len(parent); i++) { if (name[i] != parent[i]) return false; }
     return true;
 }
+// insertion returns the row index for a new test: after its nearest known
+// ancestor and that ancestor's descendants.
 func (model *display) insertion(name string) int {
     parent := "";
     position := len(model.rows);
@@ -97,6 +105,7 @@ func (model *display) insertion(name string) int {
     for (position < len(model.rows) && descendant(model.rows[position].name, parent)) position++;
     return position;
 }
+// accept applies one tab-separated event line to the display.
 func (model *display) accept(line string) {
     fields := split(line, '\t');
     if (len(fields) != 4 && len(fields) != 5) return;
@@ -140,6 +149,7 @@ func (model *display) accept(line string) {
         model.rows[index].elapsed = elapsed;
     }
 }
+// Update handles events, timers, resizes, and scrolling keys.
 func (model *display) Update(message tui.Msg) (tui.Model, tui.Cmd) {
     switch (value := message.(type)) {
         case chunkMsg:
@@ -180,12 +190,16 @@ func (model *display) Update(message tui.Msg) (tui.Model, tui.Cmd) {
     }
     return model, tui.NoCmd;
 }
+// repeat returns text repeated count times.
 func repeat(text string, count int) string { result := ""; for (i := 0; i < count; i++) result += text; return result; }
+// cells returns the number of code points in text.
 func cells(text string) int {
     count := 0;
     for (i := 0; i < len(text); i++) { byte := text[i]->u8; if (byte < 128 || byte >= 192) count++; }
     return count;
 }
+// fit pads or truncates text to exactly width cells, ending a truncated
+// text with an ellipsis.
 func fit(text string, width int) string {
     if (width < 1) return "";
     if (cells(text) <= width) return text + repeat(" ", width - cells(text));
@@ -197,9 +211,11 @@ func fit(text string, width int) string {
     }
     return result + "…";
 }
+// style wraps text in the SGR code when color is enabled.
 func (model *display) style(text string, code string) string {
     return model.color && code != "" ? "\x1b[" + code + "m" + text + "\x1b[0m" : text;
 }
+// icon returns the symbol for a test status, or a spinner frame.
 func (model *display) icon(status string) string {
     if (status == "pass") return model.style("✓", "32");
     if (status == "fail") return model.style("✗", "31");
@@ -208,6 +224,7 @@ func (model *display) icon(status string) string {
     frames := [8]string{"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"};
     return model.style(frames[model.frame % 8], model.failed ? "31" : "32");
 }
+// View renders the status header and the visible test rows.
 func (model *display) View() string {
     if (model.cleared) return "";
     width := model.width > 1 ? model.width - 1 : 79;
@@ -300,6 +317,8 @@ func (model *display) View() string {
     for (i := offset; i < len(lines) && i < offset + available; i++) result += lines[i] + "\n";
     return result + model.style(fit("↑/↓ scroll · f follow · q/Ctrl+C stop", width), "2");
 }
+// main runs the live test display for a package, reading events from
+// descriptor 197.
 func main() int {
     args := os.Args();
     if (len(args) != 4) return 2;

@@ -1,14 +1,18 @@
 package io;
 import "reflect";
 
+// appendNull returns oceanString with a NUL terminator added.
 func appendNull(oceanString string) string {
     oceanString += "\0";
     return oceanString;
 }
 
+// Print writes the items to stdout as Sprint formats them and returns the
+// number of bytes written.
 func Print(items ...any) Result<int> {
     return writeStdout(Sprint(items...));
 }
+// Println behaves like Print and adds a newline.
 func Println(items ...any) Result<int> {
     written := Print(items...);
     if (written == Result<int>.error) return written;
@@ -28,6 +32,8 @@ func Printfln(format string, items ...any) Result<int> {
     forward panic return Printf(format + "\n", items...);
 }
 
+// Sprint formats each item and concatenates them, adding a space between
+// adjacent items when neither is a string.
 func Sprint(items ...any) string {
     totalString := "";
     for (i, item := range items) {
@@ -75,11 +81,13 @@ func Sprintf(format string, items ...any) Result<string> {
     return Result<string>.value(str);
 }
 
+// isString reports whether item holds a string.
 func isString(item any) bool {
     _, ok := item.(string);
     return ok;
 }
 
+// sprintItem formats one value of any type.
 func sprintItem(item any) string {
     switch (item.(type)) {
         case int:
@@ -127,6 +135,8 @@ func sprintItem(item any) string {
             }
             return str + "]";
         default:
+            wide, ok := sprintWideFloat(item);
+            if (ok) return wide;
             integer := reflect.VarIntegerDecimal(item);
             if (integer != "") return integer;
             if (reflect.IsEnum(item)) {
@@ -153,6 +163,7 @@ func sprintItem(item any) string {
     }
 }
 
+// digitToChar returns the ASCII character for a digit from 0 to 9.
 func digitToChar(x int) i8 {
     if (x < 0 || x > 9) return panic "digitToChar() called with invalid value (<0 or >9)";
     c := x->i8;
@@ -170,6 +181,7 @@ func sprintUint(x uint) string {
     return str;
 }
 
+// sprintInt formats x in base 10.
 func sprintInt(x int) string {
     negative := x < 0;
     // Keep the magnitude negative so the smallest signed integer is representable.
@@ -218,91 +230,9 @@ func roundDecimal(digits string, drop int) string {
     return carry ? "1" + rounded : rounded;
 }
 
-// Convert IEEE binary64 exactly to a decimal integer and decimal scale.
-func exactFloat(mantissa uint, exponent int) (string, int) {
-    digits := []int{};
-    for (; mantissa > 0; mantissa /= 10) digits.append((mantissa % 10)->int);
-    if (len(digits) == 0) digits.append(0);
-    factor := exponent < 0 ? 5 : 2;
-    steps := exponent < 0 ? -exponent : exponent;
-    for (i := 0; i < steps; i++) {
-        carry := 0;
-        for (j := 0; j < len(digits); j++) {
-            product := digits[j] * factor + carry;
-            digits[j] = product % 10;
-            carry = product / 10;
-        }
-        if (carry > 0) digits.append(carry);
-    }
-    result := "";
-    for (i := len(digits) - 1; i >= 0; i--) result += digitToChar(digits[i]);
-    return result, exponent < 0 ? -exponent : 0;
-}
-
 // -1 selects 17 significant digits, sufficient to round-trip every binary64.
 // Formatting uses round-to-nearest, ties-to-even, independently of libc/locale.
-func sprintFloat(x float, decimals int) string {
-    if (decimals < -1 || decimals > 2147483647) return panic "invalid decimal count";
-    raw := &x;
-    bits := *((raw -> (*void)) -> (*uint));
-    negative := (bits >> 63) != 0;
-    sign := negative ? "-" : "";
-    exponent := ((bits >> 52) & 2047)->int;
-    mantissa := bits & 4503599627370495;
-    if (exponent == 2047) return sign + (mantissa == 0 ? "inf" : "nan");
-    if (exponent == 0 && mantissa == 0) {
-        result := sign + "0";
-        if (decimals != 0) result += ".";
-        count := decimals == -1 ? 1 : decimals;
-        for (i := 0; i < count; i++) result += "0";
-        return result;
-    }
-    binaryExponent := exponent == 0 ? -1074 : exponent - 1075;
-    if (exponent != 0) mantissa |= 4503599627370496;
-    digits, scale := exactFloat(mantissa, binaryExponent);
-    if (decimals >= 0) {
-        rounded := roundDecimal(digits, scale - decimals);
-        result := "";
-        for (i := 0; i < decimals + 1 - len(rounded); i++) result += "0";
-        result += rounded;
-        out := sign;
-        for (i := 0; i < len(result); i++) {
-            if (decimals > 0 && i == len(result) - decimals) out += ".";
-            out += result[i];
-        }
-        return out;
-    }
-    decimalExponent := len(digits) - scale - 1;
-    rounded := roundDecimal(digits, len(digits) - 17);
-    if (len(rounded) > 17) {
-        decimalExponent++;
-        shorter := "";
-        for (i := 0; i < 17; i++) shorter += rounded[i];
-        rounded = shorter;
-    }
-    significant := len(rounded);
-    for (; significant > 1 && rounded[significant - 1] == 48; significant--) {}
-    out := sign;
-    if (decimalExponent < -4 || decimalExponent >= 17) {
-        out += rounded[0];
-        if (significant > 1) out += ".";
-        for (i := 1; i < significant; i++) out += rounded[i];
-        magnitude := decimalExponent < 0 ? -decimalExponent : decimalExponent;
-        out += decimalExponent < 0 ? "e-" : "e+";
-        if (magnitude < 10) out += "0";
-        return out + sprintInt(magnitude);
-    }
-    for (i := 0; i < -decimalExponent; i++) {
-        if (i == 0) out += "0.";
-        else out += "0";
-    }
-    for (i := 0; i < significant || i <= decimalExponent; i++) {
-        if (decimalExponent >= 0 && i == decimalExponent + 1) out += ".";
-        out += i < significant ? rounded[i] : '0';
-    }
-    if (decimalExponent >= 0 && significant <= decimalExponent + 1) out += ".0";
-    return out;
-}
+func sprintFloat(x float, decimals int) string { return formatBits(f64Bits(x), f64Layout(), decimals); }
 
 // Write all bytes, retrying interrupted Unix writes and handling partial writes.
 func writeStdout(text string) Result<int> {

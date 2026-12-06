@@ -2,20 +2,20 @@
 
 Private to the standard library; its API can change at any time.
 
-`native.oc` holds C-ABI bridges written as Ocean inline assembly: one function
-per C-library or Win32 call, with a block for each target that provides it
-(x86-64/AArch64/RISC-V64 Linux, x86-64/AArch64 macOS, x86-64/AArch64 Windows).
-Arguments and results are 64-bit slots; pointers are passed as addresses. Where a
-target lacks a value-returning function, including Wasm, its bridge returns -1. The calling
-sequences match the compiler's own bridges.
+`native.oc` declares the C library and Win32 functions the standard library
+calls, as `export extern` declarations inside target blocks: each declaration
+exists only on the targets that provide the function, with its C parameter and
+result types. Other standard packages call them under their C names
+(`native.openat(...)`, `native.GetLastError()`) from matching target blocks.
+On x86-64 macOS, `asm("...")` labels bind the 64-bit inode symbols the SDK
+headers select (such as `stat$INODE64`), so structures use the 64-bit inode
+layouts on every macOS target.
 
-`native.oc` is generated. Edit the table in `generate.py` and run
-`python3 internal/native/generate.py` from the repository root. A bridge takes at
-most three arguments (AArch64 and RISC-V asm blocks allow four operands,
-including the result). On x86-64 macOS, functions whose symbols contain `$`
-(such as `stat$INODE64`) are resolved with `dlsym` and called through a
-pointer, because LLVM's Intel-syntax inline assembly drops `$` from symbol
-names. Structures therefore use the 64-bit inode layouts on every macOS target.
+It also declares the C structures those functions read and write (`StatBuf`,
+`Dirent`, `Timespec`, `Sigset`, and the Win32 structures), per target where
+their layout differs; `layout_test.oc` pins their sizes and offsets. Run
+`ocean check --all-targets` after changing either, so the declarations for
+every target are checked.
 
 `helpers.oc` converts strings (C strings and UTF-16 for Win32), reads errno and
 its message, and reads native structure fields.
