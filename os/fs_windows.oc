@@ -44,7 +44,32 @@ target windows {
         }
         if (tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
         seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
-        return Result<FileInfo>.value(FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: seconds * 1000000000});
+        info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: seconds * 1000000000};
+        windowsHandleIdentity(&info, handle);
+        return Result<FileInfo>.value(info);
+    }
+
+    // windowsIdentify sets info's identity from the file at the wide path in
+    // data (through a final symbolic link when follow is set), leaving it
+    // unidentified when the file cannot be opened.
+    func windowsIdentify(info *FileInfo, data *[]i8, follow bool) {
+        // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS (and OPEN_REPARSE_POINT)
+        handle, _ := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
+        if (handle == -1 || handle == 0) return;
+        defer native.CloseHandle(handle -> (*void));
+        windowsHandleIdentity(info, handle);
+    }
+
+    // windowsHandleIdentity sets info's identity to the open file's volume
+    // serial number and file index.
+    func windowsHandleIdentity(info *FileInfo, handle int) {
+        query := windowsKernelSymbol("GetFileInformationByHandle");
+        if (query == 0) return;
+        information: native.ByHandleFileInformation;
+        if ((windowsCall(query, handle, (&information) -> int, 0, 0) -> i32) == 0) return;
+        info.device = information.VolumeSerialNumber -> int;
+        info.inode = ((information.IndexHigh -> int) << 32) | (information.IndexLow -> int);
+        info.identified = true;
     }
 
     // Keep the original UTF-16 spelling so deletion can address every name that

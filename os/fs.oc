@@ -15,8 +15,17 @@ ModeSymlink: const int = 40960;  // S_IFLNK
 ModePerm: const int = 511;       // permission bits (0777)
 
 // FileInfo describes a file. ModTime is in nanoseconds since the Unix epoch
-// (whole seconds on Windows). Mode holds the type and permission bits.
-struct FileInfo { Name string; Size int; Mode int; ModTime int; }
+// (whole seconds on Windows). Mode holds the type and permission bits. The
+// lowercase fields are the file's identity, for SameFile only: a device and
+// inode on Linux and macOS, a volume serial number and file index on Windows.
+struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inode int; identified bool; }
+
+// SameFile reports whether a and b, from Stat or Lstat, describe the same
+// file: one reached by two paths, through a symbolic or hard link. It is
+// false when either has no identity (a zero FileInfo, or WebAssembly).
+func SameFile(a FileInfo, b FileInfo) bool {
+    return a.identified && b.identified && a.device == b.device && a.inode == b.inode;
+}
 
 // IsDir reports whether the file is a directory.
 func (info FileInfo) IsDir() bool { return (info.Mode & ModeType) == ModeDir; }
@@ -81,6 +90,8 @@ func statPath(operation string, path string, follow bool) Result<FileInfo> {
         info.Mode = st.Mode -> int;
         info.Size = st.Size;
         info.ModTime = st.Mtime * 1000000000;
+        // _wstat64 has no file index: ask the file itself
+        windowsIdentify(&info, &data, true);
         return Result<FileInfo>.value(info);
     }
     target linux, macos {
@@ -90,6 +101,7 @@ func statPath(operation string, path string, follow bool) Result<FileInfo> {
         info.Mode = st.Mode -> int;
         info.Size = st.Size;
         info.ModTime = st.Mtime.Sec * 1000000000 + st.Mtime.Nsec;
+        info.device = st.Dev -> int; info.inode = st.Ino -> int; info.identified = true;
         return Result<FileInfo>.value(info);
     }
     return Result<FileInfo>.error(unsupported(operation));
