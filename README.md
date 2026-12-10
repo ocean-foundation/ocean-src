@@ -2,7 +2,7 @@
 
 The standard library for the [Ocean programming language](https://ocean-lang.dev).
 Use this source tree with the matching `ocean` compiler (`OCEAN_SRC` selects it).
-It is loaded as Ocean source; do not precompile it.
+It is loaded as Ocean source; do not precompile it. See the `ocean` compiler source at [ocean-foundation/ocean](https://github.com/ocean-foundation/ocean).
 
 Nightly releases are coordinated by the `ocean` compiler repository every day at 00:00 UTC using both
 repositories' `main` commits. A change in either repository creates matching
