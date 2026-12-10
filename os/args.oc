@@ -1,8 +1,14 @@
 package os;
 
+// The runtime publishes the host arguments through setArgs. In a library
+// that publication can happen after Ocean code is already running on other
+// threads (an extern func called from an earlier C constructor), so setArgs
+// and Args hold the runtime's arguments lock around the swap and the copy.
+extern void ocean_args_lock();
+extern void ocean_args_unlock();
+
 args: []string;
 
-// setArgs stores argc NUL-terminated arguments read from stream.
 func setArgs(stream buffer<i8>, argc int) {
     arr := []string{};
     chars: []i8 = {};
@@ -19,10 +25,14 @@ func setArgs(stream buffer<i8>, argc int) {
                 chars.append(c);
         }
     }
+    extern.ocean_args_lock();
+    defer extern.ocean_args_unlock();
     args = arr;
 }
 
-// Args returns the command-line arguments, starting with the program name.
+// Args returns a copy of the program's command-line arguments.
 func Args() array<string> {
+    extern.ocean_args_lock();
+    defer extern.ocean_args_unlock();
     return args.array();
 }
