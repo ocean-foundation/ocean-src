@@ -17,7 +17,8 @@ func Read(file os.File, count int) Cmd {
     };
 }
 // Write returns a command that writes text to file and reports a WriteMsg
-// or ErrorMsg.
+// or ErrorMsg. file must be open and writable: File.Write panics otherwise,
+// so the command panics instead of reporting an ErrorMsg.
 func Write(file os.File, text string) Cmd {
     return func() Msg {
         written := file.Write(text);

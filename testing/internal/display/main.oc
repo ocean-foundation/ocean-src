@@ -198,8 +198,9 @@ func cells(text string) int {
     for (i := 0; i < len(text); i++) { byte := text[i]->u8; if (byte < 128 || byte >= 192) count++; }
     return count;
 }
-// fit pads or truncates text to exactly width cells, ending a truncated
-// text with an ellipsis.
+// fit pads or truncates text to exactly width code points, ending a
+// truncated text with an ellipsis. Wide characters can make the result occupy
+// more than width terminal cells.
 func fit(text string, width int) string {
     if (width < 1) return "";
     if (cells(text) <= width) return text + repeat(" ", width - cells(text));
