@@ -1,5 +1,6 @@
 package os_test;
 
+import "internal/native";
 import "os";
 import "os/exec";
 import "strings";
@@ -109,17 +110,41 @@ func TestPermissionsAndLinks(t *testing.T) {
     if (os.Lstat(dir + "/link").hasError() == false || !os.Exists(sub + "/kept")) t.Error("RemoveAll followed a link");
 }
 
+target windows {
+    extern *void CreateFileW(buffer<const u16> path, u32 access, u32 share, *void security, u32 disposition, u32 flags, *void template);
+    extern i32 GetFileInformationByHandleEx(*void handle, i32 infoClass, *void info, u32 size);
+}
+
+func supportsFileIdentity(path string) bool {
+    target windows {
+        wide := native.Wide(path);
+        if (wide.hasError()) return false;
+        bytes := wide.unwrap();
+        // FILE_READ_ATTRIBUTES (0x80), FILE_SHARE_ALL (7), OPEN_EXISTING (3), BACKUP_SEMANTICS (0x02000000).
+        handle := extern.CreateFileW(native.Address(&bytes) -> (buffer<u16>), 0x80, 7, 0 -> (*void), 3, 0x02000000, 0 -> (*void));
+        if ((handle -> int) == -1 || (handle -> int) == 0) return false;
+        defer native.CloseHandle(handle);
+        id: native.FileIdInfo;
+        return extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0;
+    }
+    return true;
+}
+
 func TestSameFile(t *testing.T) {
     dir := scratch(t);
     os.WriteFile(dir + "/a", "same bytes").unwrap();
     os.WriteFile(dir + "/copy", "same bytes").unwrap();
     a := os.Stat(dir + "/a").unwrap();
-    if (!os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("a file is not the same as itself");
-    if (!os.SameFile(a, os.Stat(dir + "/./a").unwrap())) t.Error("two spellings of one path differ");
     if (os.SameFile(a, os.Stat(dir + "/copy").unwrap())) t.Error("a copy is the same file");
     if (os.SameFile(a, os.Stat(dir).unwrap())) t.Error("a file is its directory");
     zero: os.FileInfo;
     if (os.SameFile(zero, zero)) t.Error("zero FileInfos are the same file");
+    if (!supportsFileIdentity(dir + "/a")) {
+        if (os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("unidentified files should not match");
+        return;
+    }
+    if (!os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("a file is not the same as itself");
+    if (!os.SameFile(a, os.Stat(dir + "/./a").unwrap())) t.Error("two spellings of one path differ");
     if (!os.SameFile(a, os.Lstat(dir + "/a").unwrap())) t.Error("Lstat lacks the ordinary file identity");
     if (os.OS() == "windows") return;
     hard := exec.Command("ln", dir + "/a", dir + "/hard");

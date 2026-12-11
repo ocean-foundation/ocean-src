@@ -46,6 +46,7 @@ func ldexp(x float, exponent int) float {
 // expTimes returns t * e^a without forming e^a, which can overflow or
 // underflow while the product fits: e^a = m * 2^k with m in [1, 2).
 func expTimes(a float, t float) float {
+    if (math.IsNaN(t)) return t;
     // A zero factor stays zero even when e^a is infinite.
     if (t == 0 && !math.IsNaN(a)) return t;
     if (math.Abs(a) <= 700 || math.IsNaN(a) || math.IsInf(a, 0)) return t * math.Exp(a);

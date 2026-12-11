@@ -134,6 +134,14 @@ func TestInfiniteExponentZeroFactors(t *testing.T) {
     c := cmplx.Cos(complex(0.0, inf));
     if (real(c) != inf || imag(c) != 0) t.Error("Cos(i*Inf) is Inf + 0i");
     if (!math.IsNaN(real(cmplx.Sin(complex(0.0, math.NaN()))))) t.Error("NaN still propagates");
+    ePos := cmplx.Exp(complex(2000.0, math.NaN()));
+    if (!math.IsNaN(real(ePos)) || !math.IsNaN(imag(ePos))) t.Error("Exp(2000 + i*NaN) preserves NaN");
+    eNeg := cmplx.Exp(complex(-2000.0, math.NaN()));
+    if (!math.IsNaN(real(eNeg)) || !math.IsNaN(imag(eNeg))) t.Error("Exp(-2000 + i*NaN) preserves NaN");
+    sNan := cmplx.Sin(complex(math.NaN(), 2000.0));
+    if (!math.IsNaN(real(sNan)) || !math.IsNaN(imag(sNan))) t.Error("Sin(NaN + 2000i) preserves NaN");
+    cNan := cmplx.Cos(complex(math.NaN(), 2000.0));
+    if (!math.IsNaN(real(cNan)) || !math.IsNaN(imag(cNan))) t.Error("Cos(NaN + 2000i) preserves NaN");
 }
 
 func TestAxisPowerBranchSide(t *testing.T) {

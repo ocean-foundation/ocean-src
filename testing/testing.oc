@@ -275,7 +275,7 @@ func RunTest(name string, callback func(*T)) {
     testNames.append(name);
     jobs.append(testJob{name, callback});
 }
-// Finish runs the registered tests and returns the number that failed.
+// Finish runs the registered tests and returns 1 if any test failed, otherwise 0.
 func Finish() int {
     tasks := []childTask{};
     for (i := 0; i < len(jobs); i++) {

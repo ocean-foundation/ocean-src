@@ -51,7 +51,9 @@ func TestStructLayouts(t *testing.T) {
 // Windows writes these structures in place; their layout is the same on any host.
 func TestWindowsLayouts(t *testing.T) {
     if (sizeof(native.FileAttributeTagInfo) != 8) t.Error("FILE_ATTRIBUTE_TAG_INFO size");
-    if (sizeof(native.FileBasicInfo) != 40) t.Error("FILE_BASIC_INFO size");
+    basic: native.FileBasicInfo;
+    if (sizeof(native.FileBasicInfo) != 40 || offset(&basic.LastWriteTime, &basic) != 16)
+        t.Error("FILE_BASIC_INFO layout");
     if (sizeof(native.FileStandardInfo) != 24) t.Error("FILE_STANDARD_INFO size");
     entry: native.FileFullDirInfo;
     if (offset(&entry.NameLength, &entry) != 60 || offset(&entry.Name, &entry) != 68)
