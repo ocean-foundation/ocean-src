@@ -289,6 +289,18 @@ whole process and all threads, without running deferred calls.
 
 Use these packages with the matching updated compiler. Linux/macOS use pthreads
 and Windows uses Win32 APIs; Wasm rejects native threading and synchronization.
+
+JavaScript/Wasm hosts using `io` float formatting (including `FormatFloat`) must
+provide the compiler-rt integer shift imports `env.__ashlti3` and
+`env.__lshrti3`. The merged C-interop compiler still emits these imports even
+though the formatter splits variable shifts into 64-bit halves. Each helper
+takes `(resultPointer: i32, low: i64, high: i64, shift: i32)`, returns nothing,
+and stores the 128-bit result as two little-endian 64-bit halves in linear
+memory. The JavaScript host uses BigInt for the i64 arguments. See
+[`net/http/tests/wasm.py`](net/http/tests/wasm.py) for working implementations
+and the other compiler-rt helpers a program may require. Hosts should inspect
+`WebAssembly.Module.imports` for their compiled module; missing helpers prevent
+instantiation, even before the formatting function runs.
 Only programs requiring the native runtime receive it and POSIX `-pthread`
 linking. See [threads](threads/README.md) and [sync](sync/README.md) for API,
 cancellation, ownership, and shutdown behavior.
