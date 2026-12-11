@@ -61,6 +61,11 @@ func TestWindowsLayouts(t *testing.T) {
     if (sizeof(native.IoStatusBlock) != 16) t.Error("IO_STATUS_BLOCK size");
     if (sizeof(native.SecurityAttributes) != 24) t.Error("SECURITY_ATTRIBUTES size");
     if (sizeof(native.GUID) != 16) t.Error("GUID size");
+    identity: native.FileIdInfo;
+    if (sizeof(native.FileIdInfo) != 24 || offset(&identity.Id, &identity) != 8) t.Error("FILE_ID_INFO layout");
+    legacy: native.ByHandleFileInformation;
+    if (offset(&legacy.VolumeSerialNumber, &legacy) != 28 || offset(&legacy.IndexHigh, &legacy) != 44 || offset(&legacy.IndexLow, &legacy) != 48)
+        t.Error("BY_HANDLE_FILE_INFORMATION identity offsets");
     if (sizeof(native.ByHandleFileInformation) != 52) t.Error("BY_HANDLE_FILE_INFORMATION size");
     find: native.Win32FindData;
     if (sizeof(native.Win32FindData) != 592 || offset(&find.FileName, &find) != 44)

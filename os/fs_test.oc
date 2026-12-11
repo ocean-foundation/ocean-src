@@ -120,6 +120,7 @@ func TestSameFile(t *testing.T) {
     if (os.SameFile(a, os.Stat(dir).unwrap())) t.Error("a file is its directory");
     zero: os.FileInfo;
     if (os.SameFile(zero, zero)) t.Error("zero FileInfos are the same file");
+    if (!os.SameFile(a, os.Lstat(dir + "/a").unwrap())) t.Error("Lstat lacks the ordinary file identity");
     if (os.OS() == "windows") return;
     hard := exec.Command("ln", dir + "/a", dir + "/hard");
     hard.Run().unwrap();

@@ -70,6 +70,8 @@ struct IoStatusBlock { Status *void; Information uint; }
 struct SecurityAttributes { Length u32; SecurityDescriptor *void; InheritHandle i32; }
 struct TokenUser { Sid *void; Attributes u32; }
 struct GUID { Data1 u32; Data2, Data3 u16; Data4 buffer<u8, 8>; }
+// FILE_ID_INFO: volume serial followed by the opaque 128-bit file identifier.
+struct FileIdInfo { VolumeSerialNumber u64; Id buffer<u8, 16>; }
 struct ByHandleFileInformation {
     Attributes u32; CreationTime, LastAccessTime, LastWriteTime Filetime;
     VolumeSerialNumber, SizeHigh, SizeLow, NumberOfLinks, IndexHigh, IndexLow u32;

@@ -17,14 +17,15 @@ ModePerm: const int = 511;       // permission bits (0777)
 // FileInfo describes a file. ModTime is in nanoseconds since the Unix epoch
 // (whole seconds on Windows). Mode holds the type and permission bits. The
 // lowercase fields are the file's identity, for SameFile only: a device and
-// inode on Linux and macOS, a volume serial number and file index on Windows.
-struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inode int; identified bool; }
+// inode on Linux and macOS, a volume serial number and 128-bit file ID on Windows.
+struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inode int; inodeHigh int; identified bool; }
 
 // SameFile reports whether a and b, from Stat or Lstat, describe the same
 // file: one reached by two paths, through a symbolic or hard link. It is
-// false when either has no identity (a zero FileInfo, or WebAssembly).
+// false when either has no identity (a zero FileInfo, WebAssembly, or a
+// Windows filesystem that does not support FileIdInfo).
 func SameFile(a FileInfo, b FileInfo) bool {
-    return a.identified && b.identified && a.device == b.device && a.inode == b.inode;
+    return a.identified && b.identified && a.device == b.device && a.inode == b.inode && a.inodeHigh == b.inodeHigh;
 }
 
 // IsDir reports whether the file is a directory.
@@ -81,18 +82,7 @@ func statPath(operation string, path string, follow bool) Result<FileInfo> {
     info: FileInfo;
     info.Name = lastElement(path);
     target windows {
-        if (!follow) return windowsLstat(path, &data);
-        st: native.Stat64;
-        if (native._wstat64(data.data -> (buffer<u16>), &st) != 0) {
-            detail := native.LastError();
-            return Result<FileInfo>.error(operationError(operation, path, detail));
-        }
-        info.Mode = st.Mode -> int;
-        info.Size = st.Size;
-        info.ModTime = st.Mtime * 1000000000;
-        // _wstat64 has no file index: ask the file itself
-        windowsIdentify(&info, &data, true);
-        return Result<FileInfo>.value(info);
+        return windowsStat(path, &data, follow);
     }
     target linux, macos {
         st: native.StatBuf;

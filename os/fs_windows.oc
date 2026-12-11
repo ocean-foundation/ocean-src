@@ -15,24 +15,26 @@ target windows {
         return operationError(operation, path, windowsErrorText(code -> int));
     }
 
-    func windowsLstat(path string, data *[]i8) Result<FileInfo> {
-        // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
-        handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, 0x02200000);
-        if (handle == -1 || handle == 0) return Result<FileInfo>.error(windowsFileError("lstat", path, code));
+    func windowsStat(path string, data *[]i8, follow bool) Result<FileInfo> {
+        operation := follow ? "stat" : "lstat";
+        // Read metadata and identity through one handle; Stat follows the final link.
+        // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS; Lstat adds OPEN_REPARSE_POINT.
+        handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
+        if (handle == -1 || handle == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
         defer native.CloseHandle(handle -> (*void));
 
         query := windowsKernelSymbol("GetFileInformationByHandleEx");
         tag: native.FileAttributeTagInfo;
         ok := 0;
         ok, code = windowsCallWithError(query, handle, 9, (&tag) -> int, sizeof(tag)); // FileAttributeTagInfo
-        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError("lstat", path, code));
+        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
 
         basic: native.FileBasicInfo;
         ok, code = windowsCallWithError(query, handle, 0, (&basic) -> int, sizeof(basic)); // FileBasicInfo
-        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError("lstat", path, code));
+        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
         standard: native.FileStandardInfo;
         ok, code = windowsCallWithError(query, handle, 1, (&standard) -> int, sizeof(standard)); // FileStandardInfo
-        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError("lstat", path, code));
+        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
 
         mode := (tag.Attributes & 1) != 0 ? 0x124 : 0x1b6; // 0444 or 0666
         name := lastElement(path);
@@ -42,33 +44,29 @@ target windows {
             suffix := strings.ToLower(name[len(name) - 4:]);
             if (suffix == ".exe" || suffix == ".com" || suffix == ".bat" || suffix == ".cmd") mode = mode | 0x49;
         }
-        if (tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
+        if (!follow && tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
         seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
         info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: seconds * 1000000000};
         windowsHandleIdentity(&info, handle);
         return Result<FileInfo>.value(info);
     }
 
-    // windowsIdentify sets info's identity from the file at the wide path in
-    // data (through a final symbolic link when follow is set), leaving it
-    // unidentified when the file cannot be opened.
-    func windowsIdentify(info *FileInfo, data *[]i8, follow bool) {
-        // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS (and OPEN_REPARSE_POINT)
-        handle, _ := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
-        if (handle == -1 || handle == 0) return;
-        defer native.CloseHandle(handle -> (*void));
-        windowsHandleIdentity(info, handle);
-    }
-
-    // windowsHandleIdentity sets info's identity to the open file's volume
-    // serial number and file index.
+    // Identity is optional on filesystems without FileIdInfo. Never substitute
+    // the legacy 64-bit file index: it is not guaranteed unique on ReFS.
     func windowsHandleIdentity(info *FileInfo, handle int) {
-        query := windowsKernelSymbol("GetFileInformationByHandle");
+        query := windowsKernelSymbol("GetFileInformationByHandleEx");
         if (query == 0) return;
-        information: native.ByHandleFileInformation;
-        if ((windowsCall(query, handle, (&information) -> int, 0, 0) -> i32) == 0) return;
+        information: native.FileIdInfo;
+        if ((windowsCall(query, handle, 18, (&information) -> int, sizeof(information)) -> i32) == 0) return;
         info.device = information.VolumeSerialNumber -> int;
-        info.inode = ((information.IndexHigh -> int) << 32) | (information.IndexLow -> int);
+        low := 0 -> uint;
+        high := 0 -> uint;
+        for (i := 0; i < 8; i++) {
+            low |= (information.Id[i] -> uint) << ((i * 8) -> uint);
+            high |= (information.Id[i + 8] -> uint) << ((i * 8) -> uint);
+        }
+        info.inode = low -> int;
+        info.inodeHigh = high -> int;
         info.identified = true;
     }
 
