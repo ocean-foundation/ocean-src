@@ -181,8 +181,8 @@ func Sqrt(z complex128) complex128 {
 // complex infinity otherwise. Real bases with real exponents, and powers of
 // 1, -1, i and -i with integer exponents, are exact where math.Pow is.
 func Pow(x complex128, y complex128) complex128 {
+    if (y == complex(0.0, 0.0)) return complex(1.0, 0.0);
     if (x == complex(0.0, 0.0)) {
-        if (y == complex(0.0, 0.0)) return complex(1.0, 0.0);
         if (real(y) > 0) return complex(0.0, 0.0);
         return Inf();
     }

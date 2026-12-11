@@ -53,8 +53,8 @@ func compareParsedDecimal(digits string, exponent int, midpoint string, scale in
     return 0;
 }
 
-// parseFloatDecimal returns the exact decimal digits and exponent of
-// mantissa * 2^exponent.
+// parseFloatDecimal returns the exact decimal digits and scale of
+// mantissa * 2^exponent, representing digits * 10^-scale.
 func parseFloatDecimal(mantissa uint, exponent int) (string, int) { return decimalDigits(mantissa -> varuint(128), exponent); }
 
 // Exact midpoint between adjacent positive binary64 encodings (also 0/minsubnormal

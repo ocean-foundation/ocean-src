@@ -20,7 +20,7 @@ their layout differs. After changing either, run
 `OCEAN_SRC="$PWD" ocean check --all-targets ./internal/native` from the
 repository root to type-check the declarations for every target; `layout_test.oc`
 pins sizes and offsets when `OCEAN_SRC="$PWD" ocean test ./internal/native` runs
-on each target host.
+on each native target host.
 
 `helpers.oc` converts strings (C strings and UTF-16 for Win32), reads errno and
 its message, and reads native structure fields.

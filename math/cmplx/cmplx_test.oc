@@ -140,6 +140,8 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!cmplx.IsInf(cmplx.Pow(nearCircle, complex(1e21, 0.0)))) t.Error("Pow preserves positive near-unit overflow");
     oneNan := cmplx.Pow(complex(1.0, 0.0), complex(math.NaN(), 0.0));
     if (oneNan != complex(1.0, 0.0)) t.Error("Pow(1, NaN) agrees with scalar math.Pow");
+    infZero := cmplx.Pow(complex(math.Inf(1), 1.0), complex(0.0, 0.0));
+    if (infZero != complex(1.0, 0.0)) t.Error("Pow(Inf+i, 0) is 1");
     infHalf := cmplx.Pow(complex(math.Inf(1), 0.0), complex(0.5, 0.0));
     if (!math.IsInf(real(infHalf), 1) || imag(infHalf) != 0) t.Error("Pow(+Inf, 0.5) is +Inf + 0i");
     tangent := cmplx.Tan(complex(1e308, 1000.0));
