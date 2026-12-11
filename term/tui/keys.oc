@@ -157,7 +157,7 @@ func modifiedKey(sequence string) (KeyMsg, bool) {
     return event, true;
 }
 // special returns the key name for an escape sequence without its ESC, or
-// an empty string.
+// "unknown" for an unrecognized sequence.
 func special(sequence string) string {
     switch (sequence) {
         case "[A": return "up";

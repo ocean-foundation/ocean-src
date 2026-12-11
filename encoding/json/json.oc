@@ -27,7 +27,9 @@ func quote(text string) string {
     return out + "\"";
 }
 // Marshal encodes value as compact JSON, or returns an error for an
-// unsupported type, a non-finite float, or nesting deeper than 128 levels.
+// unsupported type, a non-finite float, or a value deeper than depth 128.
+// The root is depth zero; each array element or object field adds one.
+// An empty container at depth 128 succeeds because it has no child values.
 func Marshal(value any) Result<string> { return encode(value, 0); }
 
 // Marshaler is implemented by types that encode themselves. Marshal calls

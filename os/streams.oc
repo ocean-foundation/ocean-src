@@ -369,8 +369,8 @@ func (file File) PollRead() Result<int> {
     return Result<int>.value(result > 0 ? 4096 : 0);
 }
 
-// pipeAvailable returns how many bytes a Windows pipe can provide without
-// blocking, at most 4096.
+// pipeAvailable returns a suggested read size capped at 4096, or zero if
+// not ready. A value of 1 can also signal EOF readiness on a broken pipe.
 func pipeAvailable(handle int) Result<int> {
     result := -1;
     asm x86_64/windows {
@@ -590,8 +590,8 @@ func consoleMode(handle int) Result<int> {
     return Result<int>.value(result);
 }
 
-// consoleAvailable returns how many bytes a Windows console can provide
-// without blocking, or 0 when the next read would wait.
+// consoleAvailable returns a suggested read size when the Windows console
+// is ready, or zero when the next read would wait; it is not a byte count.
 func consoleAvailable(handle int) Result<int> {
     mode := consoleMode(handle);
     if (mode == Result<int>.error) return mode;

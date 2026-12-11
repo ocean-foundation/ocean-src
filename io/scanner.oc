@@ -84,7 +84,8 @@ func (scanner *Scanner) scanUntil(delimiter i8, spaces bool) Result<string> {
     return Result<string>.value(result -> string);
 }
 
-// Scan returns the next whitespace-delimited word.
+// Scan returns bytes before the next ASCII whitespace byte, consuming it.
+// The result can be empty; leading whitespace is not skipped.
 func (scanner *Scanner) Scan() Result<string> { forward panic return scanner.scanUntil(0->i8, true); }
 // Scanln returns the rest of the current line, without its newline.
 func (scanner *Scanner) Scanln() Result<string> { forward panic return scanner.scanUntil('\n', false); }
@@ -127,12 +128,14 @@ func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
         if (scanner.position < oldPosition) checked -= oldPosition;
     }
 }
-// HasNext reports whether Scan can return without waiting for input.
+// HasNext reports a complete whitespace-delimited segment or remaining EOF data.
+// It returns false at exhausted EOF.
 func (scanner *Scanner) HasNext() Result<bool> { forward panic return scanner.hasDelimiter(0->i8, true); }
-// HasNextln reports whether Scanln can return without waiting for input.
+// HasNextln reports a complete line or remaining EOF data.
+// It returns false at exhausted EOF.
 func (scanner *Scanner) HasNextln() Result<bool> { forward panic return scanner.hasDelimiter('\n', false); }
-// HasNextc reports whether Scanc(delimiter) can return without waiting for
-// input.
+// HasNextc reports a complete delimiter-terminated segment or remaining EOF
+// data. It returns false at exhausted EOF.
 func (scanner *Scanner) HasNextc(delimiter i8) Result<bool> { forward panic return scanner.hasDelimiter(delimiter, false); }
 
 stdinScanner: Scanner;
@@ -147,7 +150,8 @@ func stdinError() string {
     } else if (!stdinScanner.source.CanRead()) return "scanner source is closed";
     return "";
 }
-// Scan reads the next whitespace-delimited word from stdin.
+// Scan reads bytes before the next ASCII whitespace byte from stdin,
+// consuming it. The result can be empty; leading whitespace is not skipped.
 func Scan() Result<string> {
     error := stdinError();
     if (error != "") return Result<string>.error(error);

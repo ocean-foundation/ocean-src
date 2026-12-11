@@ -4,8 +4,9 @@ Private to the standard library; its API can change at any time.
 
 `native.oc` declares the C library and Win32 functions the standard library
 calls, as `export extern` declarations inside target blocks: each declaration
-exists only on the targets that provide the function, with its C parameter and
-result types. Other standard packages call them under their C names
+exists on the applicable targets, with its C parameter and result types.
+For JS/Wasm, declarations such as `read` and `write` are host imports: the
+host must supply them when the compiled module uses them. Other standard packages call them under their C names
 (`native.openat(...)`, `native.GetLastError()`) from matching target blocks.
 On x86-64 macOS, `asm("...")` labels bind the 64-bit inode symbols the SDK
 headers select (such as `stat$INODE64`), so structures use the 64-bit inode

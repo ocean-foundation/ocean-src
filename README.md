@@ -278,7 +278,8 @@ values print as `(re+imi)`, such as `(1.50-2.00i)`. `io.ParseFloat32`,
 with `ParseFloat`'s grammar, rounding once to the nearest value of their type
 (ties to even), and `io.FormatFloat32`, `FormatFloat16`, `FormatBFloat16`,
 `FormatFloat128` and `FormatFloat80` print the 9, 5, 4, 36 and 21 significant
-digits that round-trip every value of the type.
+digits that round-trip finite values and infinities. The `nan` spelling
+canonicalizes NaNs and does not preserve their payloads.
 
 ## Native threads and synchronization
 

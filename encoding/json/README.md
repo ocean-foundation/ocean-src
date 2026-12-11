@@ -13,8 +13,8 @@ age := object["Age"].(json.Number).Int64().unwrap();
 ```
 
 - `Marshal(value any) Result<string>` encodes null, booleans, strings, all integer
-  widths, finite floats of every width (`f128` and `f80` with all their
-  digits), structs (exported fields only), `map[string]any`,
+  widths, finite floats of every width (`f128` with all its digits, and `f80`
+  with all its digits on x86-64 only), structs (exported fields only), `map[string]any`,
   `mixed []any`, and dynamic `[]string`, `[]int`, `[]float`, and `[]bool`
   arrays. Object keys are sorted. Complex numbers have no JSON form and are
   errors.

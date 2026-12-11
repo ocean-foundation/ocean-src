@@ -36,8 +36,8 @@ func IsDone(id int) bool {
 }
 // Parks until a Wake arrives while parked. Earlier wakes are discarded.
 func Yield() { extern.ocean_threads_yield(); }
-// Wake resumes thread id if it is parked in Yield; otherwise it does
-// nothing.
+// Wake resumes a valid thread id if it is parked in Yield; otherwise it does
+// nothing. An invalid thread ID panics.
 func Wake(id int) {
     if (extern.ocean_threads_wake(id) < 0) panic "invalid thread ID";
 }
