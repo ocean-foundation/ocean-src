@@ -46,10 +46,11 @@ func ldexp(x float, exponent int) float {
 // expTimes returns t * e^a without forming e^a, which can overflow or
 // underflow while the product fits: e^a = m * 2^k with m in [1, 2).
 func expTimes(a float, t float) float {
+    // A zero factor stays zero even when e^a is infinite.
+    if (t == 0 && !math.IsNaN(a)) return t;
     if (math.Abs(a) <= 700 || math.IsNaN(a) || math.IsInf(a, 0)) return t * math.Exp(a);
     // Even the smallest nonzero binary64 factor overflows above this bound.
     // Bound the exponent before converting to int or entering ldexp's loop.
-    if (t == 0) return t;
     if (a > 1500) return math.Copysign(math.Inf(1), t);
     if (a < -1500) return math.Copysign(0.0, t);
     k := math.Floor(a / math.Ln2) -> int;
@@ -133,10 +134,17 @@ func Pow(x complex128, y complex128) complex128 {
         quarter := axis < 0 ? 2 : 0;
         if (!onReal) quarter += 1;
         turn := ((math.Mod(math.Mod(n, 4.0) * (quarter -> float), 4.0) + 4) -> int) % 4;
-        if (turn == 0) return complex(magnitude, 0.0);
-        if (turn == 1) return complex(0.0, magnitude);
-        if (turn == 2) return complex(-magnitude, 0.0);
-        return complex(0.0, -magnitude);
+        // Keep the branch-cut side: write x = |axis| * u * (1 + i*eta) for a
+        // unit u and an infinitesimal eta whose sign the zero component
+        // gives. Then x^n = |axis|^n * u^n * (1 + i*n*eta), and n*eta signs
+        // the result's zero component.
+        eta := math.Copysign(1.0, onReal ? imag(x) : real(x));
+        if ((axis < 0) != !onReal) eta = -eta;
+        side := n == 0 ? 1.0 : n * eta;
+        if (turn == 0) return complex(magnitude, math.Copysign(0.0, side));
+        if (turn == 1) return complex(math.Copysign(0.0, -side), magnitude);
+        if (turn == 2) return complex(-magnitude, math.Copysign(0.0, -side));
+        return complex(math.Copysign(0.0, side), -magnitude);
     }
     theta := Phase(x);
     // log|x|, scaled so it stays finite for any finite x.

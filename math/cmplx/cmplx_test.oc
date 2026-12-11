@@ -124,3 +124,34 @@ func TestUnbalancedComponents(t *testing.T) {
     tangent := cmplx.Tan(complex(1e308, 1000.0));
     if (tangent != complex(0.0, 1.0)) t.Error("Tan enormous real argument");
 }
+
+func TestInfiniteExponentZeroFactors(t *testing.T) {
+    inf := math.Inf(1);
+    s := cmplx.Sin(complex(0.0, inf));
+    if (real(s) != 0 || math.Signbit(real(s)) || imag(s) != inf) t.Error("Sin(i*Inf) is 0 + i*Inf");
+    ns := cmplx.Sin(complex(-0.0, inf));
+    if (real(ns) != 0 || !math.Signbit(real(ns))) t.Error("Sin(-0 + i*Inf) keeps -0");
+    c := cmplx.Cos(complex(0.0, inf));
+    if (real(c) != inf || imag(c) != 0) t.Error("Cos(i*Inf) is Inf + 0i");
+    if (!math.IsNaN(real(cmplx.Sin(complex(0.0, math.NaN()))))) t.Error("NaN still propagates");
+}
+
+func TestAxisPowerBranchSide(t *testing.T) {
+    check := func(x complex128, n float, re float, im float, negativeZero bool, name string) {
+        p := cmplx.Pow(x, complex(n, 0.0));
+        if (real(p) != re || imag(p) != im) { t.Error(name + ": value"); return; }
+        zero := re == 0 ? real(p) : imag(p);
+        if (math.Signbit(zero) != negativeZero) t.Error(name + ": signed zero");
+    };
+    check(complex(-1.0, -0.0), 1, -1, 0, true, "(-1-0i)^1");
+    check(complex(-1.0, 0.0), 1, -1, 0, false, "(-1+0i)^1");
+    check(complex(-1.0, -0.0), 2, 1, 0, false, "(-1-0i)^2");
+    check(complex(-1.0, -0.0), 3, -1, 0, true, "(-1-0i)^3");
+    check(complex(-2.0, -0.0), -1, -0.5, 0, false, "(-2-0i)^-1");
+    check(complex(2.0, 0.0), -1, 0.5, 0, true, "(2+0i)^-1");
+    check(complex(0.0, 2.0), 1, 0, 2, false, "(0+2i)^1");
+    check(complex(-0.0, 2.0), 1, 0, 2, true, "(-0+2i)^1");
+    check(complex(-0.0, -2.0), 2, -4, 0, false, "(-0-2i)^2");
+    check(complex(-3.0, -0.0), 0, 1, 0, false, "x^0");
+    if (cmplx.Log(cmplx.Pow(complex(-1.0, -0.0), complex(1.0, 0.0))) != cmplx.Log(complex(-1.0, -0.0))) t.Error("branch side of Log");
+}
