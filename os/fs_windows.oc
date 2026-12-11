@@ -68,7 +68,7 @@ target windows {
         modTime := 0;
         if (basic.LastWriteTime > 0) {
             seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
-            modTime = seconds * 1000000000;
+            if (seconds >= -9223372036 && seconds <= 9223372036) modTime = seconds * 1000000000;
         }
         info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: modTime};
         windowsHandleIdentity(&info, handle);

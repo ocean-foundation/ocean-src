@@ -169,7 +169,7 @@ func TestSameFile(t *testing.T) {
     if (os.OS() == "windows") return;
     hard := exec.Command("ln", dir + "/a", dir + "/hard");
     hard.Run().unwrap();
-    soft := exec.Command("ln", "-s", dir + "/a", dir + "/soft");
+    soft := exec.Command("ln", "-s", "a", dir + "/soft");
     soft.Run().unwrap();
     if (!os.SameFile(a, os.Stat(dir + "/hard").unwrap())) t.Error("a hard link is another file");
     if (!os.SameFile(a, os.Stat(dir + "/soft").unwrap())) t.Error("Stat through a symbolic link is another file");

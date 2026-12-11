@@ -115,6 +115,10 @@ func TestUnbalancedComponents(t *testing.T) {
     negative := cmplx.Sqrt(complex(-1e308, -1e-100));
     if (!close(real(negative), 5e-255) || !close(imag(negative), -1e154)) t.Error("Sqrt preserves small real component");
     tiny := math.Float64frombits(1);
+    sqrtTinyPos := cmplx.Sqrt(complex(2.25, 2 * tiny));
+    if (real(sqrtTinyPos) != 1.5 || imag(sqrtTinyPos) != tiny) t.Error("Sqrt avoids double rounding tiny imaginary part");
+    sqrtTinyNeg := cmplx.Sqrt(complex(-2.25, 2 * tiny));
+    if (real(sqrtTinyNeg) != tiny || imag(sqrtTinyNeg) != 1.5) t.Error("Sqrt avoids double rounding tiny real part");
     expected := math.Exp(1000 - 1075 * math.Ln2);
     s := cmplx.Sin(complex(tiny, 1000.0));
     c := cmplx.Cos(complex(tiny, 1000.0));

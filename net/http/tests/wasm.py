@@ -107,6 +107,14 @@ Object.assign(env,{
 });
 for(const item of imports)if(!(item.name in env))throw Error('unimplemented test runtime import '+item.name);
 instance=new WebAssembly.Instance(mod,{env});
+const scratch=instance.exports.memory.buffer.byteLength-16;
+const check=(name,got,want)=>{if(got!==want)throw Error(name+' expected '+want+', got '+got);};
+env.__ashlti3(scratch,1n,0n,64);
+check('__ashlti3 low',new DataView(instance.exports.memory.buffer).getBigUint64(scratch,true),0n);
+check('__ashlti3 high',new DataView(instance.exports.memory.buffer).getBigUint64(scratch+8,true),1n);
+env.__lshrti3(scratch,0n,1n,64);
+check('__lshrti3 low',new DataView(instance.exports.memory.buffer).getBigUint64(scratch,true),1n);
+check('__lshrti3 high',new DataView(instance.exports.memory.buffer).getBigUint64(scratch+8,true),0n);
 const status=instance.exports.main();
 if(status!==0)throw Error('HTTP Wasm smoke returned '+status);
 console.log('HTTP Wasm host transport, deadline, pre-cancel and missing-adapter behavior passed');

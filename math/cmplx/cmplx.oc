@@ -173,8 +173,8 @@ func Sqrt(z complex128) complex128 {
     y = ldexp(y, -shift);
     t := math.Sqrt(math.Hypot(x, y) / 2 + math.Abs(x) / 2);
     large := ldexp(t, shift / 2);
-    if (x >= 0) return complex(large, (originalY / large) / 2);
-    return complex((math.Abs(originalY) / large) / 2, math.Copysign(large, originalY));
+    if (x >= 0) return complex(large, originalY / (2 * large));
+    return complex(math.Abs(originalY) / (2 * large), math.Copysign(large, originalY));
 }
 
 // Pow returns x^y. Pow(0, y) is 1 for y == 0, 0 when real(y) > 0, and

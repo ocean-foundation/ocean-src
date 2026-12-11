@@ -652,14 +652,23 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
         if (lower.hasError()) return lower;
         upperDigits, upperExp := incrementDecimal(prefix, prefixExp);
         upper := parseExact(upperDigits, upperExp, layout, signBit);
-        if (!upper.hasError()) {
-            lowerVal := lower.unwrap();
+        magMask := lowMask(fractionBits + layout.exponentBits);
+        lowerVal := lower.unwrap();
+        lowerMag := lowerVal & magMask;
+        if (upper.hasError()) {
+            // If lower is the largest finite value and upper overflows, compare
+            // directly against the exact overflow midpoint.
+            maxFiniteMag := shl(((1 << layout.exponentBits) - 2) -> varuint(128), fractionBits) | lowMask(fractionBits);
+            if (lowerMag == maxFiniteMag) {
+                midDigits, midScale := decimalDigits(lowMask(layout.precision + 1), layout.bias() - layout.precision);
+                if (compareParsedDecimal(decimal.digits, decimal.exponent, midDigits, midScale) < 0) return lower;
+                return upper;
+            }
+        } else {
             upperVal := upper.unwrap();
             if (lowerVal == upperVal) return lower;
             // When the prefix bounds round to adjacent finite values, compare
             // the original decimal directly against their exact midpoint.
-            magMask := lowMask(fractionBits + layout.exponentBits);
-            lowerMag := lowerVal & magMask;
             upperMag := upperVal & magMask;
             if (!layout.explicitLead && upperMag == lowerMag + 1) {
                 expBits := (shr(lowerMag, fractionBits) & lowMask(layout.exponentBits)) -> int;
