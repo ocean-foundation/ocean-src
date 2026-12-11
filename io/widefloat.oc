@@ -638,7 +638,7 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     minExponent := 1 - bias;
     // The value lies in [10^magnitude, 10^(magnitude+1)); log10(2) < 0.30103.
     magnitude := len(decimal.digits) - 1 + decimal.exponent;
-    if (magnitude > (bias + 1) * 30103 / 100000 + 1) return Result<varuint(128)>.error("float out of range");
+    if (magnitude > (bias + 1) * 30103 / 100000) return Result<varuint(128)>.error("float out of range");
     if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 1) return Result<varuint(128)>.value(signBit);
 
     // When a long decimal prefix already decides rounding, compare its lower

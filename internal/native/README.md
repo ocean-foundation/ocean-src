@@ -16,10 +16,11 @@ layouts on every macOS target.
 
 It also declares the C structures those functions read and write (`StatBuf`,
 `Dirent`, `Timespec`, `Sigset`, and the Win32 structures), per target where
-their layout differs; `layout_test.oc` pins their sizes and offsets. Run
+their layout differs. After changing either, run
 `OCEAN_SRC="$PWD" ocean check --all-targets ./internal/native` from the
-repository root after changing either, so the declarations for every target are
-checked.
+repository root to type-check the declarations for every target; `layout_test.oc`
+pins sizes and offsets when `ocean test ./internal/native` runs on each target
+host.
 
 `helpers.oc` converts strings (C strings and UTF-16 for Win32), reads errno and
 its message, and reads native structure fields.

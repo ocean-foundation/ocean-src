@@ -133,6 +133,10 @@ func TestUnbalancedComponents(t *testing.T) {
     if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
     nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));
     if (!cmplx.IsInf(nearUnit)) t.Error("Pow near unit circle preserves radial overflow");
+    nearLog := cmplx.Log(complex(1.0, 1e-8));
+    if (!close(real(nearLog), 5e-17)) t.Error("Log near unit circle preserves small real part");
+    oneNan := cmplx.Pow(complex(1.0, 0.0), complex(math.NaN(), 0.0));
+    if (oneNan != complex(1.0, 0.0)) t.Error("Pow(1, NaN) agrees with scalar math.Pow");
     infHalf := cmplx.Pow(complex(math.Inf(1), 0.0), complex(0.5, 0.0));
     if (!math.IsInf(real(infHalf), 1) || imag(infHalf) != 0) t.Error("Pow(+Inf, 0.5) is +Inf + 0i");
     tangent := cmplx.Tan(complex(1e308, 1000.0));

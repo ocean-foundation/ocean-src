@@ -89,11 +89,36 @@ func scaledAbs(z complex128) (float, int) {
     return math.Hypot(ldexp(real(z), -shift), ldexp(imag(z), -shift)), shift;
 }
 
+// logMagnitude returns log|z|, preserving small real parts near the unit
+// circle via 0.5 * log1p(|z|^2 - 1), along with scaledAbs's magnitude, shift,
+// and whether z lies near the unit circle where Hypot rounding loses precision.
+func logMagnitude(z complex128) (float, float, int, bool) {
+    magnitude, shift := scaledAbs(z);
+    logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
+    nearUnit := false;
+    if (shift == 0 && math.IsFinite(real(z)) && math.IsFinite(imag(z))) {
+        u := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
+        v := math.Min(math.Abs(real(z)), math.Abs(imag(z)));
+        if (u >= 0.5 && u <= 1.5) {
+            delta := (u - 1.0) * (u + 1.0) + v * v;
+            if (math.Abs(delta) < 0.5) {
+                if (math.Abs(delta) < 1e-4) {
+                    logModulus = 0.5 * delta * (1.0 - delta * (0.5 - delta * (1.0 / 3.0 - delta * 0.25)));
+                } else {
+                    logModulus = 0.5 * math.Log(1.0 + delta);
+                }
+                if (delta != 0 && math.Abs(delta) < 1e-6) nearUnit = true;
+            }
+        }
+    }
+    return logModulus, magnitude, shift, nearUnit;
+}
+
 // Log returns the natural logarithm of z.
 func Log(z complex128) complex128 {
     if (IsInf(z)) return complex(math.Inf(1), Phase(z));
-    magnitude, shift := scaledAbs(z);
-    return complex(math.Log(magnitude) + (shift -> float) * math.Ln2, Phase(z));
+    logModulus, _, _, _ := logMagnitude(z);
+    return complex(logModulus, Phase(z));
 }
 
 // Log10 returns the base-10 logarithm of z.
@@ -137,6 +162,7 @@ func Pow(x complex128, y complex128) complex128 {
         return Inf();
     }
     n := real(y);
+    if (real(x) == 1.0 && imag(x) == 0.0 && imag(y) == 0.0 && math.IsNaN(n)) return complex(1.0, 0.0);
     if (imag(y) == 0 && math.Trunc(n) == n && (real(x) == 0 || imag(x) == 0)) {
         // An axis base: |x|^n times a unit power that n mod 4 selects, with
         // no phase product to overflow.
@@ -217,27 +243,7 @@ func Pow(x complex128, y complex128) complex128 {
         }
     }
     theta := Phase(x);
-    // log|x|, scaled so it stays finite for any finite x. Near the unit
-    // circle, compute 0.5 * log1p(|x|^2 - 1) so Hypot rounding to 1 does not
-    // erase a small radial exponent.
-    magnitude, shift := scaledAbs(x);
-    logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
-    nearUnit := false;
-    if (shift == 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
-        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
-        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
-        if (u >= 0.5 && u <= 1.5) {
-            delta := (u - 1.0) * (u + 1.0) + v * v;
-            if (math.Abs(delta) < 0.5) {
-                if (math.Abs(delta) < 1e-4) {
-                    logModulus = 0.5 * delta * (1.0 - delta * (0.5 - delta * (1.0 / 3.0 - delta * 0.25)));
-                } else {
-                    logModulus = 0.5 * math.Log(1.0 + delta);
-                }
-                if (delta != 0 && math.Abs(delta) < 1e-6) nearUnit = true;
-            }
-        }
-    }
+    logModulus, magnitude, shift, nearUnit := logMagnitude(x);
     // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
     // while their product is finite, so combine them as one exponent, and
     // apply it to the phase factors without forming the radius.

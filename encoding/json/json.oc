@@ -310,7 +310,9 @@ func Unmarshal(text string) Result<any> {
 // Valid reports whether text is exactly one well-formed JSON document.
 func Valid(text string) bool { return !Unmarshal(text).hasError(); }
 
-// encodeArray encodes items as a JSON array, one level deeper than depth.
+// encodeArray encodes items as a JSON array at depth, encoding each element one
+// level deeper (depth + 1) so an empty array succeeds at depth 128 while a
+// non-empty one hits the nesting limit.
 func encodeArray<T>(items array<T>, depth int) Result<string> {
     out := "[";
     for (i, item := range items) {
