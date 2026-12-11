@@ -146,6 +146,9 @@ func formatBits(bits varuint(128), layout floatLayout, decimals int) string {
     }
     binaryExponent := (exponent == 0 ? 1 : exponent) - layout.bias() - (layout.precision - 1);
     if (!layout.explicitLead && exponent != 0) mantissa |= shl(wideOne(), fractionBits);
+    // Below 2^-8 the magnitude is strictly less than half a cent. Avoid
+    // expanding thousands of decimal digits for two-place subnormal output.
+    if (decimals == 2 && wideBitLength(mantissa) + binaryExponent <= -8) return sign + "0.00";
     digits, scale := decimalDigits(mantissa, binaryExponent);
     return formatDecimal(sign, digits, scale, decimals, layout.digits);
 }
@@ -210,6 +213,7 @@ target x86_64 {
 // FormatFloat32, FormatFloat16, FormatBFloat16 and FormatFloat128 return
 // locale-independent text that parses back to the same value with the
 // matching Parse function; FormatFloat80 does so for f80 on x86-64.
+// Finite values and infinities round-trip; NaN payloads are canonicalized.
 func FormatFloat32(value f32) string { return formatBits(f32Bits(value), f32Layout(), -1); }
 func FormatFloat16(value f16) string { return formatBits(f16Bits(value), f16Layout(), -1); }
 func FormatBFloat16(value bf16) string { return formatBits(bf16Bits(value), bf16Layout(), -1); }
@@ -458,7 +462,7 @@ func (layout floatLayout) significantDigitLimit() int {
 }
 
 // parseBits parses text to the nearest value of the layout, ties to even, and
-// returns its raw bits. Finite values beyond the largest one are an error;
+// returns its raw bits. Finite input that rounds past the finite range is an error;
 // values below half the smallest subnormal become a signed zero.
 func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     scanned := scanDecimal(text);
@@ -545,7 +549,7 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
 
 // ParseFloat32, ParseFloat16, ParseBFloat16 and ParseFloat128 parse text with
 // ParseFloat's grammar, rounding once to the nearest value of their type,
-// ties to even. Finite values beyond the type's range are an error.
+// ties to even. Finite input that rounds past the finite range is an error.
 func ParseFloat32(text string) Result<f32> {
     bits := parseBits(text, f32Layout());
     if (bits.hasError()) return Result<f32>.error(bits.error());

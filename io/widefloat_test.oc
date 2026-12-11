@@ -191,3 +191,11 @@ func TestParseLongInput(t *testing.T) {
     halfZeros.append('1');
     if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c01) t.Error("f16 midpoint plus a distant digit");
 }
+
+func TestTinyTwoPlaceFormatting(t *testing.T) {
+    tiny := fromBits128(1);
+    if (io.Sprint(tiny) != "0.00" || io.Sprint(-tiny) != "-0.00") t.Error("tiny f128 signed zero");
+    if (io.Sprint(io.ParseFloat128("0.0049").unwrap()) != "0.00") t.Error("below half cent");
+    if (io.Sprint(io.ParseFloat128("0.0051").unwrap()) != "0.01") t.Error("above half cent");
+    if (bits128(io.ParseFloat128(io.FormatFloat128(tiny)).unwrap()) != 1) t.Error("significant digits preserve subnormal");
+}
