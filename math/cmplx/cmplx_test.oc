@@ -82,3 +82,25 @@ func TestExtremeArguments(t *testing.T) {
     if (tangent != complex(0.0, 1.0)) t.Error("Tan with a large imaginary part");
     if (!near(cmplx.Tan(complex(0.3, 25.0)), cmplx.Sin(complex(0.3, 25.0)) / cmplx.Cos(complex(0.3, 25.0)))) t.Error("Tan identity");
 }
+
+func TestLargeHyperbolicSigns(t *testing.T) {
+    for (_, x := range []float{-2.0, 2.0, 4.0}) {
+        for (_, y := range []float{-25.0, 25.0}) {
+            e := math.Exp(math.Abs(y));
+            c := (e + 1 / e) / 2;
+            s := (e - 1 / e) / 2 * math.Copysign(1.0, y);
+            z := complex(x, y);
+            if (!near(cmplx.Sin(z), complex(math.Sin(x) * c, math.Cos(x) * s))) t.Error("Sin quadrant");
+            if (!near(cmplx.Cos(z), complex(math.Cos(x) * c, -math.Sin(x) * s))) t.Error("Cos quadrant");
+        }
+    }
+}
+
+func TestEnormousExponents(t *testing.T) {
+    high := cmplx.Exp(complex(1e300, -1.0));
+    if (!math.IsInf(real(high), 1) || !math.IsInf(imag(high), -1)) t.Error("Exp overflow signs");
+    low := cmplx.Exp(complex(-1e300, -1.0));
+    if (real(low) != 0 || imag(low) != 0 || !math.Signbit(imag(low))) t.Error("Exp underflow signs");
+    s := cmplx.Sin(complex(0.0, 1e300));
+    if (real(s) != 0 || !math.IsInf(imag(s), 1)) t.Error("Sin enormous imaginary part");
+}
