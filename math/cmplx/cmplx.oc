@@ -94,6 +94,7 @@ func Log10(z complex128) complex128 {
 func Sqrt(z complex128) complex128 {
     x := real(z);
     y := imag(z);
+    originalY := y;
     if (y == 0) {
         if (x >= 0) return complex(math.Sqrt(x), y);
         return complex(0.0, math.Copysign(math.Sqrt(-x), y));
@@ -108,8 +109,9 @@ func Sqrt(z complex128) complex128 {
     x = ldexp(x, -shift);
     y = ldexp(y, -shift);
     t := math.Sqrt(math.Hypot(x, y) / 2 + math.Abs(x) / 2);
-    if (x >= 0) return complex(ldexp(t, shift / 2), ldexp(y / (2 * t), shift / 2));
-    return complex(ldexp(math.Abs(y) / (2 * t), shift / 2), ldexp(math.Copysign(t, y), shift / 2));
+    large := ldexp(t, shift / 2);
+    if (x >= 0) return complex(large, (originalY / large) / 2);
+    return complex((math.Abs(originalY) / large) / 2, math.Copysign(large, originalY));
 }
 
 // Pow returns x^y. Pow(0, y) is 1 for y == 0, 0 when real(y) > 0, and
@@ -154,6 +156,11 @@ func Pow(x complex128, y complex128) complex128 {
         if (r != 0 && !math.IsInf(r, 0)) return complex(r * math.Cos(angle), r * math.Sin(angle));
     }
     exponent := n * logModulus - imag(y) * theta;
+    if (!math.IsFinite(exponent) && math.IsFinite(n) && math.IsFinite(logModulus) && math.IsFinite(imag(y)) && math.IsFinite(theta)) {
+        // log|x| and phase are bounded for finite nonzero bases. Scale the
+        // exponent components before multiplication, then restore the scale.
+        exponent = ((n / 1024) * logModulus - (imag(y) / 1024) * theta) * 1024;
+    }
     return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
 }
 
@@ -193,7 +200,7 @@ func Sin(z complex128) complex128 {
     if (math.Abs(y) > 20) {
         // cosh(y) and |sinh(y)| are e^|y|/2 to double precision here; apply
         // the trigonometric factors before the exponential can overflow.
-        return complex(expTimes(math.Abs(y), math.Sin(x) / 2), expTimes(math.Abs(y), math.Cos(x) / 2) * math.Copysign(1.0, y));
+        return complex(expTimes(math.Abs(y) - math.Ln2, math.Sin(x)), expTimes(math.Abs(y) - math.Ln2, math.Cos(x)) * math.Copysign(1.0, y));
     }
     c, s := coshSinh(y);
     return complex(math.Sin(x) * c, math.Cos(x) * s);
@@ -204,7 +211,7 @@ func Cos(z complex128) complex128 {
     x := real(z);
     y := imag(z);
     if (math.Abs(y) > 20) {
-        return complex(expTimes(math.Abs(y), math.Cos(x) / 2), -expTimes(math.Abs(y), math.Sin(x) / 2) * math.Copysign(1.0, y));
+        return complex(expTimes(math.Abs(y) - math.Ln2, math.Cos(x)), -expTimes(math.Abs(y) - math.Ln2, math.Sin(x)) * math.Copysign(1.0, y));
     }
     c, s := coshSinh(y);
     return complex(math.Cos(x) * c, -math.Sin(x) * s);
@@ -216,8 +223,9 @@ func Tan(z complex128) complex128 {
     if (math.Abs(y) <= 20) return Sin(z) / Cos(z);
     // tan z = (sin 2x + i sinh 2y) / (cos 2x + cosh 2y). Dividing through by
     // e^(2|y|)/2, with e = e^(-2|y|), keeps every term bounded.
-    x2 := 2 * real(z);
+    sine := math.Sin(real(z));
+    cosine := math.Cos(real(z));
     e := math.Exp(-2 * math.Abs(y));
-    denominator := 1 + e * e + 2 * math.Cos(x2) * e;
-    return complex(2 * math.Sin(x2) * e / denominator, math.Copysign((1 - e * e) / denominator, y));
+    denominator := 1 + e * e + 2 * (cosine * cosine - sine * sine) * e;
+    return complex(4 * sine * cosine * e / denominator, math.Copysign((1 - e * e) / denominator, y));
 }

@@ -108,3 +108,19 @@ func TestEnormousExponents(t *testing.T) {
     p := cmplx.Pow(complex(1e300, 0.0), complex(0.0, 1e308));
     if (!close(cmplx.Abs(p), 1.0)) t.Error("Pow overflowing imaginary phase");
 }
+
+func TestUnbalancedComponents(t *testing.T) {
+    positive := cmplx.Sqrt(complex(1e308, 1e-100));
+    if (!close(real(positive), 1e154) || !close(imag(positive), 5e-255)) t.Error("Sqrt preserves small imaginary component");
+    negative := cmplx.Sqrt(complex(-1e308, -1e-100));
+    if (!close(real(negative), 5e-255) || !close(imag(negative), -1e154)) t.Error("Sqrt preserves small real component");
+    tiny := math.Float64frombits(1);
+    expected := math.Exp(1000 - 1075 * math.Ln2);
+    s := cmplx.Sin(complex(tiny, 1000.0));
+    c := cmplx.Cos(complex(tiny, 1000.0));
+    if (!close(real(s), expected) || !close(imag(c), -expected)) t.Error("hyperbolic scale preserves subnormal trig factors");
+    p := cmplx.Pow(complex(-1e307, 1e-300), complex(3e305, 8e307));
+    if (real(p) != 0 || imag(p) != 0) t.Error("Pow radial exponent cancellation underflows");
+    tangent := cmplx.Tan(complex(1e308, 1000.0));
+    if (tangent != complex(0.0, 1.0)) t.Error("Tan enormous real argument");
+}
