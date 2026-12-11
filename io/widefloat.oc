@@ -674,14 +674,12 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
                 expBits := (shr(lowerMag, fractionBits) & lowMask(layout.exponentBits)) -> int;
                 mant := lowerMag & lowMask(fractionBits);
                 binExp := (expBits == 0 ? 1 : expBits) - layout.bias() - (layout.precision - 1);
-                if (binExp >= -1024 && binExp <= 1024) {
-                    if (expBits != 0) mant |= shl(wideOne(), fractionBits);
-                    midDigits, midScale := decimalDigits((mant << 1) | 1, binExp - 1);
-                    cmp := compareParsedDecimal(decimal.digits, decimal.exponent, midDigits, midScale);
-                    if (cmp < 0) return lower;
-                    if (cmp > 0) return upper;
-                    return (lowerMag & 1) == 0 ? lower : upper;
-                }
+                if (expBits != 0) mant |= shl(wideOne(), fractionBits);
+                midDigits, midScale := decimalDigits((mant << 1) | 1, binExp - 1);
+                cmp := compareParsedDecimal(decimal.digits, decimal.exponent, midDigits, midScale);
+                if (cmp < 0) return lower;
+                if (cmp > 0) return upper;
+                return (lowerMag & 1) == 0 ? lower : upper;
             }
         }
     }

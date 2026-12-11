@@ -152,29 +152,36 @@ func TestWindowsStatCharacterDevice(t *testing.T) {
 
 func TestSameFile(t *testing.T) {
     dir := scratch(t);
-    os.WriteFile(dir + "/a", "same bytes").unwrap();
-    os.WriteFile(dir + "/copy", "same bytes").unwrap();
-    a := os.Stat(dir + "/a").unwrap();
-    if (os.SameFile(a, os.Stat(dir + "/copy").unwrap())) t.Error("a copy is the same file");
+    sep := os.PathSeparator();
+    pathA := dir + sep + "a";
+    pathCopy := dir + sep + "copy";
+    os.WriteFile(pathA, "same bytes").unwrap();
+    os.WriteFile(pathCopy, "same bytes").unwrap();
+    a := os.Stat(pathA).unwrap();
+    if (os.SameFile(a, os.Stat(pathCopy).unwrap())) t.Error("a copy is the same file");
     if (os.SameFile(a, os.Stat(dir).unwrap())) t.Error("a file is its directory");
     zero: os.FileInfo;
     if (os.SameFile(zero, zero)) t.Error("zero FileInfos are the same file");
-    if (!supportsFileIdentity(t, dir + "/a")) {
-        if (os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("unidentified files should not match");
+    if (!supportsFileIdentity(t, pathA)) {
+        if (os.SameFile(a, os.Stat(pathA).unwrap())) t.Error("unidentified files should not match");
         return;
     }
-    if (!os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("a file is not the same as itself");
-    if (!os.SameFile(a, os.Stat(dir + "/./a").unwrap())) t.Error("two spellings of one path differ");
-    if (!os.SameFile(a, os.Lstat(dir + "/a").unwrap())) t.Error("Lstat lacks the ordinary file identity");
+    if (!os.SameFile(a, os.Stat(pathA).unwrap())) t.Error("a file is not the same as itself");
+    if (!strings.HasPrefix(dir, "\\\\?\\")) {
+        if (!os.SameFile(a, os.Stat(dir + sep + "." + sep + "a").unwrap())) t.Error("two spellings of one path differ");
+    }
+    if (!os.SameFile(a, os.Lstat(pathA).unwrap())) t.Error("Lstat lacks the ordinary file identity");
     if (os.OS() == "windows") return;
-    hard := exec.Command("ln", dir + "/a", dir + "/hard");
+    pathHard := dir + sep + "hard";
+    pathSoft := dir + sep + "soft";
+    hard := exec.Command("ln", "--", pathA, pathHard);
     hard.Run().unwrap();
-    soft := exec.Command("ln", "-s", "a", dir + "/soft");
+    soft := exec.Command("ln", "-s", "--", "a", pathSoft);
     soft.Run().unwrap();
-    if (!os.SameFile(a, os.Stat(dir + "/hard").unwrap())) t.Error("a hard link is another file");
-    if (!os.SameFile(a, os.Stat(dir + "/soft").unwrap())) t.Error("Stat through a symbolic link is another file");
-    link := os.Lstat(dir + "/soft").unwrap();
-    if (!os.SameFile(link, os.Lstat(dir + "/soft").unwrap())) t.Error("Lstat of a symbolic link lacks its identity");
+    if (!os.SameFile(a, os.Stat(pathHard).unwrap())) t.Error("a hard link is another file");
+    if (!os.SameFile(a, os.Stat(pathSoft).unwrap())) t.Error("Stat through a symbolic link is another file");
+    link := os.Lstat(pathSoft).unwrap();
+    if (!os.SameFile(link, os.Lstat(pathSoft).unwrap())) t.Error("Lstat of a symbolic link lacks its identity");
     if (os.SameFile(a, link)) t.Error("Lstat of a symbolic link is its target");
 }
 

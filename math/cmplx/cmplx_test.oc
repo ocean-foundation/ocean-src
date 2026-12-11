@@ -133,6 +133,12 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!math.IsInf(real(sq), 1) || !close(imag(sq), 2e208)) t.Error("Pow square preserves underflowing phase ratio");
     sqImag := cmplx.Pow(complex(1e-100, 1e308), complex(2.0, 0.0));
     if (!math.IsInf(real(sqImag), -1) || !close(imag(sqImag), 2e208)) t.Error("Pow imaginary-dominant square preserves underflowing phase ratio");
+    sqNearAxis := cmplx.Pow(complex(1e100, 1e200), complex(2.0, 0.0));
+    if (!math.IsInf(real(sqNearAxis), -1) || !close(imag(sqNearAxis), 2e300)) t.Error("Pow preserves near-imaginary-axis phase ratio");
+    sqUnitAxis := cmplx.Pow(complex(1e-100, 1.0), complex(2.0, 0.0));
+    if (!close(real(sqUnitAxis), -1.0) || !close(imag(sqUnitAxis), 2e-100)) t.Error("Pow preserves (1e-100+i)^2 imaginary part");
+    sqRealAxis := cmplx.Pow(complex(-1e200, 1e100), complex(2.0, 0.0));
+    if (!math.IsInf(real(sqRealAxis), 1) || !close(imag(sqRealAxis), -2e300)) t.Error("Pow preserves near-real-axis phase ratio");
     negThreeHalves := cmplx.Pow(complex(-1e308, 0.0), complex(1.5, 0.0));
     if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
     nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));

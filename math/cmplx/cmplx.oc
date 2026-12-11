@@ -219,14 +219,14 @@ func Pow(x complex128, y complex128) complex128 {
         return complex(0.0, turn == 1 ? magnitude : -magnitude);
     }
     if (imag(y) == 0 && real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && n != 0) {
-        // When one component is dwarfed by the other by more than 2^500,
-        // Phase(x) underflows the small ratio to 0. Carry the scaled ratio
-        // through radial scaling so half-power, square-power, and other real
-        // exponents keep the small output component.
+        // When one component is dwarfed by the other by more than 2^55,
+        // Phase(x) rounds onto the dominant axis (losing the small ratio near
+        // pi/2 or underflowing near 0). Carry the scaled ratio through radial
+        // scaling so real exponents keep the small output component.
         ma, ea := splitFloat(real(x));
         mb, eb := splitFloat(imag(x));
-        if (eb - ea < -500 || ea - eb < -500) {
-            smallImag := eb - ea < -500;
+        if (eb - ea < -55 || ea - eb < -55) {
+            smallImag := eb - ea < -55;
             mDelta := smallImag ? mb / ma : -ma / mb;
             eDelta := smallImag ? eb - ea : ea - eb;
             mn, en := splitFloat(n);

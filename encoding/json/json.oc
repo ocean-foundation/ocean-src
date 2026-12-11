@@ -307,7 +307,9 @@ func Unmarshal(text string) Result<any> {
     if (p.pos != len(text)) return Result<any>.error("json: trailing data");
     return r;
 }
-// Valid reports whether text is exactly one well-formed JSON document.
+// Valid reports whether text is exactly one well-formed JSON document within
+// the package's nesting-depth limit (an empty container at depth 128 succeeds;
+// deeper nesting returns false).
 func Valid(text string) bool { return !Unmarshal(text).hasError(); }
 
 // encodeArray encodes items as a JSON array at depth, encoding each element one
