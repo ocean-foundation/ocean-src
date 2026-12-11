@@ -143,7 +143,11 @@ func Pow(x complex128, y complex128) complex128 {
     // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
     // while their product is finite, so combine them as one exponent, and
     // apply it to the phase factors without forming the radius.
-    angle := reducedProduct(theta, n) + imag(y) * logModulus;
+    firstAngle := reducedProduct(theta, n);
+    secondAngle := reducedProduct(logModulus, imag(y));
+    angle := firstAngle + secondAngle;
+    if (math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
+        angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);
     if (imag(y) == 0 && shift == 0) {
         // math.Pow is more accurate than e^(n log|x|) when the radius fits.
         r := math.Pow(magnitude, n);
@@ -154,12 +158,20 @@ func Pow(x complex128, y complex128) complex128 {
 }
 
 // reducedProduct returns theta * n modulo 2*Pi when the product would
-// overflow; |theta| <= Pi, so halving n until it fits keeps it exact up to
-// the precision the product has anyway.
+// overflow. Reduce before restoring each power of two so neither phase
+// term in Pow needs an unrepresentable intermediate.
 func reducedProduct(theta float, n float) float {
     product := theta * n;
-    if (!math.IsInf(product, 0)) return product;
-    return math.Mod(math.Mod(theta * (n / 4), 2 * math.Pi) * 4, 2 * math.Pi);
+    if (!math.IsInf(product, 0) || !math.IsFinite(theta) || !math.IsFinite(n)) return product;
+    shifts := 0;
+    for (math.IsInf(product, 0)) {
+        n /= 2;
+        shifts++;
+        product = theta * n;
+    }
+    product = math.Mod(product, 2 * math.Pi);
+    for (; shifts > 0; shifts--) product = math.Mod(product * 2, 2 * math.Pi);
+    return product;
 }
 
 // coshSinh returns cosh(x) and sinh(x) for |x| <= 20, keeping sinh accurate

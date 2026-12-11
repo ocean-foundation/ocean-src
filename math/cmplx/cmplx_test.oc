@@ -103,4 +103,8 @@ func TestEnormousExponents(t *testing.T) {
     if (real(low) != 0 || imag(low) != 0 || !math.Signbit(imag(low))) t.Error("Exp underflow signs");
     s := cmplx.Sin(complex(0.0, 1e300));
     if (real(s) != 0 || !math.IsInf(imag(s), 1)) t.Error("Sin enormous imaginary part");
+    // A positive real base to a purely imaginary exponent has unit modulus,
+    // even when imag(y)*log(base) is too large for binary64.
+    p := cmplx.Pow(complex(1e300, 0.0), complex(0.0, 1e308));
+    if (!close(cmplx.Abs(p), 1.0)) t.Error("Pow overflowing imaginary phase");
 }
