@@ -149,8 +149,153 @@ func formatBits(bits varuint(128), layout floatLayout, decimals int) string {
     // Below 2^-8 the magnitude is strictly less than half a cent. Avoid
     // expanding thousands of decimal digits for two-place subnormal output.
     if (decimals == 2 && wideBitLength(mantissa) + binaryExponent <= -8) return sign + "0.00";
+    if (decimals == -1) {
+        rounded, decimalExponent, ok := approxSignificant(mantissa, binaryExponent, layout.digits);
+        if (ok) return formatSignificant(sign, rounded, decimalExponent, layout.digits);
+    }
     digits, scale := decimalDigits(mantissa, binaryExponent);
     return formatDecimal(sign, digits, scale, decimals, layout.digits);
+}
+
+// 256-bit normalized binary float (little-endian 32-bit limbs, bit 255 set)
+// for bounded-precision significant-digit conversion. Falls back to exact
+// decimalDigits whenever a value is near a rounding boundary.
+struct approxFloat { limbs [8]u64; exp int; }
+
+func approxFromWide(value varuint(128), exp int) approxFloat {
+    length := wideBitLength(value);
+    shifted := shl(value, 128 - length);
+    high := (shifted >> 64) -> u64;
+    low := shifted -> u64;
+    return approxFloat{
+        [8]u64{0, 0, 0, 0, low & 4294967295, low >> 32, high & 4294967295, high >> 32},
+        exp - (256 - length),
+    };
+}
+
+func approxMul(a approxFloat, b approxFloat) approxFloat {
+    p := [16]u64{};
+    for (i := 0; i < 8; i++) {
+        carry := 0 -> u64;
+        for (j := 0; j < 8; j++) {
+            sum := p[i + j] + a.limbs[i] * b.limbs[j] + carry;
+            p[i + j] = sum & 4294967295;
+            carry = sum >> 32;
+        }
+        p[i + 8] += carry;
+    }
+    out := [8]u64{};
+    if (p[15] >= 2147483648) {
+        for (i := 0; i < 8; i++) out[i] = p[i + 8];
+        return approxFloat{out, a.exp + b.exp + 256};
+    }
+    for (i := 0; i < 8; i++) out[i] = ((p[i + 8] << 1) & 4294967295) | (p[i + 7] >> 31);
+    return approxFloat{out, a.exp + b.exp + 255};
+}
+
+func approxPow5(power int) approxFloat {
+    result := approxFromWide(1 -> varuint(128), 0);
+    base := approxFromWide(5 -> varuint(128), 0);
+    for (; power > 0; power >>= 1) {
+        if ((power & 1) != 0) result = approxMul(result, base);
+        if (power > 1) base = approxMul(base, base);
+    }
+    return result;
+}
+
+func approxPow5Neg(power int) approxFloat {
+    result := approxFromWide(1 -> varuint(128), 0);
+    // floor(2^258 / 5) * 2^-258 = 0.2 to 256 bits.
+    c := 3435973836 -> u64; // 0xcccccccc
+    base := approxFloat{[8]u64{c, c, c, c, c, c, c, c}, -258};
+    for (; power > 0; power >>= 1) {
+        if ((power & 1) != 0) result = approxMul(result, base);
+        if (power > 1) base = approxMul(base, base);
+    }
+    return result;
+}
+
+func approxScale10(mantissa varuint(128), binaryExponent int, power10 int) approxFloat {
+    v := approxFromWide(mantissa, binaryExponent + power10);
+    if (power10 > 0) return approxMul(v, approxPow5(power10));
+    if (power10 < 0) return approxMul(v, approxPow5Neg(-power10));
+    return v;
+}
+
+func approxBits64(limbs [8]u64, bitPos int) u64 {
+    word := bitPos / 32;
+    shift := (bitPos % 32) -> u64;
+    w0 := word >= 0 && word < 8 ? limbs[word] : 0 -> u64;
+    w1 := word + 1 >= 0 && word + 1 < 8 ? limbs[word + 1] : 0 -> u64;
+    w2 := word + 2 >= 0 && word + 2 < 8 ? limbs[word + 2] : 0 -> u64;
+    if (shift == 0) return w0 | (w1 << 32);
+    return (w0 >> shift) | (w1 << (32 - shift)) | (w2 << (64 - shift));
+}
+
+func approxSignificant(mantissa varuint(128), binaryExponent int, significantDigits int) (string, int, bool) {
+    pow10Low := 1 -> varuint(128);
+    for (i := 1; i < significantDigits; i++) pow10Low = pow10Low * (10 -> varuint(128));
+    pow10High := pow10Low * (10 -> varuint(128));
+    bitPos := wideBitLength(mantissa) - 1 + binaryExponent;
+    decimalExponent := (bitPos * 30103) / 100000;
+    if (bitPos < 0 && (bitPos * 30103) % 100000 != 0) decimalExponent--;
+    v := approxScale10(mantissa, binaryExponent, significantDigits - 1 - decimalExponent);
+    for (tries := 0; tries < 2; tries++) {
+        if (v.exp > -128) {
+            decimalExponent++;
+            v = approxScale10(mantissa, binaryExponent, significantDigits - 1 - decimalExponent);
+            continue;
+        }
+        if (v.exp < -256) {
+            decimalExponent--;
+            v = approxScale10(mantissa, binaryExponent, significantDigits - 1 - decimalExponent);
+            continue;
+        }
+        fbits := -v.exp;
+        q := joinHalves(approxBits64(v.limbs, fbits + 64), approxBits64(v.limbs, fbits));
+        if (q >= pow10High) {
+            decimalExponent++;
+            v = approxScale10(mantissa, binaryExponent, significantDigits - 1 - decimalExponent);
+            continue;
+        }
+        if (q < pow10Low) {
+            decimalExponent--;
+            v = approxScale10(mantissa, binaryExponent, significantDigits - 1 - decimalExponent);
+            continue;
+        }
+        break;
+    }
+    if (v.exp > -128 || v.exp < -256) return "", 0, false;
+    fbits := -v.exp;
+    q := joinHalves(approxBits64(v.limbs, fbits + 64), approxBits64(v.limbs, fbits));
+    if (q < pow10Low || q >= pow10High) return "", 0, false;
+    frac := approxBits64(v.limbs, fbits - 64);
+    margin := (1 -> u64) << 20;
+    half := (1 -> u64) << 63;
+    maxU64 := (0 -> u64) - 1;
+    if (frac < margin || frac > maxU64 - margin) return "", 0, false;
+    distHalf := frac >= half ? frac - half : half - frac;
+    if (distHalf <= margin) return "", 0, false;
+    if (frac > half) q = q + 1;
+    if (q == pow10High) {
+        q, _ = divideSmall(q, 10);
+        decimalExponent++;
+    }
+    limbs := []int{};
+    for (; q > 0;) {
+        quotient, remainder := divideSmall(q, 1000000000);
+        limbs.append(remainder -> int);
+        q = quotient;
+    }
+    bytes := []i8{};
+    for (i := len(limbs) - 1; i >= 0; i--) {
+        part := sprintInt(limbs[i]);
+        if (i < len(limbs) - 1) {
+            for (pad := len(part); pad < 9; pad++) bytes.append('0');
+        }
+        for (j := 0; j < len(part); j++) bytes.append(part[j]);
+    }
+    return bytes -> string, decimalExponent, true;
 }
 
 // formatDecimal prints sign digits * 10^-scale with fixed decimals, or with
@@ -176,6 +321,10 @@ func formatDecimal(sign string, digits string, scale int, decimals int, signific
         for (i := 0; i < significantDigits; i++) shorter += rounded[i];
         rounded = shorter;
     }
+    return formatSignificant(sign, rounded, decimalExponent, significantDigits);
+}
+
+func formatSignificant(sign string, rounded string, decimalExponent int, significantDigits int) string {
     significant := len(rounded);
     for (; significant > 1 && rounded[significant - 1] == 48; significant--) {}
     out := sign;
@@ -490,7 +639,7 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     // The value lies in [10^magnitude, 10^(magnitude+1)); log10(2) < 0.30103.
     magnitude := len(decimal.digits) - 1 + decimal.exponent;
     if (magnitude > (bias + 1) * 30103 / 100000 + 1) return Result<varuint(128)>.error("float out of range");
-    if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 2) return Result<varuint(128)>.value(signBit);
+    if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 1) return Result<varuint(128)>.value(signBit);
 
     // value = (quotient + a nonzero fraction if sticky) * 2^exponent, with
     // at least precision + 2 quotient bits unless the value is exact.

@@ -43,6 +43,17 @@ func ldexp(x float, exponent int) float {
     return x * math.Float64frombits(((exponent + 1023) -> uint) << 52);
 }
 
+// splitFloat returns m with |m| in [0.5, 1) and e such that v = m * 2^e, for
+// finite nonzero v.
+func splitFloat(v float) (float, int) {
+    shift := 0;
+    if (math.Abs(v) < 1e-300) { v = ldexp(v, 600); shift = -600; }
+    bits := math.Float64bits(v);
+    exp := (((bits >> 52) & 0x7ff) -> int) - 1022;
+    mantissa := math.Float64frombits((bits & 0x800fffffffffffff) | ((1022 -> uint) << 52));
+    return mantissa, exp + shift;
+}
+
 // expTimes returns t * e^a without forming e^a, which can overflow or
 // underflow while the product fits: e^a = m * 2^k with m in [1, 2).
 func expTimes(a float, t float) float {
@@ -146,6 +157,55 @@ func Pow(x complex128, y complex128) complex128 {
         if (turn == 1) return complex(math.Copysign(0.0, -side), magnitude);
         if (turn == 2) return complex(-magnitude, math.Copysign(0.0, -side));
         return complex(math.Copysign(0.0, side), -magnitude);
+    }
+    if (imag(y) == 0 && real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && n != 0) {
+        // When one component is dwarfed by the other by more than 2^500,
+        // Phase(x) underflows the small ratio to 0. Carry the scaled ratio
+        // through radial scaling so half-power, square-power, and other real
+        // exponents keep the small output component.
+        ma, ea := splitFloat(real(x));
+        mb, eb := splitFloat(imag(x));
+        if (eb - ea < -500 || ea - eb < -500) {
+            smallImag := eb - ea < -500;
+            mDelta := smallImag ? mb / ma : -ma / mb;
+            eDelta := smallImag ? eb - ea : ea - eb;
+            mn, en := splitFloat(n);
+            if (en + eDelta < -53) {
+                dominantLog := math.Log(math.Abs(smallImag ? ma : mb)) + ((smallImag ? ea : eb) -> float) * math.Ln2;
+                exponent := n * dominantLog;
+                c0, s0 := 1.0, 0.0;
+                if (smallImag) {
+                    if (real(x) < 0) {
+                        r := math.Mod(n, 2.0);
+                        if (r < 0) r += 2.0;
+                        if (r == 0) { c0 = 1.0; s0 = 0.0; }
+                        else if (r == 1.0) { c0 = -1.0; s0 = 0.0; }
+                        else if (r == 0.5) { c0 = 0.0; s0 = imag(x) > 0 ? 1.0 : -1.0; }
+                        else if (r == 1.5) { c0 = 0.0; s0 = imag(x) > 0 ? -1.0 : 1.0; }
+                        else {
+                            a0 := reducedProduct(math.Copysign(math.Pi, imag(x)), n);
+                            c0 = math.Cos(a0); s0 = math.Sin(a0);
+                        }
+                    }
+                } else {
+                    r := math.Mod(n, 4.0);
+                    if (r < 0) r += 4.0;
+                    sign := imag(x) > 0 ? 1.0 : -1.0;
+                    if (r == 0) { c0 = 1.0; s0 = 0.0; }
+                    else if (r == 1.0) { c0 = 0.0; s0 = sign; }
+                    else if (r == 2.0) { c0 = -1.0; s0 = 0.0; }
+                    else if (r == 3.0) { c0 = 0.0; s0 = -sign; }
+                    else {
+                        a0 := reducedProduct(math.Copysign(math.Pi / 2, imag(x)), n);
+                        c0 = math.Cos(a0); s0 = math.Sin(a0);
+                    }
+                }
+                deltaExp := exponent + ((eDelta + en) -> float) * math.Ln2;
+                re := c0 != 0 ? expTimes(exponent, c0) : expTimes(deltaExp, -s0 * mn * mDelta);
+                im := s0 != 0 ? expTimes(exponent, s0) : expTimes(deltaExp, c0 * mn * mDelta);
+                return complex(re, im);
+            }
+        }
     }
     theta := Phase(x);
     // log|x|, scaled so it stays finite for any finite x.

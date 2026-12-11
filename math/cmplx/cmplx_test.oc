@@ -121,6 +121,14 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!close(real(s), expected) || !close(imag(c), -expected)) t.Error("hyperbolic scale preserves subnormal trig factors");
     p := cmplx.Pow(complex(-1e307, 1e-300), complex(3e305, 8e307));
     if (real(p) != 0 || imag(p) != 0) t.Error("Pow radial exponent cancellation underflows");
+    half := cmplx.Pow(complex(1e308, 1e-100), complex(0.5, 0.0));
+    if (!close(real(half), 1e154) || !close(imag(half), 5e-255)) t.Error("Pow half-power preserves underflowing phase ratio");
+    negHalf := cmplx.Pow(complex(-1e308, 1e-100), complex(0.5, 0.0));
+    if (!close(real(negHalf), 5e-255) || !close(imag(negHalf), 1e154)) t.Error("Pow negative half-power preserves underflowing phase ratio");
+    sq := cmplx.Pow(complex(1e308, 1e-100), complex(2.0, 0.0));
+    if (!math.IsInf(real(sq), 1) || !close(imag(sq), 2e208)) t.Error("Pow square preserves underflowing phase ratio");
+    sqImag := cmplx.Pow(complex(1e-100, 1e308), complex(2.0, 0.0));
+    if (!math.IsInf(real(sqImag), -1) || !close(imag(sqImag), 2e208)) t.Error("Pow imaginary-dominant square preserves underflowing phase ratio");
     tangent := cmplx.Tan(complex(1e308, 1000.0));
     if (tangent != complex(0.0, 1.0)) t.Error("Tan enormous real argument");
 }

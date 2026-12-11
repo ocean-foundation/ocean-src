@@ -115,19 +115,39 @@ target windows {
     extern i32 GetFileInformationByHandleEx(*void handle, i32 infoClass, *void info, u32 size);
 }
 
-func supportsFileIdentity(path string) bool {
+func supportsFileIdentity(t *testing.T, path string) bool {
     target windows {
         wide := native.Wide(path);
-        if (wide.hasError()) return false;
+        if (wide.hasError()) { t.Errorf("wide path: {}", wide.error()); return false; }
         bytes := wide.unwrap();
         // FILE_READ_ATTRIBUTES (0x80), FILE_SHARE_ALL (7), OPEN_EXISTING (3), BACKUP_SEMANTICS (0x02000000).
         handle := extern.CreateFileW(native.Address(&bytes) -> (buffer<u16>), 0x80, 7, 0 -> (*void), 3, 0x02000000, 0 -> (*void));
-        if ((handle -> int) == -1 || (handle -> int) == 0) return false;
+        if ((handle -> int) == -1 || (handle -> int) == 0) {
+            t.Errorf("CreateFileW probe failed with error {}", native.GetLastError());
+            return false;
+        }
         defer native.CloseHandle(handle);
         id: native.FileIdInfo;
-        return extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0;
+        if (extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0) return true;
+        code := native.GetLastError();
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87).
+        if (code == 1 || code == 50 || code == 87) return false;
+        t.Errorf("GetFileInformationByHandleEx(FileIdInfo) probe failed with error {}", code);
+        return false;
     }
     return true;
+}
+
+func TestWindowsStatCharacterDevice(t *testing.T) {
+    if (os.OS() != "windows") t.Skip("requires Windows");
+    nul := os.Stat("NUL").unwrap();
+    if ((nul.Mode & os.ModeType) != 0x2000 || nul.IsRegular() || nul.IsDir() || nul.IsSymlink())
+        t.Errorf("Stat(NUL) mode = {}", nul.Mode);
+    dir := scratch(t);
+    os.WriteFile(dir + "/ordinary", "x").unwrap();
+    ordinary := os.Stat(dir + "/ordinary").unwrap();
+    if (!ordinary.IsRegular() || (ordinary.Mode & os.ModeType) != os.ModeRegular)
+        t.Errorf("ordinary file mode = {}", ordinary.Mode);
 }
 
 func TestSameFile(t *testing.T) {
@@ -139,7 +159,7 @@ func TestSameFile(t *testing.T) {
     if (os.SameFile(a, os.Stat(dir).unwrap())) t.Error("a file is its directory");
     zero: os.FileInfo;
     if (os.SameFile(zero, zero)) t.Error("zero FileInfos are the same file");
-    if (!supportsFileIdentity(dir + "/a")) {
+    if (!supportsFileIdentity(t, dir + "/a")) {
         if (os.SameFile(a, os.Stat(dir + "/a").unwrap())) t.Error("unidentified files should not match");
         return;
     }

@@ -23,6 +23,12 @@ target windows {
         if (handle == -1 || handle == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
         defer native.CloseHandle(handle -> (*void));
 
+        // Character devices such as NUL reject file-metadata queries; report
+        // POSIX S_IFCHR (0x2000) with 0666 permissions like UCRT _wstat64.
+        if ((windowsCall(windowsKernelSymbol("GetFileType"), handle, 0, 0, 0) -> u32) == 2) { // FILE_TYPE_CHAR
+            return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: 0x2000 | 0x1b6});
+        }
+
         query := windowsKernelSymbol("GetFileInformationByHandleEx");
         basic: native.FileBasicInfo;
         ok := 0;
