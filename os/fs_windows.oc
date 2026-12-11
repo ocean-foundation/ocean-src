@@ -24,27 +24,31 @@ target windows {
         defer native.CloseHandle(handle -> (*void));
 
         query := windowsKernelSymbol("GetFileInformationByHandleEx");
-        tag: native.FileAttributeTagInfo;
-        ok := 0;
-        ok, code = windowsCallWithError(query, handle, 9, (&tag) -> int, sizeof(tag)); // FileAttributeTagInfo
-        if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
-
         basic: native.FileBasicInfo;
+        ok := 0;
         ok, code = windowsCallWithError(query, handle, 0, (&basic) -> int, sizeof(basic)); // FileBasicInfo
         if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
         standard: native.FileStandardInfo;
         ok, code = windowsCallWithError(query, handle, 1, (&standard) -> int, sizeof(standard)); // FileStandardInfo
         if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
 
-        mode := (tag.Attributes & 1) != 0 ? 0x124 : 0x1b6; // 0444 or 0666
+        attributes := basic.Attributes;
+        mode := (attributes & 1) != 0 ? 0x124 : 0x1b6; // 0444 or 0666
         name := lastElement(path);
         kind := ModeRegular;
-        if ((tag.Attributes & 16) != 0) { kind = ModeDir; mode = mode | 0x49; }
+        if ((attributes & 16) != 0) { kind = ModeDir; mode = mode | 0x49; }
         else if (len(name) >= 4) {
             suffix := strings.ToLower(name[len(name) - 4:]);
             if (suffix == ".exe" || suffix == ".com" || suffix == ".bat" || suffix == ".cmd") mode = mode | 0x49;
         }
-        if (!follow && tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
+        // Only reparse points have a tag; FAT rejects FileAttributeTagInfo
+        // for ordinary files, so ask only when Lstat needs it.
+        if (!follow && (attributes & 0x400) != 0) { // FILE_ATTRIBUTE_REPARSE_POINT
+            tag: native.FileAttributeTagInfo;
+            ok, code = windowsCallWithError(query, handle, 9, (&tag) -> int, sizeof(tag)); // FileAttributeTagInfo
+            if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
+            if (tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
+        }
         seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
         info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: seconds * 1000000000};
         windowsHandleIdentity(&info, handle);

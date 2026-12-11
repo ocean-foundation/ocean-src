@@ -128,7 +128,9 @@ func TestSameFile(t *testing.T) {
     soft.Run().unwrap();
     if (!os.SameFile(a, os.Stat(dir + "/hard").unwrap())) t.Error("a hard link is another file");
     if (!os.SameFile(a, os.Stat(dir + "/soft").unwrap())) t.Error("Stat through a symbolic link is another file");
-    if (os.SameFile(a, os.Lstat(dir + "/soft").unwrap())) t.Error("Lstat of a symbolic link is its target");
+    link := os.Lstat(dir + "/soft").unwrap();
+    if (!os.SameFile(link, os.Lstat(dir + "/soft").unwrap())) t.Error("Lstat of a symbolic link lacks its identity");
+    if (os.SameFile(a, link)) t.Error("Lstat of a symbolic link is its target");
 }
 
 func TestRemoveAllDirectoryBoundary(t *testing.T) {

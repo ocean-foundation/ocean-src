@@ -23,7 +23,10 @@ struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inod
 // SameFile reports whether a and b, from Stat or Lstat, describe the same
 // file: one reached by two paths, through a symbolic or hard link. It is
 // false when either has no identity (a zero FileInfo, WebAssembly, or a
-// Windows filesystem that does not support FileIdInfo).
+// Windows filesystem that does not support FileIdInfo). Identities are
+// compared, not lifetimes: once a file is deleted, the system may give its
+// identity to a new file, so a FileInfo recorded earlier does not prove that
+// a path still names the original file.
 func SameFile(a FileInfo, b FileInfo) bool {
     return a.identified && b.identified && a.device == b.device && a.inode == b.inode && a.inodeHigh == b.inodeHigh;
 }
