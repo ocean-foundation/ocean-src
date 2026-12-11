@@ -82,15 +82,16 @@ struct Win32FindData {
     FileName buffer<u16, 260>; AlternateFileName buffer<u16, 14>;
 }
 
-// C library functions shared by several standard packages. The Windows C
-// runtime's read and write take an unsigned int count and return int. Wasm
-// modules import them from the host.
-target !windows {
+// C library functions shared by several standard packages. POSIX read and
+// write take a size_t count and return ssize_t. The Windows C runtime's take
+// an unsigned int count and return int, as do wasm32's, where size_t is 32
+// bits: the Ocean runtime defines write, and read is a host import.
+target linux, macos {
     type IOCount = uint;
     export extern int read(i32 fd, buffer<i8> buf, IOCount count);
     export extern int write(i32 fd, buffer<const i8> buf, IOCount count);
 }
-target windows {
+target windows, js {
     type IOCount = u32;
     export extern i32 read(i32 fd, buffer<i8> buf, IOCount count);
     export extern i32 write(i32 fd, buffer<const i8> buf, IOCount count);
