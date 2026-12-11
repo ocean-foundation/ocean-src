@@ -303,15 +303,16 @@ func approxSignificant(mantissa varuint(128), binaryExponent int, significantDig
 func formatDecimal(sign string, digits string, scale int, decimals int, significantDigits int) string {
     if (decimals >= 0) {
         rounded := roundDecimal(digits, scale - decimals);
-        result := "";
-        for (i := 0; i < decimals + 1 - len(rounded); i++) result += "0";
-        result += rounded;
-        out := sign;
-        for (i := 0; i < len(result); i++) {
-            if (decimals > 0 && i == len(result) - decimals) out += ".";
-            out += result[i];
+        pad := decimals + 1 - len(rounded);
+        result := rounded;
+        if (pad > 0) {
+            zeros := []i8{};
+            for (i := 0; i < pad; i++) zeros.append('0');
+            result = (zeros -> string) + rounded;
         }
-        return out;
+        if (decimals == 0) return sign + result;
+        split := len(result) - decimals;
+        return sign + result[:split] + "." + result[split:];
     }
     decimalExponent := len(digits) - scale - 1;
     rounded := roundDecimal(digits, len(digits) - significantDigits);
@@ -648,9 +649,10 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
         prefix := decimal.digits[:prefixLimit];
         prefixExp := decimal.exponent + (len(decimal.digits) - prefixLimit);
         lower := parseExact(prefix, prefixExp, layout, signBit);
+        if (lower.hasError()) return lower;
         upperDigits, upperExp := incrementDecimal(prefix, prefixExp);
         upper := parseExact(upperDigits, upperExp, layout, signBit);
-        if (!lower.hasError() && !upper.hasError() && lower.unwrap() == upper.unwrap()) return lower;
+        if (!upper.hasError() && lower.unwrap() == upper.unwrap()) return lower;
     }
     return parseExact(decimal.digits, decimal.exponent, layout, signBit);
 }

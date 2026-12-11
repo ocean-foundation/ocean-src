@@ -25,7 +25,8 @@ func TestPosixExterns(t *testing.T) {
         if (native.LastError() != "No such file or directory") t.Errorf("LastError = {}", native.LastError());
         if (native.getpid() <= 0) t.Error("getpid");
         buf := native.Zeroed(4096);
-        if ((native.getcwd(buf.data, 4096) -> int) == 0 || native.FromC(native.Address(&buf)) == "") t.Error("getcwd");
+        cwd := native.getcwd(buf.data, 4096);
+        if ((cwd -> int) != native.Address(&buf) || native.FromC(native.Address(&buf)) == "") t.Error("getcwd");
     }
 }
 

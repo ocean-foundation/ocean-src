@@ -135,6 +135,9 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!cmplx.IsInf(nearUnit)) t.Error("Pow near unit circle preserves radial overflow");
     nearLog := cmplx.Log(complex(1.0, 1e-8));
     if (!close(real(nearLog), 5e-17)) t.Error("Log near unit circle preserves small real part");
+    nearCircle := complex(0.516, 0.8565885826929985);
+    if (real(cmplx.Log(nearCircle)) <= 0) t.Error("Log preserves positive near-unit residual sign");
+    if (!cmplx.IsInf(cmplx.Pow(nearCircle, complex(1e21, 0.0)))) t.Error("Pow preserves positive near-unit overflow");
     oneNan := cmplx.Pow(complex(1.0, 0.0), complex(math.NaN(), 0.0));
     if (oneNan != complex(1.0, 0.0)) t.Error("Pow(1, NaN) agrees with scalar math.Pow");
     infHalf := cmplx.Pow(complex(math.Inf(1), 0.0), complex(0.5, 0.0));

@@ -89,9 +89,30 @@ func scaledAbs(z complex128) (float, int) {
     return math.Hypot(ldexp(real(z), -shift), ldexp(imag(z), -shift)), shift;
 }
 
+// twoSum returns s = a + b and the exact rounding error e so a + b == s + e.
+func twoSum(a float, b float) (float, float) {
+    s := a + b;
+    v := s - a;
+    return s, (a - (s - v)) + (b - v);
+}
+
+// twoProd returns p = a * b and the exact rounding error e so a * b == p + e
+// (Dekker/Veltkamp split, valid for bounded inputs such as |a|, |b| <= 1.5).
+func twoProd(a float, b float) (float, float) {
+    p := a * b;
+    ca := 134217729.0 * a;
+    aHi := ca - (ca - a);
+    aLo := a - aHi;
+    cb := 134217729.0 * b;
+    bHi := cb - (cb - b);
+    bLo := b - bHi;
+    return p, ((aHi * bHi - p) + aHi * bLo + aLo * bHi) + aLo * bLo;
+}
+
 // logMagnitude returns log|z|, preserving small real parts near the unit
-// circle via 0.5 * log1p(|z|^2 - 1), along with scaledAbs's magnitude, shift,
-// and whether z lies near the unit circle where Hypot rounding loses precision.
+// circle via compensated 0.5 * log1p(|z|^2 - 1), along with scaledAbs's
+// magnitude, shift, and whether z lies near the unit circle where Hypot
+// rounding loses precision.
 func logMagnitude(z complex128) (float, float, int, bool) {
     magnitude, shift := scaledAbs(z);
     logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
@@ -100,7 +121,11 @@ func logMagnitude(z complex128) (float, float, int, bool) {
         u := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
         v := math.Min(math.Abs(real(z)), math.Abs(imag(z)));
         if (u >= 0.5 && u <= 1.5) {
-            delta := (u - 1.0) * (u + 1.0) + v * v;
+            u2, u2e := twoProd(u, u);
+            v2, v2e := twoProd(v, v);
+            t0, e0 := twoSum(u2, -1.0);
+            t1, e1 := twoSum(t0, v2);
+            delta := t1 + (e0 + e1 + u2e + v2e);
             if (math.Abs(delta) < 0.5) {
                 if (math.Abs(delta) < 1e-4) {
                     logModulus = 0.5 * delta * (1.0 - delta * (0.5 - delta * (1.0 / 3.0 - delta * 0.25)));

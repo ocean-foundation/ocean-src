@@ -21,9 +21,10 @@ target windows {
         // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS; Lstat adds OPEN_REPARSE_POINT.
         handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
         if (handle == -1 || handle == 0) {
-            // Match UCRT _wstat64: when opening a UNC share root fails, report
-            // it as a directory if GetDriveTypeW identifies it as DRIVE_REMOTE.
-            if (windowsUNCShareRoot(path) && windowsIsRemoteDrive(path)) {
+            // Match UCRT _wstat64: when opening a UNC share root fails (for a
+            // reason other than access denial), report it as a directory if
+            // GetDriveTypeW identifies it as DRIVE_REMOTE.
+            if (code != 5 && windowsUNCShareRoot(path) && windowsIsRemoteDrive(path)) {
                 return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: ModeDir | 0x1ff});
             }
             return Result<FileInfo>.error(windowsFileError(operation, path, code));
