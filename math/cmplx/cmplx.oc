@@ -158,6 +158,15 @@ func Pow(x complex128, y complex128) complex128 {
         if (turn == 2) return complex(-magnitude, math.Copysign(0.0, -side));
         return complex(math.Copysign(0.0, side), -magnitude);
     }
+    if (imag(y) == 0 && imag(x) == 0 && math.IsFinite(n) && math.Trunc(n) != n && math.Trunc(2 * n) == 2 * n) {
+        // Exact half-integer powers on the real axis: avoid cosine residuals
+        // like cos(3*pi/2) * 1e462 overflowing to infinity.
+        magnitude := math.Pow(math.Abs(real(x)), n);
+        if (real(x) > 0) return complex(magnitude, math.Copysign(0.0, n * imag(x)));
+        turn := ((math.Mod(2 * n, 4.0) + 4) -> int) % 4;
+        if (math.Signbit(imag(x))) turn = (4 - turn) % 4;
+        return complex(0.0, turn == 1 ? magnitude : -magnitude);
+    }
     if (imag(y) == 0 && real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && n != 0) {
         // When one component is dwarfed by the other by more than 2^500,
         // Phase(x) underflows the small ratio to 0. Carry the scaled ratio
@@ -208,23 +217,41 @@ func Pow(x complex128, y complex128) complex128 {
         }
     }
     theta := Phase(x);
-    // log|x|, scaled so it stays finite for any finite x.
+    // log|x|, scaled so it stays finite for any finite x. Near the unit
+    // circle, compute 0.5 * log1p(|x|^2 - 1) so Hypot rounding to 1 does not
+    // erase a small radial exponent.
     magnitude, shift := scaledAbs(x);
     logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
+    nearUnit := false;
+    if (shift == 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
+        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
+        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
+        if (u >= 0.5 && u <= 1.5) {
+            delta := (u - 1.0) * (u + 1.0) + v * v;
+            if (math.Abs(delta) < 0.5) {
+                if (math.Abs(delta) < 1e-4) {
+                    logModulus = 0.5 * delta * (1.0 - delta * (0.5 - delta * (1.0 / 3.0 - delta * 0.25)));
+                } else {
+                    logModulus = 0.5 * math.Log(1.0 + delta);
+                }
+                if (delta != 0 && math.Abs(delta) < 1e-6) nearUnit = true;
+            }
+        }
+    }
     // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
     // while their product is finite, so combine them as one exponent, and
     // apply it to the phase factors without forming the radius.
     firstAngle := reducedProduct(theta, n);
-    secondAngle := reducedProduct(logModulus, imag(y));
+    secondAngle := imag(y) == 0 ? 0.0 : reducedProduct(logModulus, imag(y));
     angle := firstAngle + secondAngle;
     if (math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
         angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);
-    if (imag(y) == 0 && shift == 0) {
+    if (imag(y) == 0 && shift == 0 && !nearUnit) {
         // math.Pow is more accurate than e^(n log|x|) when the radius fits.
         r := math.Pow(magnitude, n);
         if (r != 0 && !math.IsInf(r, 0)) return complex(r * math.Cos(angle), r * math.Sin(angle));
     }
-    exponent := n * logModulus - imag(y) * theta;
+    exponent := imag(y) == 0 ? n * logModulus : n * logModulus - imag(y) * theta;
     if (!math.IsFinite(exponent) && math.IsFinite(n) && math.IsFinite(logModulus) && math.IsFinite(imag(y)) && math.IsFinite(theta)) {
         // log|x| and phase are bounded for finite nonzero bases. Scale the
         // exponent components before multiplication, then restore the scale.

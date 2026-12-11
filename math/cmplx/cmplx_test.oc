@@ -129,6 +129,12 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!math.IsInf(real(sq), 1) || !close(imag(sq), 2e208)) t.Error("Pow square preserves underflowing phase ratio");
     sqImag := cmplx.Pow(complex(1e-100, 1e308), complex(2.0, 0.0));
     if (!math.IsInf(real(sqImag), -1) || !close(imag(sqImag), 2e208)) t.Error("Pow imaginary-dominant square preserves underflowing phase ratio");
+    negThreeHalves := cmplx.Pow(complex(-1e308, 0.0), complex(1.5, 0.0));
+    if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
+    nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));
+    if (!cmplx.IsInf(nearUnit)) t.Error("Pow near unit circle preserves radial overflow");
+    infHalf := cmplx.Pow(complex(math.Inf(1), 0.0), complex(0.5, 0.0));
+    if (!math.IsInf(real(infHalf), 1) || imag(infHalf) != 0) t.Error("Pow(+Inf, 0.5) is +Inf + 0i");
     tangent := cmplx.Tan(complex(1e308, 1000.0));
     if (tangent != complex(0.0, 1.0)) t.Error("Tan enormous real argument");
 }

@@ -141,7 +141,7 @@ func supportsFileIdentity(t *testing.T, path string) bool {
 func TestWindowsStatCharacterDevice(t *testing.T) {
     if (os.OS() != "windows") t.Skip("requires Windows");
     nul := os.Stat("NUL").unwrap();
-    if ((nul.Mode & os.ModeType) != 0x2000 || nul.IsRegular() || nul.IsDir() || nul.IsSymlink())
+    if ((nul.Mode & os.ModeType) != 0x2000 || nul.Perm() != 0 || nul.IsRegular() || nul.IsDir() || nul.IsSymlink())
         t.Errorf("Stat(NUL) mode = {}", nul.Mode);
     dir := scratch(t);
     os.WriteFile(dir + "/ordinary", "x").unwrap();

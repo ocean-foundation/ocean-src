@@ -641,21 +641,51 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     if (magnitude > (bias + 1) * 30103 / 100000 + 1) return Result<varuint(128)>.error("float out of range");
     if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 1) return Result<varuint(128)>.value(signBit);
 
+    // When a long decimal prefix already decides rounding, compare its lower
+    // and upper bounds before building large integers for thousands of digits.
+    prefixLimit := layout.digits + 8;
+    if (len(decimal.digits) > prefixLimit) {
+        prefix := decimal.digits[:prefixLimit];
+        prefixExp := decimal.exponent + (len(decimal.digits) - prefixLimit);
+        lower := parseExact(prefix, prefixExp, layout, signBit);
+        upperDigits, upperExp := incrementDecimal(prefix, prefixExp);
+        upper := parseExact(upperDigits, upperExp, layout, signBit);
+        if (!lower.hasError() && !upper.hasError() && lower.unwrap() == upper.unwrap()) return lower;
+    }
+    return parseExact(decimal.digits, decimal.exponent, layout, signBit);
+}
+
+func incrementDecimal(digits string, exp int) (string, int) {
+    bytes := digits -> []i8;
+    for (i := len(bytes) - 1; i >= 0; i--) {
+        if (bytes[i] < '9') {
+            bytes[i] = (bytes[i] + 1) -> i8;
+            return bytes -> string, exp;
+        }
+        bytes[i] = '0';
+    }
+    return "1", exp + len(bytes);
+}
+
+func parseExact(digits string, decExp int, layout floatLayout, signBit varuint(128)) Result<varuint(128)> {
+    fractionBits := layout.fractionBits();
+    bias := layout.bias();
+    minExponent := 1 - bias;
     // value = (quotient + a nonzero fraction if sticky) * 2^exponent, with
     // at least precision + 2 quotient bits unless the value is exact.
-    number := bigFromDigits(decimal.digits);
+    number := bigFromDigits(digits);
     quotient := 0 -> varuint(128);
     sticky := false;
     exponent := 0;
-    if (decimal.exponent >= 0) {
-        bigMulPow10(&number, decimal.exponent);
+    if (decExp >= 0) {
+        bigMulPow10(&number, decExp);
         drop := bigBitLength(number) - (layout.precision + 2);
         if (drop < 0) drop = 0;
         quotient, sticky = bigTop(number, drop);
         exponent = drop;
     } else {
         divisor := []u64{1};
-        bigMulPow10(&divisor, -decimal.exponent);
+        bigMulPow10(&divisor, -decExp);
         // Scale so the quotient has precision + 3 or + 4 bits.
         shift := layout.precision + 3 + bigBitLength(divisor) - bigBitLength(number);
         if (shift >= 0) number = bigShiftLeft(number, shift);

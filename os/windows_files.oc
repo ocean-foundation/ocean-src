@@ -321,6 +321,19 @@ func windowsUNCShareRoot(path string) bool {
     return end == len(path);
 }
 
+// windowsIsRemoteDrive reports whether a UNC share root is identified as
+// DRIVE_REMOTE (4) by GetDriveTypeW.
+func windowsIsRemoteDrive(path string) bool {
+    root := path;
+    if (len(root) > 0 && !windowsPathSeparator(root[len(root) - 1])) root += "\\";
+    converted := windowsPath(root);
+    if (converted.hasError()) return false;
+    wide := converted.unwrap();
+    query := windowsKernelSymbol("GetDriveTypeW");
+    if (query == 0) return false;
+    return (windowsCall(query, wide.data -> int, 0, 0, 0) -> u32) == 4; // DRIVE_REMOTE
+}
+
 // windowsStatShareRoot reports whether a UNC share root exists and is a
 // directory.
 func windowsStatShareRoot(wide []i8) Result<WindowsPathInfo> {
@@ -329,7 +342,13 @@ func windowsStatShareRoot(wide []i8) Result<WindowsPathInfo> {
     if (query == 0 || close == 0) return Result<WindowsPathInfo>.error("Windows file information APIs are unavailable");
     // OPEN_EXISTING and FILE_FLAG_BACKUP_SEMANTICS let CreateFileW open a directory.
     handle := windowsCreateFile(wide.data,0,3,33554432);
-    if (handle == -1) return Result<WindowsPathInfo>.error("could not open Windows share root");
+    if (handle == -1) {
+        driveType := windowsKernelSymbol("GetDriveTypeW");
+        if (driveType != 0 && (windowsCall(driveType, wide.data -> int, 0, 0, 0) -> u32) == 4) { // DRIVE_REMOTE
+            return Result<WindowsPathInfo>.value(WindowsPathInfo{Exists:true,Directory:true});
+        }
+        return Result<WindowsPathInfo>.error("could not open Windows share root");
+    }
     defer windowsCall(close,handle,0,0,0);
     information: native.ByHandleFileInformation;
     if ((windowsCall(query,handle,(&information) -> int,0,0) -> u32) == 0) {

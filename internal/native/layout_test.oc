@@ -58,10 +58,13 @@ func TestWindowsLayouts(t *testing.T) {
     entry: native.FileFullDirInfo;
     if (offset(&entry.NameLength, &entry) != 60 || offset(&entry.Name, &entry) != 68)
         t.Error("FILE_FULL_DIR_INFO field offsets");
-    if (sizeof(native.UnicodeString) != 16) t.Error("UNICODE_STRING size");
-    if (sizeof(native.ObjectAttributes) != 48) t.Error("OBJECT_ATTRIBUTES size");
-    if (sizeof(native.IoStatusBlock) != 16) t.Error("IO_STATUS_BLOCK size");
-    if (sizeof(native.SecurityAttributes) != 24) t.Error("SECURITY_ATTRIBUTES size");
+    // Pointer-bearing Win64 structures are 64-bit layouts (pointers are 4 bytes on Wasm).
+    target !wasm {
+        if (sizeof(native.UnicodeString) != 16) t.Error("UNICODE_STRING size");
+        if (sizeof(native.ObjectAttributes) != 48) t.Error("OBJECT_ATTRIBUTES size");
+        if (sizeof(native.IoStatusBlock) != 16) t.Error("IO_STATUS_BLOCK size");
+        if (sizeof(native.SecurityAttributes) != 24) t.Error("SECURITY_ATTRIBUTES size");
+    }
     if (sizeof(native.GUID) != 16) t.Error("GUID size");
     identity: native.FileIdInfo;
     if (sizeof(native.FileIdInfo) != 24 || offset(&identity.Id, &identity) != 8) t.Error("FILE_ID_INFO layout");

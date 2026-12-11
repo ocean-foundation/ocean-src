@@ -20,14 +20,22 @@ target windows {
         // Read metadata and identity through one handle; Stat follows the final link.
         // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS; Lstat adds OPEN_REPARSE_POINT.
         handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
-        if (handle == -1 || handle == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
+        if (handle == -1 || handle == 0) {
+            // Match UCRT _wstat64: when opening a UNC share root fails, report
+            // it as a directory if GetDriveTypeW identifies it as DRIVE_REMOTE.
+            if (windowsUNCShareRoot(path) && windowsIsRemoteDrive(path)) {
+                return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: ModeDir | 0x1ff});
+            }
+            return Result<FileInfo>.error(windowsFileError(operation, path, code));
+        }
         defer native.CloseHandle(handle -> (*void));
 
-        // Character devices such as NUL reject file-metadata queries; report
-        // POSIX S_IFCHR (0x2000) with 0666 permissions like UCRT _wstat64.
-        if ((windowsCall(windowsKernelSymbol("GetFileType"), handle, 0, 0, 0) -> u32) == 2) { // FILE_TYPE_CHAR
-            return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: 0x2000 | 0x1b6});
-        }
+        // Character devices (NUL) and named pipes reject disk metadata queries;
+        // report POSIX S_IFCHR (0x2000) or S_IFIFO (0x1000) without permission
+        // bits or file ID, matching UCRT _wstat64.
+        fileType := windowsCall(windowsKernelSymbol("GetFileType"), handle, 0, 0, 0) -> u32;
+        if (fileType == 2) return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: 0x2000}); // FILE_TYPE_CHAR
+        if (fileType == 3) return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: 0x1000}); // FILE_TYPE_PIPE
 
         query := windowsKernelSymbol("GetFileInformationByHandleEx");
         basic: native.FileBasicInfo;
@@ -55,8 +63,12 @@ target windows {
             if ((ok -> i32) == 0) return Result<FileInfo>.error(windowsFileError(operation, path, code));
             if (tag.ReparseTag == 0xa000000c) kind = ModeSymlink; // IO_REPARSE_TAG_SYMLINK
         }
-        seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
-        info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: seconds * 1000000000};
+        modTime := 0;
+        if (basic.LastWriteTime > 0) {
+            seconds := (basic.LastWriteTime - 116444736000000000) / 10000000;
+            modTime = seconds * 1000000000;
+        }
+        info := FileInfo{Name: name, Size: standard.EndOfFile, Mode: mode | kind, ModTime: modTime};
         windowsHandleIdentity(&info, handle);
         return Result<FileInfo>.value(info);
     }
