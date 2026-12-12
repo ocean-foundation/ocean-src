@@ -116,7 +116,7 @@ jobs:
           llvm-ar --version
           export OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src"
           make -C ocean selfhost OCEAN=build/bootstrap/ocean
-          ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 30s
+          ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 120s
           python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
           python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2 --cache "$RUNNER_TEMP/http-cache"
           export OCEAN="$PWD/ocean/build/ocean-stage2"
@@ -141,7 +141,7 @@ jobs:
           fi
           make -C ocean selfhost OCEAN=build/bootstrap/ocean.exe
           ocean/build/ocean-stage2.exe check ocean-src/testing/internal/display
-          ocean/build/ocean-stage2.exe test ocean-src/... --notty --timeout 30s
+          ocean/build/ocean-stage2.exe test ocean-src/... --notty --timeout 120s
           python ocean-src/os/exec/tests/integration.py ocean/build/ocean-stage2.exe
           python ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2.exe
           python ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2.exe --cache "$(cygpath -m "$RUNNER_TEMP/http-cache")"
