@@ -1,0 +1,29 @@
+package second;
+
+import "os";
+import "sync";
+import "threads";
+
+group: sync.WaitGroup;
+counts: map[string]int;
+lock: sync.Mutex;
+
+extern func second_count(workers i32) i32 {
+    for (i := 0; i < workers -> int; i++) {
+        group.Add(1);
+        groupp := &group;
+        lockp := &lock;
+        countsp := &counts;
+        threads.Spawn(func() {
+            defer groupp.Done();
+            lockp.Lock();
+            defer lockp.Unlock();
+            n, _ := (*countsp)["seen"];
+            (*countsp)["seen"] = n + 1;
+        });
+    }
+    group.Wait();
+    total, _ := counts["seen"];
+    return total -> i32;
+}
+extern func second_argc() i32 { return len(os.Args()) -> i32; }

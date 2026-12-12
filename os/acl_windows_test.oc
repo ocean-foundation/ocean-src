@@ -1,0 +1,158 @@
+package os_test;
+
+import "internal/native";
+import "os";
+import "testing";
+
+target windows {
+    extern *void LoadLibraryExA(buffer<const i8> name, *void file, u32 flags);
+    extern i32 FreeLibrary(*void module);
+    extern *void GetProcAddress(*void module, buffer<const i8> name);
+
+    func win32Symbol(module *void, name string) int {
+        bytes := (name + "\0") -> []i8;
+        return extern.GetProcAddress(module, bytes.data) -> int;
+    }
+
+    func win32Call(address int, args [5]int) int {
+        if (address == 0) return 0;
+        data := args.data -> int;
+        result := 0;
+        asm x86_64/windows {
+            mov r10, ${address}
+            mov r11, ${data}
+            sub rsp, 48
+            mov rcx, [r11]
+            mov rdx, [r11 + 8]
+            mov r8, [r11 + 16]
+            mov r9, [r11 + 24]
+            mov rax, [r11 + 32]
+            mov [rsp + 32], rax
+            call r10
+            add rsp, 48
+            mov ${result}, rax
+        }
+        asm aarch64/windows {
+            ldr x16, ${address}
+            ldr x17, ${data}
+            sub sp, sp, #64
+            stp x9, x10, [sp]
+            stp x11, x12, [sp, #16]
+            stp x13, x14, [sp, #32]
+            stp x15, x30, [sp, #48]
+            ldp x0, x1, [x17]
+            ldp x2, x3, [x17, #16]
+            ldr x4, [x17, #32]
+            blr x16
+            ldp x9, x10, [sp]
+            ldp x11, x12, [sp, #16]
+            ldp x13, x14, [sp, #32]
+            ldp x15, x30, [sp, #48]
+            add sp, sp, #64
+            str x0, ${result}
+        }
+        return result;
+    }
+}
+
+func TestWindowsTemporaryACL(t *testing.T) {
+    target !windows {
+        t.Skip("Windows ACLs");
+        return;
+    }
+    target windows {
+        dir := os.MkdirTemp("ocean-os-acl-dir-").unwrap();
+        t.Cleanup(func() { os.RemoveAll(dir).unwrap(); });
+        file := os.CreateTemp("ocean-os-acl-file-").unwrap();
+        t.Cleanup(func() { os.Remove(file).unwrap(); });
+
+        dllName := "advapi32.dll\0" -> []i8;
+        advapi := extern.LoadLibraryExA(dllName.data, zero(*void), 2048); // LOAD_LIBRARY_SEARCH_SYSTEM32
+        if (advapi == zero(*void)) t.Fatal("could not load advapi32.dll");
+        defer extern.FreeLibrary(advapi);
+
+        token := 0;
+        // OpenProcessToken(GetCurrentProcess()=-1, TOKEN_QUERY=8, &token)
+        if ((win32Call(win32Symbol(advapi, "OpenProcessToken"), [5]int{-1, 8, (&token) -> int, 0, 0}) -> i32) == 0)
+            t.Fatal("OpenProcessToken failed");
+        defer native.CloseHandle(token -> (*void));
+
+        tokenData := native.Zeroed(128);
+        tokenSize: u32 = 0;
+        tokenBase := native.Address(&tokenData);
+        // GetTokenInformation(token, TokenUser=1, ...)
+        if ((win32Call(win32Symbol(advapi, "GetTokenInformation"), [5]int{token, 1, tokenBase, len(tokenData), (&tokenSize) -> int}) -> i32) == 0)
+            t.Fatal("GetTokenInformation failed");
+        userSid := (tokenBase -> (*native.TokenUser)).Sid -> int;
+
+        getSecurity := win32Symbol(advapi, "GetFileSecurityW");
+        getControl := win32Symbol(advapi, "GetSecurityDescriptorControl");
+        getOwner := win32Symbol(advapi, "GetSecurityDescriptorOwner");
+        getDacl := win32Symbol(advapi, "GetSecurityDescriptorDacl");
+        getAclInfo := win32Symbol(advapi, "GetAclInformation");
+        getAce := win32Symbol(advapi, "GetAce");
+        equalSid := win32Symbol(advapi, "EqualSid");
+
+        for (index, path := range []string{dir, file}) {
+            isDir := index == 0;
+            wide := native.Wide(path).unwrap();
+            sd := native.Zeroed(4096);
+            sdAddr := native.Address(&sd);
+            needed: u32 = 0;
+            // OWNER_SECURITY_INFORMATION (1) | DACL_SECURITY_INFORMATION (4) = 5.
+            if ((win32Call(getSecurity, [5]int{native.Address(&wide), 5, sdAddr, len(sd), (&needed) -> int}) -> i32) == 0)
+                t.Fatalf("GetFileSecurityW failed for {}", path);
+
+            control: u16 = 0;
+            revision: u32 = 0;
+            // SE_DACL_PRESENT (0x0004) | SE_DACL_PROTECTED (0x1000).
+            if ((win32Call(getControl, [5]int{sdAddr, (&control) -> int, (&revision) -> int, 0, 0}) -> i32) == 0 ||
+                (control & 0x1004) != 0x1004) {
+                t.Errorf("temporary path {} must have a protected DACL (control={})", path, control);
+                continue;
+            }
+
+            ownerSid := 0;
+            ownerDefaulted: i32 = 0;
+            if ((win32Call(getOwner, [5]int{sdAddr, (&ownerSid) -> int, (&ownerDefaulted) -> int, 0, 0}) -> i32) == 0 ||
+                ownerSid == 0 || (win32Call(equalSid, [5]int{ownerSid, userSid, 0, 0, 0}) -> i32) == 0) {
+                t.Errorf("temporary path {} must be owned by the current user", path);
+            }
+
+            daclPresent: i32 = 0;
+            dacl := 0;
+            daclDefaulted: i32 = 0;
+            if ((win32Call(getDacl, [5]int{sdAddr, (&daclPresent) -> int, (&dacl) -> int, (&daclDefaulted) -> int, 0}) -> i32) == 0 ||
+                daclPresent == 0 || dacl == 0) {
+                t.Errorf("temporary path {} is missing a DACL", path);
+                continue;
+            }
+
+            // ACL_SIZE_INFORMATION: { AceCount, AclBytesInUse, AclBytesFree } (3 x u32 = 12 bytes).
+            aclInfo := [3]u32{0, 0, 0};
+            if ((win32Call(getAclInfo, [5]int{dacl, (&aclInfo[0]) -> int, 12, 2, 0}) -> i32) == 0 || aclInfo[0] != 1) {
+                t.Errorf("temporary path {} must have exactly one ACE (got {})", path, aclInfo[0]);
+                continue;
+            }
+
+            aceAddr := 0;
+            if ((win32Call(getAce, [5]int{dacl, 0, (&aceAddr) -> int, 0, 0}) -> i32) == 0 || aceAddr == 0) {
+                t.Errorf("GetAce failed for {}", path);
+                continue;
+            }
+            // ACCESS_ALLOWED_ACE: Header { AceType u8, AceFlags u8, AceSize u16 }, Mask u32, SidStart.
+            aceType := *(aceAddr -> (*u8));
+            aceFlags := *((aceAddr + 1) -> (*u8));
+            aceMask := *((aceAddr + 4) -> (*u32));
+            aceSid := aceAddr + 8;
+            // ACCESS_ALLOWED_ACE_TYPE (0), FILE_ALL_ACCESS (0x001F01FF), INHERIT_ONLY_ACE (0x08) clear.
+            if (aceType != 0 || (aceFlags & 0x08) != 0 || aceMask != 0x001f01ff || (win32Call(equalSid, [5]int{aceSid, userSid, 0, 0, 0}) -> i32) == 0) {
+                t.Errorf("temporary path {} must grant FullControl only to the current user (type={}, flags={}, mask={})", path, aceType, aceFlags, aceMask);
+            }
+            // Directory ACE must carry OBJECT_INHERIT_ACE (1) | CONTAINER_INHERIT_ACE (2).
+            if (isDir && (aceFlags & 3) != 3) {
+                t.Errorf("temporary directory {} must inherit FullControl ACE (flags={})", path, aceFlags);
+            }
+        }
+    }
+}

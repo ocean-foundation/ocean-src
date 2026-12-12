@@ -1,0 +1,31 @@
+package first;
+
+import "os";
+import "sync";
+import "threads";
+
+// Each library carries a private copy of the runtime, threads and sync. Run
+// workers that share a mutex, and report the host's command line.
+lock: sync.Mutex;
+total: int;
+
+func work(workers int) int {
+    total = 0;
+    ids := make([]int);
+    for (i := 1; i <= workers; i++) {
+        n := i;
+        lockp := &lock;
+        totalp := &total;
+        ids.append(threads.Spawn(func() { lockp.Lock(); *totalp += n; lockp.Unlock(); }));
+    }
+    for (_, id := range ids) threads.Await(id);
+    return total;
+}
+
+extern func first_work(workers i32) i64 { return work(workers -> int); }
+extern func first_argc() i32 { return len(os.Args()) -> i32; }
+extern func first_arg_length(index i32) i32 {
+    args := os.Args();
+    if (index < 0 || (index -> int) >= len(args)) return -1;
+    return len(args[index -> int]) -> i32;
+}

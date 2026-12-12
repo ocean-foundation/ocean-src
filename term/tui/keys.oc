@@ -5,6 +5,7 @@ import "strings";
 
 struct keyDecoder { pending []i8; idle int; pasting bool; paste []i8; }
 
+// take removes and returns the first count pending bytes.
 func (decoder *keyDecoder) take(count int) string {
     text := decoder.pending[:count] -> string;
     decoder.pending = decoder.pending[count:];
@@ -71,6 +72,8 @@ func csiParameters(text string) ([]int, bool) {
 keypadKeys: []string = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "/", "*", "-", "+",
     "enter", "=", ",", "left", "right", "up", "down", "pgup", "pgdown", "home", "end", "insert", "delete"};
 
+// kittyKey returns the key name and text for a kitty keyboard protocol
+// code point.
 func kittyKey(code int) (string, string) {
     switch (code) {
         case 9: return "tab", "";
@@ -153,6 +156,8 @@ func modifiedKey(sequence string) (KeyMsg, bool) {
     event.Key = prefix + base;
     return event, true;
 }
+// special returns the key name for an escape sequence without its ESC, or
+// "unknown" for an unrecognized sequence.
 func special(sequence string) string {
     switch (sequence) {
         case "[A": return "up";

@@ -8,15 +8,31 @@ import "sort";
 // "os: mkdir /tmp/x: File exists".
 
 // Mode type bits, as in POSIX st_mode.
-ModeType := 61440;     // S_IFMT
-ModeDir := 16384;      // S_IFDIR
-ModeRegular := 32768;  // S_IFREG
-ModeSymlink := 40960;  // S_IFLNK
-ModePerm := 511;       // permission bits (0777)
+ModeType: const int = 61440;     // S_IFMT
+ModeDir: const int = 16384;      // S_IFDIR
+ModeRegular: const int = 32768;  // S_IFREG
+ModeSymlink: const int = 40960;  // S_IFLNK
+ModePerm: const int = 511;       // permission bits (0777)
 
 // FileInfo describes a file. ModTime is in nanoseconds since the Unix epoch
-// (whole seconds on Windows). Mode holds the type and permission bits.
-struct FileInfo { Name string; Size int; Mode int; ModTime int; }
+// (whole seconds on Windows, or 0 when metadata is unavailable such as for a
+// remote UNC share root that cannot be opened as a handle). Mode holds the type
+// and permission bits. The lowercase fields are the file's identity, for
+// SameFile only: a device and inode on Linux and macOS, a volume serial number
+// and 128-bit file ID on Windows.
+struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inode int; inodeHigh int; identified bool; }
+
+// SameFile reports whether a and b, from Stat or Lstat, describe the same
+// file: one reached by two paths, through a symbolic or hard link. It is
+// false when either has no identity (a zero FileInfo, WebAssembly, a Windows
+// remote/network handle detected via FileRemoteProtocolInfo, or a Windows
+// filesystem that does not support FileIdInfo). Identities are compared, not
+// lifetimes: once a file is deleted, the system may give its identity to a new
+// file, so a FileInfo recorded earlier does not prove that a path still names
+// the original file.
+func SameFile(a FileInfo, b FileInfo) bool {
+    return a.identified && b.identified && a.device == b.device && a.inode == b.inode && a.inodeHigh == b.inodeHigh;
+}
 
 // IsDir reports whether the file is a directory.
 func (info FileInfo) IsDir() bool { return (info.Mode & ModeType) == ModeDir; }
@@ -30,6 +46,8 @@ func (info FileInfo) IsSymlink() bool { return (info.Mode & ModeType) == ModeSym
 // Perm returns the permission bits, such as 0644 (420).
 func (info FileInfo) Perm() int { return info.Mode & ModePerm; }
 
+// lastElement returns the final element of path, ignoring trailing
+// separators.
 func lastElement(path string) string {
     end := len(path);
     for (end > 1 && (path[end - 1] == '/' || (nativeWindows() && path[end - 1] == '\\'))) end--;
@@ -46,49 +64,43 @@ func wideArgument(operation string, path string) Result<[]i8> {
     return converted;
 }
 
+// cArgument converts path to a C string, rejecting embedded NULs.
 func cArgument(operation string, path string) Result<[]i8> {
     if (native.HasNUL(path)) return Result<[]i8>.error("os: " + operation + " " + path + ": path contains NUL");
     return Result<[]i8>.value(native.CString(path));
 }
 
+// pathArgument converts path for the native API: UTF-16 on Windows, a C
+// string elsewhere.
 func pathArgument(operation string, path string) Result<[]i8> {
     if (path == "") return Result<[]i8>.error("os: " + operation + ": empty path");
     if (nativeWindows()) return wideArgument(operation, path);
     return cArgument(operation, path);
 }
 
+// statPath returns information about path, following a final symbolic
+// link when follow is set.
 func statPath(operation string, path string, follow bool) Result<FileInfo> {
     if (nativeWindows() && !follow && !windowsUNCShareRoot(path)) path = trimDirectorySeparators(path, true);
     argument := pathArgument(operation, path);
     if (argument.hasError()) return Result<FileInfo>.error(argument.error());
     data := argument.unwrap();
-    if (nativeWindows() && !follow) return windowsLstat(path, &data);
-    st := native.Zeroed(256);
-    base := native.Address(&st);
     info: FileInfo;
     info.Name = lastElement(path);
-    if (nativeWindows()) {
-        if (native.WinStat(native.Address(&data), base) != 0) {
-            detail := native.LastError();
-            return Result<FileInfo>.error(operationError(operation, path, detail));
-        }
-        info.Mode = native.ReadU16(base + 6);
-        info.Size = native.ReadI64(base + 24);
-        info.ModTime = native.ReadI64(base + 40) * 1000000000;
+    target windows {
+        return windowsStat(path, &data, follow);
+    }
+    target linux, macos {
+        st: native.StatBuf;
+        result := follow ? native.stat(data.data, &st) : native.lstat(data.data, &st);
+        if (result != 0) return Result<FileInfo>.error(nativeError(operation, path));
+        info.Mode = st.Mode -> int;
+        info.Size = st.Size;
+        info.ModTime = st.Mtime.Sec * 1000000000 + st.Mtime.Nsec;
+        info.device = st.Dev -> int; info.inode = st.Ino -> int; info.identified = true;
         return Result<FileInfo>.value(info);
     }
-    result := follow ? native.Stat(native.Address(&data), base) : native.Lstat(native.Address(&data), base);
-    if (result != 0) return Result<FileInfo>.error(nativeError(operation, path));
-    if (nativeMacOS()) {
-        info.Mode = native.ReadU16(base + 4);
-        info.Size = native.ReadI64(base + 96);
-        info.ModTime = native.ReadI64(base + 48) * 1000000000 + native.ReadI64(base + 56);
-    } else {
-        info.Mode = native.ReadU32(base + (Arch() == "x86_64" ? 24 : 16));
-        info.Size = native.ReadI64(base + 48);
-        info.ModTime = native.ReadI64(base + 88) * 1000000000 + native.ReadI64(base + 96);
-    }
-    return Result<FileInfo>.value(info);
+    return Result<FileInfo>.error(unsupported(operation));
 }
 
 // Stat describes the file at path, following symbolic links.
@@ -110,34 +122,36 @@ func IsDir(path string) bool {
 // by unsigned byte order. On Windows, names with unpaired UTF-16 surrogates
 // cause ListDir to return an error.
 func ListDir(path string) Result<[]string> {
-    if (nativeWindows()) return listWindowsDirectory(path);
+    target windows { return listWindowsDirectory(path); }
     argument := pathArgument("open", path);
     if (argument.hasError()) return Result<[]string>.error(argument.error());
     data := argument.unwrap();
-    directory := native.Opendir(native.Address(&data));
-    if (directory == 0 || directory == -1) return Result<[]string>.error(nativeError("open", path));
-    defer native.Closedir(directory);
-    return listPosixDirectory(directory, path);
+    target linux, macos {
+        directory := native.opendir(data.data);
+        if ((directory -> int) == 0) return Result<[]string>.error(nativeError("open", path));
+        defer native.closedir(directory);
+        return listPosixDirectory(directory, path);
+    }
+    return Result<[]string>.error(unsupported("open"));
 }
 
-func listPosixDirectory(directory int, path string) Result<[]string> {
-    names := make([]string);
-    offset := nativeMacOS() ? 21 : 19;
-    reader := native.ReaddirFunction();
-    if (reader == 0) return Result<[]string>.error(operationError("readdir", path, "native symbol unavailable"));
-    for (;;) {
-        native.SetErrno(0);
-        entry := native.Readdir(directory, reader);
-        if (entry == 0 || entry == -1) {
-            code := native.Errno();
-            if (entry == -1 || code != 0) return Result<[]string>.error(operationError("readdir", path, native.ErrorText(code)));
-            break;
+target linux, macos {
+    func listPosixDirectory(directory *void, path string) Result<[]string> {
+        names := make([]string);
+        for (;;) {
+            native.SetErrno(0);
+            entry := native.readdir(directory);
+            if ((entry -> int) == 0) {
+                code := native.Errno();
+                if (code != 0) return Result<[]string>.error(operationError("readdir", path, native.ErrorText(code)));
+                break;
+            }
+            name := native.FromC((&entry.Name) -> int);
+            if (name != "." && name != "..") names.append(name);
         }
-        name := native.FromC(entry + offset);
-        if (name != "." && name != "..") names.append(name);
+        sort.Strings(&names);
+        return Result<[]string>.value(names);
     }
-    sort.Strings(&names);
-    return Result<[]string>.value(names);
 }
 
 // Mkdir creates a directory with permissions 0777, less the umask. It fails
@@ -146,11 +160,14 @@ func Mkdir(path string) Result<bool> {
     argument := pathArgument("mkdir", path);
     if (argument.hasError()) return Result<bool>.error(argument.error());
     data := argument.unwrap();
-    ok := nativeWindows() ? native.WinCreateDirectory(native.Address(&data), 0) != 0 : native.Mkdir(native.Address(&data), 511) == 0;
+    ok := false;
+    target windows { ok = native.CreateDirectoryW(data.data -> (buffer<u16>), zero(*void)) != 0; }
+    target linux, macos { ok = native.mkdir(data.data, 511) == 0; }
     if (!ok) return Result<bool>.error(nativeError("mkdir", path));
     return Result<bool>.value(true);
 }
 
+// parentOf returns path without its final element.
 func parentOf(path string) string {
     end := len(path);
     for (end > 0 && (path[end - 1] == '/' || (nativeWindows() && path[end - 1] == '\\'))) end--;
@@ -182,23 +199,29 @@ func Remove(path string) Result<bool> {
     argument := pathArgument("remove", path);
     if (argument.hasError()) return Result<bool>.error(argument.error());
     data := argument.unwrap();
-    if (nativeWindows()) {
-        if (native.WinDeleteFile(native.Address(&data)) != 0) return Result<bool>.value(true);
+    target windows {
+        wide := data.data -> (buffer<u16>);
+        if (native.DeleteFileW(wide) != 0) return Result<bool>.value(true);
         failure := nativeError("remove", path);
         // Directories, including directory symbolic links, need RemoveDirectoryW.
-        attributes := native.WinGetFileAttributes(native.Address(&data));
+        attributes := native.GetFileAttributesW(wide);
         if (attributes == 4294967295 || (attributes & 16) == 0) return Result<bool>.error(failure);
-        if (native.WinRemoveDirectory(native.Address(&data)) != 0) return Result<bool>.value(true);
+        if (native.RemoveDirectoryW(wide) != 0) return Result<bool>.value(true);
         return Result<bool>.error(nativeError("remove", path));
     }
-    if (native.Unlink(native.Address(&data)) == 0) return Result<bool>.value(true);
-    failure := nativeError("remove", path);
-    if (native.Rmdir(native.Address(&data)) == 0) return Result<bool>.value(true);
-    // Report rmdir's reason when the path was a directory, unlink's otherwise.
-    if (native.Errno() == 20) return Result<bool>.error(failure); // ENOTDIR
-    return Result<bool>.error(nativeError("remove", path));
+    target linux, macos {
+        if (native.unlink(data.data) == 0) return Result<bool>.value(true);
+        failure := nativeError("remove", path);
+        if (native.rmdir(data.data) == 0) return Result<bool>.value(true);
+        // Report rmdir's reason when the path was a directory, unlink's otherwise.
+        if (native.Errno() == 20) return Result<bool>.error(failure); // ENOTDIR
+        return Result<bool>.error(nativeError("remove", path));
+    }
+    return Result<bool>.error(unsupported("remove"));
 }
 
+// trimDirectorySeparators removes trailing separators, keeping a root or
+// drive root intact.
 func trimDirectorySeparators(path string, windows bool) string {
     end := len(path);
     for (end > 1 && (path[end - 1] == '/' || (windows && path[end - 1] == '\\'))) {
@@ -208,6 +231,8 @@ func trimDirectorySeparators(path string, windows bool) string {
     return path[:end];
 }
 
+// isRemovalRootOrDot reports whether path is a root, "." or "..", which
+// RemoveAll refuses to delete.
 func isRemovalRootOrDot(path string, leaf string, windows bool) bool {
     return leaf == "" || leaf == "." || leaf == ".." || (windows && windowsRemoveRootOrDot(path, leaf));
 }
@@ -226,36 +251,54 @@ func RemoveAll(path string) Result<bool> {
     if (isRemovalRootOrDot(path, leaf, windows)) {
         return Result<bool>.error(operationError("remove", path, "cannot remove a root or dot directory"));
     }
-    if (windows) return removeAllWindows(path);
-    if (!nativeLinux() && !nativeMacOS()) return Result<bool>.error(unsupported("remove"));
-    if (native.HasNUL(path)) return Result<bool>.error(operationError("remove", path, "path contains NUL"));
-
-    // Resolve the parent once, then use single names relative to open directories.
-    parent := path[:len(path) - len(leaf)];
-    if (parent == "") parent = ".";
-    argument := native.CString(parent);
-    mac := nativeMacOS();
-    currentDirectory := mac ? -2 : -100; // AT_FDCWD
-    // O_SEARCH on macOS and O_PATH on Linux need only search permission.
-    directory := native.Openat(currentDirectory, native.Address(&argument), posixSearchDirectoryFlags());
-    if (directory < 0) {
-        code := native.Errno();
-        return posixRemoveStatus(path, code);
+    target windows { return removeAllWindows(path); }
+    target linux, macos {
+        if (native.HasNUL(path)) return Result<bool>.error(operationError("remove", path, "path contains NUL"));
+        // Resolve the parent once, then use single names relative to open directories.
+        parent := path[:len(path) - len(leaf)];
+        if (parent == "") parent = ".";
+        argument := native.CString(parent);
+        // O_SEARCH on macOS and O_PATH on Linux need only search permission.
+        directory := native.openat(atCurrentDirectory, argument.data, searchDirectoryFlags);
+        if (directory < 0) {
+            code := native.Errno();
+            return posixRemoveStatus(path, code);
+        }
+        defer func() { if (directory >= 0) native.close(directory); }();
+        return removeAllPosix(&directory, leaf, path);
     }
-    defer func() { if (directory >= 0) native.Close(directory); }();
-    return removeAllPosix(&directory, leaf, path);
+    return Result<bool>.error(unsupported("remove"));
 }
 
-func posixDirectoryFlags() int {
-    // O_RDONLY | O_DIRECTORY | O_CLOEXEC (ARM64 uses different Linux O_DIRECTORY).
-    if (nativeMacOS()) return 0x1100000;
-    return 0x80000 | (Arch() == "aarch64" ? 0x4000 : 0x10000);
+// open(2) and *at(2) constants.
+target linux {
+    atCurrentDirectory: const i32 = -100;        // AT_FDCWD
+    atRemoveDirectory: const i32 = 0x200;        // AT_REMOVEDIR
+    searchOnly: const i32 = 0x200000;            // O_PATH
+    loopError: const int = 40;                   // ELOOP
+}
+target x86_64/linux, riscv64/linux {
+    directoryFlags: const i32 = 0x90000;         // O_RDONLY | O_DIRECTORY | O_CLOEXEC
+    noFollow: const i32 = 0x20000;               // O_NOFOLLOW
+}
+target aarch64/linux {
+    directoryFlags: const i32 = 0x84000;
+    noFollow: const i32 = 0x8000;
+}
+target macos {
+    atCurrentDirectory: const i32 = -2;
+    atRemoveDirectory: const i32 = 0x80;
+    searchOnly: const i32 = 0x40000000;          // O_SEARCH
+    loopError: const int = 62;
+    directoryFlags: const i32 = 0x1100000;
+    noFollow: const i32 = 0x100;
+}
+target linux, macos {
+    searchDirectoryFlags: const i32 = directoryFlags | searchOnly;
 }
 
-func posixSearchDirectoryFlags() int {
-    return posixDirectoryFlags() | (nativeMacOS() ? 0x40000000 : 0x200000); // O_SEARCH or O_PATH
-}
-
+// posixRemoveStatus turns an errno from removing path into a result. A
+// missing path counts as success.
 func posixRemoveStatus(path string, code int) Result<bool> {
     if (code == 0 || code == 2) return Result<bool>.value(true); // ENOENT
     return Result<bool>.error(operationError("remove", path, native.ErrorText(code)));
@@ -263,108 +306,107 @@ func posixRemoveStatus(path string, code int) Result<bool> {
 
 struct directoryIdentity { device int; inode int; }
 
-func posixDirectoryIdentity(directory int, path string) Result<directoryIdentity> {
-    data := native.Zeroed(256);
-    base := native.Address(&data);
-    if (native.Fstat(directory, base) != 0) return Result<directoryIdentity>.error(nativeError("fstat", path));
-    device := nativeMacOS() ? native.ReadI32(base) : native.ReadI64(base);
-    return Result<directoryIdentity>.value(directoryIdentity{device, native.ReadI64(base + 8)});
-}
-
-// Check that the final name still refers to the opened directory. POSIX
-// unlinkat takes a name, so callers must exclude renames between this check
-// and removal when they need a stable target.
-func unlinkOpenedPosixDirectory(parent int, address int, directory int, flags int, path string) Result<bool> {
-    expected := posixDirectoryIdentity(directory, path);
-    if (expected.hasError()) return Result<bool>.error(expected.error());
-    candidate := native.Openat(parent, address, flags);
-    if (candidate < 0) {
-        code := native.Errno();
-        return posixRemoveStatus(path, code);
+target linux, macos {
+    func posixDirectoryIdentity(directory i32, path string) Result<directoryIdentity> {
+        st: native.StatBuf;
+        if (native.fstat(directory, &st) != 0) return Result<directoryIdentity>.error(nativeError("fstat", path));
+        return Result<directoryIdentity>.value(directoryIdentity{st.Dev -> int, st.Ino -> int});
     }
-    defer native.Close(candidate);
-    actual := posixDirectoryIdentity(candidate, path);
-    if (actual.hasError()) return Result<bool>.error(actual.error());
-    before := expected.unwrap();
-    after := actual.unwrap();
-    if (before.device != after.device || before.inode != after.inode)
-        return Result<bool>.error(operationError("remove", path, "directory changed during traversal"));
-    if (native.Unlinkat(parent, address, nativeMacOS() ? 0x80 : 0x200) == 0) return Result<bool>.value(true); // AT_REMOVEDIR
-    code := native.Errno();
-    return posixRemoveStatus(path, code);
-}
 
-func readPosixDirectory(directory int, path string) Result<[]string> {
-    dot := native.CString(".");
-    copy := native.Openat(directory, native.Address(&dot), posixDirectoryFlags());
-    if (copy < 0) return Result<[]string>.error(nativeError("opendir", path));
-    stream := native.Fdopendir(copy);
-    if (stream == 0 || stream == -1) {
-        failure := nativeError("opendir", path);
-        native.Close(copy);
-        return Result<[]string>.error(failure);
-    }
-    defer native.Closedir(stream);
-    return listPosixDirectory(stream, path);
-}
-
-func removeAllPosix(parent *int, name string, path string) Result<bool> {
-    argument := native.CString(name);
-    address := native.Address(&argument);
-    mac := nativeMacOS();
-    noFollow := mac ? 0x100 : (Arch() == "aarch64" ? 0x8000 : 0x20000);
-    directory := native.Openat(*parent, address, posixDirectoryFlags() | noFollow);
-    if (directory < 0) {
-        code := native.Errno();
-        if (code != 20 && code != (mac ? 62 : 40)) return posixRemoveStatus(path, code); // ENOTDIR, ELOOP
-        if (native.Unlinkat(*parent, address, 0) == 0) return Result<bool>.value(true);
-        code = native.Errno();
-        return posixRemoveStatus(path, code);
-    }
-    defer func() { if (directory >= 0) native.Close(directory); }();
-    names := readPosixDirectory(directory, path);
-    if (names.hasError()) return Result<bool>.error(names.error());
-    children := names.unwrap();
-    if (len(children) != 0) {
-        expected := posixDirectoryIdentity(*parent, path);
+    // Check that the final name still refers to the opened directory. POSIX
+    // unlinkat takes a name, so callers must exclude renames between this check
+    // and removal when they need a stable target.
+    func unlinkOpenedPosixDirectory(parent i32, name buffer<const i8>, directory i32, flags i32, path string) Result<bool> {
+        expected := posixDirectoryIdentity(directory, path);
         if (expected.hasError()) return Result<bool>.error(expected.error());
-        // Release this descriptor before descending. Recover it through the
-        // open child and verify its identity before using it for another lookup.
-        native.Close(*parent);
-        *parent = -1;
-        for (_, child := range children) {
-            removed := removeAllPosix(&directory, child, path + "/" + child);
-            if (removed.hasError()) return removed;
+        candidate := native.openat(parent, name, flags);
+        if (candidate < 0) {
+            code := native.Errno();
+            return posixRemoveStatus(path, code);
         }
-        up := native.CString("..");
-        reopened := native.Openat(directory, native.Address(&up), posixSearchDirectoryFlags());
-        if (reopened < 0) return Result<bool>.error(nativeError("open parent", path));
-        actual := posixDirectoryIdentity(reopened, path);
-        if (actual.hasError()) {
-            native.Close(reopened);
-            return Result<bool>.error(actual.error());
-        }
+        defer native.close(candidate);
+        actual := posixDirectoryIdentity(candidate, path);
+        if (actual.hasError()) return Result<bool>.error(actual.error());
         before := expected.unwrap();
         after := actual.unwrap();
-        if (before.device != after.device || before.inode != after.inode) {
-            native.Close(reopened);
+        if (before.device != after.device || before.inode != after.inode)
             return Result<bool>.error(operationError("remove", path, "directory changed during traversal"));
-        }
-        *parent = reopened;
+        if (native.unlinkat(parent, name, atRemoveDirectory) == 0) return Result<bool>.value(true);
+        code := native.Errno();
+        return posixRemoveStatus(path, code);
     }
-    return unlinkOpenedPosixDirectory(*parent, address, directory, posixDirectoryFlags() | noFollow, path);
+
+    func readPosixDirectory(directory i32, path string) Result<[]string> {
+        dot := native.CString(".");
+        copy := native.openat(directory, dot.data, directoryFlags);
+        if (copy < 0) return Result<[]string>.error(nativeError("opendir", path));
+        stream := native.fdopendir(copy);
+        if ((stream -> int) == 0) {
+            failure := nativeError("opendir", path);
+            native.close(copy);
+            return Result<[]string>.error(failure);
+        }
+        defer native.closedir(stream);
+        return listPosixDirectory(stream, path);
+    }
+
+    func removeAllPosix(parent *i32, name string, path string) Result<bool> {
+        argument := native.CString(name);
+        address := argument.data;
+        directory := native.openat(*parent, address, directoryFlags | noFollow);
+        if (directory < 0) {
+            code := native.Errno();
+            if (code != 20 && code != loopError) return posixRemoveStatus(path, code); // ENOTDIR, ELOOP
+            if (native.unlinkat(*parent, address, 0) == 0) return Result<bool>.value(true);
+            code = native.Errno();
+            return posixRemoveStatus(path, code);
+        }
+        defer func() { if (directory >= 0) native.close(directory); }();
+        names := readPosixDirectory(directory, path);
+        if (names.hasError()) return Result<bool>.error(names.error());
+        children := names.unwrap();
+        if (len(children) != 0) {
+            expected := posixDirectoryIdentity(*parent, path);
+            if (expected.hasError()) return Result<bool>.error(expected.error());
+            // Release this descriptor before descending. Recover it through the
+            // open child and verify its identity before using it for another lookup.
+            native.close(*parent);
+            *parent = -1;
+            for (_, child := range children) {
+                removed := removeAllPosix(&directory, child, path + "/" + child);
+                if (removed.hasError()) return removed;
+            }
+            up := native.CString("..");
+            reopened := native.openat(directory, up.data, searchDirectoryFlags);
+            if (reopened < 0) return Result<bool>.error(nativeError("open parent", path));
+            actual := posixDirectoryIdentity(reopened, path);
+            if (actual.hasError()) {
+                native.close(reopened);
+                return Result<bool>.error(actual.error());
+            }
+            before := expected.unwrap();
+            after := actual.unwrap();
+            if (before.device != after.device || before.inode != after.inode) {
+                native.close(reopened);
+                return Result<bool>.error(operationError("remove", path, "directory changed during traversal"));
+            }
+            *parent = reopened;
+        }
+        return unlinkOpenedPosixDirectory(*parent, address, directory, directoryFlags | noFollow, path);
+    }
 }
 
 // Rename moves from to to, replacing an existing file at to.
 func Rename(from string, to string) Result<bool> {
     source := pathArgument("rename", from);
     if (source.hasError()) return Result<bool>.error(source.error());
-    target := pathArgument("rename", to);
-    if (target.hasError()) return Result<bool>.error(target.error());
+    destination := pathArgument("rename", to);
+    if (destination.hasError()) return Result<bool>.error(destination.error());
     a := source.unwrap();
-    b := target.unwrap();
-    // MOVEFILE_REPLACE_EXISTING
-    ok := nativeWindows() ? native.WinMoveFileEx(native.Address(&a), native.Address(&b), 1) != 0 : native.Rename(native.Address(&a), native.Address(&b)) == 0;
+    b := destination.unwrap();
+    ok := false;
+    target windows { ok = native.MoveFileExW(a.data -> (buffer<u16>), b.data -> (buffer<u16>), 1) != 0; } // MOVEFILE_REPLACE_EXISTING
+    target linux, macos { ok = native.rename(a.data, b.data) == 0; }
     if (!ok) return Result<bool>.error(nativeError("rename", from + " to " + to));
     return Result<bool>.value(true);
 }
@@ -385,7 +427,7 @@ func StageRemoval(path string, stagingDir string) Result<string> {
     if (source.hasError()) return Result<string>.error(source.error());
     if (isRemovalRootOrDot(path, lastElement(path), windows))
         return Result<string>.error(operationError(operation, path, "cannot move a root or dot directory"));
-    if (!windows && !nativeLinux() && !nativeMacOS()) return Result<string>.error(unsupported(operation));
+    if (nativeWasm()) return Result<string>.error(unsupported(operation));
 
     parent := Realpath(stagingDir);
     if (parent.hasError()) return Result<string>.error(parent.error());
@@ -393,22 +435,23 @@ func StageRemoval(path string, stagingDir string) Result<string> {
     if (reserved.hasError()) return reserved;
     slot := reserved.unwrap();
     destination := joinNativePath(slot, "entry");
-    target := pathArgument(operation, destination);
+    moved := pathArgument(operation, destination);
     failure := "";
     missing := false;
-    if (target.hasError()) failure = target.error();
+    if (moved.hasError()) failure = moved.error();
     else {
         from := source.unwrap();
-        to := target.unwrap();
-        if (windows) {
+        to := moved.unwrap();
+        target windows {
             // With flags zero the move requires the same volume and an unused destination.
-            if (native.WinMoveFileEx(native.Address(&from), native.Address(&to), 0) != 0)
+            if (native.MoveFileExW(from.data -> (buffer<u16>), to.data -> (buffer<u16>), 0) != 0)
                 return Result<string>.value(slot);
-            code := native.WinGetLastError();
+            code := native.GetLastError();
             missing = code == 2 || code == 3; // FILE_NOT_FOUND, PATH_NOT_FOUND
-            failure = operationError(operation, path, windowsErrorText(code));
-        } else {
-            if (native.Rename(native.Address(&from), native.Address(&to)) == 0)
+            failure = operationError(operation, path, windowsErrorText(code -> int));
+        }
+        target linux, macos {
+            if (native.rename(from.data, to.data) == 0)
                 return Result<string>.value(slot);
             code := native.Errno();
             missing = code == 2; // ENOENT
@@ -428,27 +471,30 @@ func Chmod(path string, mode int) Result<bool> {
     argument := pathArgument("chmod", path);
     if (argument.hasError()) return Result<bool>.error(argument.error());
     data := argument.unwrap();
-    // _S_IREAD | _S_IWRITE on Windows.
-    ok := nativeWindows() ? native.WinChmod(native.Address(&data), (mode & 128) != 0 ? 384 : 256) == 0 : native.Chmod(native.Address(&data), mode & 4095) == 0;
+    ok := false;
+    target windows { ok = native._wchmod(data.data -> (buffer<u16>), (mode & 128) != 0 ? 384 : 256) == 0; } // _S_IREAD | _S_IWRITE
+    target linux { ok = native.chmod(data.data, (mode & 4095) -> u32) == 0; }
+    target macos { ok = native.chmod(data.data, (mode & 4095) -> u16) == 0; }
     if (!ok) return Result<bool>.error(nativeError("chmod", path));
     return Result<bool>.value(true);
 }
 
 // Getwd returns the current working directory.
 func Getwd() Result<string> {
-    if (nativeWindows()) {
+    target windows {
         buffer := native.Zeroed(65536);
-        n := native.WinGetCurrentDirectory(32768, native.Address(&buffer));
+        n := native.GetCurrentDirectoryW(32768, buffer.data -> (buffer<u16>)) -> int;
         if (n == 0 || n >= 32768) return Result<string>.error(nativeError("getwd", ""));
         return Result<string>.value(native.FromWide(native.Address(&buffer), n));
     }
-    if (nativeWasm()) return Result<string>.error(unsupported("getwd"));
-    for (size := 4096;; size *= 2) {
-        buffer := native.Zeroed(size);
-        pointer := native.Getcwd(native.Address(&buffer), size);
-        if (pointer != 0 && pointer != -1) return Result<string>.value(native.FromC(pointer));
-        code := native.Errno();
-        if (code != 34) return Result<string>.error(operationError("getwd", "", native.ErrorText(code))); // ERANGE
+    target linux, macos {
+        for (size := 4096;; size *= 2) {
+            buffer := native.Zeroed(size);
+            pointer := native.getcwd(buffer.data, size -> uint);
+            if ((pointer -> int) != 0) return Result<string>.value(native.FromC(pointer -> int));
+            code := native.Errno();
+            if (code != 34) return Result<string>.error(operationError("getwd", "", native.ErrorText(code))); // ERANGE
+        }
     }
     return Result<string>.error(unsupported("getwd"));
 }
@@ -458,7 +504,9 @@ func Chdir(path string) Result<bool> {
     argument := pathArgument("chdir", path);
     if (argument.hasError()) return Result<bool>.error(argument.error());
     data := argument.unwrap();
-    ok := nativeWindows() ? native.WinSetCurrentDirectory(native.Address(&data)) != 0 : native.Chdir(native.Address(&data)) == 0;
+    ok := false;
+    target windows { ok = native.SetCurrentDirectoryW(data.data -> (buffer<u16>)) != 0; }
+    target linux, macos { ok = native.chdir(data.data) == 0; }
     if (!ok) return Result<bool>.error(nativeError("chdir", path));
     return Result<bool>.value(true);
 }
@@ -470,37 +518,40 @@ func Realpath(path string) Result<string> {
     argument := pathArgument("realpath", path);
     if (argument.hasError()) return Result<string>.error(argument.error());
     data := argument.unwrap();
-    if (nativeWindows()) {
+    target windows {
         if (!Exists(path)) return Result<string>.error("os: realpath " + path + ": No such file or directory");
         buffer := native.Zeroed(65536);
-        pointer := native.WinFullPath(native.Address(&buffer), native.Address(&data), 32768);
-        if (pointer == 0 || pointer == -1) return Result<string>.error(nativeError("realpath", path));
-        return Result<string>.value(native.FromWide(pointer, -1));
+        pointer := native._wfullpath(buffer.data -> (buffer<u16>), data.data -> (buffer<u16>), 32768);
+        if ((pointer -> int) == 0) return Result<string>.error(nativeError("realpath", path));
+        return Result<string>.value(native.FromWide(pointer -> int, -1));
     }
-    buffer := native.Zeroed(4096);
-    pointer := native.Realpath(native.Address(&data), native.Address(&buffer));
-    if (pointer == 0 || pointer == -1) return Result<string>.error(nativeError("realpath", path));
-    return Result<string>.value(native.FromC(pointer));
+    target linux, macos {
+        buffer := native.Zeroed(4096);
+        pointer := native.realpath(data.data, buffer.data);
+        if ((pointer -> int) == 0) return Result<string>.error(nativeError("realpath", path));
+        return Result<string>.value(native.FromC(pointer -> int));
+    }
+    return Result<string>.error(unsupported("realpath"));
 }
 
 // Executable returns the absolute path of the running program.
 func Executable() Result<string> {
-    if (nativeWindows()) {
+    target windows {
         buffer := native.Zeroed(65536);
-        n := native.WinGetModuleFileName(0, native.Address(&buffer), 32768);
+        n := native.GetModuleFileNameW(zero(*void), buffer.data -> (buffer<u16>), 32768) -> int;
         if (n <= 0 || n >= 32768) return Result<string>.error(nativeError("executable", ""));
         return Result<string>.value(native.FromWide(native.Address(&buffer), n));
     }
-    if (nativeMacOS()) {
+    target macos {
         buffer := native.Zeroed(4096);
         size: u32 = 4096;
-        if (native.MacExecutablePath(native.Address(&buffer), (&size) -> int) != 0) return Result<string>.error("os: executable: path too long");
+        if (native._NSGetExecutablePath(buffer.data, &size) != 0) return Result<string>.error("os: executable: path too long");
         return Realpath(native.FromC(native.Address(&buffer)));
     }
-    if (nativeLinux()) {
+    target linux {
         link := native.CString("/proc/self/exe");
         buffer := native.Zeroed(4096);
-        n := native.Readlink(native.Address(&link), native.Address(&buffer), 4095);
+        n := native.readlink(link.data, buffer.data, 4095);
         if (n <= 0) return Result<string>.error(nativeError("executable", ""));
         return Result<string>.value(native.FromC(native.Address(&buffer)));
     }
@@ -510,9 +561,9 @@ func Executable() Result<string> {
 // TempDir returns the directory for temporary files: TMPDIR (or TEMP/TMP on
 // Windows) when set, otherwise /tmp or the Windows temporary directory.
 func TempDir() string {
-    if (nativeWindows()) {
+    target windows {
         buffer := native.Zeroed(65536);
-        n := native.WinGetTempPath(32768, native.Address(&buffer));
+        n := native.GetTempPathW(32768, buffer.data -> (buffer<u16>)) -> int;
         if (n > 0 && n < 32768) {
             path := native.FromWide(native.Address(&buffer), n);
             for (len(path) > 3 && (path[len(path) - 1] == '\\' || path[len(path) - 1] == '/')) path = path[:len(path) - 1];
@@ -528,6 +579,8 @@ func TempDir() string {
     return "/tmp";
 }
 
+// validPrefix reports whether prefix can begin a temporary name: it has no
+// separators or NUL bytes.
 func validPrefix(prefix string) bool {
     for (i := 0; i < len(prefix); i++) {
         if (prefix[i] == '/' || prefix[i] == '\\' || prefix[i] == 0 || (nativeWindows() && prefix[i] == ':')) return false;
@@ -535,18 +588,24 @@ func validPrefix(prefix string) bool {
     return true;
 }
 
+// joinNativePath joins directory and name with the native separator.
 func joinNativePath(directory string, name string) string {
     last := directory[len(directory) - 1];
     if (last == '/' || (nativeWindows() && last == '\\')) return directory + name;
     return directory + (nativeWindows() ? "\\" : "/") + name;
 }
 
+// mkdirTempIn creates a new directory in directory whose name starts with
+// prefix, and returns its path.
 func mkdirTempIn(directory string, prefix string, operation string) Result<string> {
-    if (nativeWindows()) return windowsCreateTemp(directory, prefix, true, operation);
-    template := native.CString(joinNativePath(directory, prefix + "XXXXXX"));
-    pointer := native.Mkdtemp(native.Address(&template));
-    if (pointer == 0 || pointer == -1) return Result<string>.error(nativeError(operation, directory));
-    return Result<string>.value(native.FromC(pointer));
+    target windows { return windowsCreateTemp(directory, prefix, true, operation); }
+    target linux, macos {
+        template := native.CString(joinNativePath(directory, prefix + "XXXXXX"));
+        pointer := native.mkdtemp(template.data);
+        if ((pointer -> int) == 0) return Result<string>.error(nativeError(operation, directory));
+        return Result<string>.value(native.FromC(pointer -> int));
+    }
+    return Result<string>.error(unsupported(operation));
 }
 
 // MkdirTemp creates a new directory with a unique name beginning with
@@ -562,13 +621,16 @@ func MkdirTemp(prefix string) Result<string> {
 // and returns its path. Open it with Open; the caller removes it.
 func CreateTemp(prefix string) Result<string> {
     if (!validPrefix(prefix)) return Result<string>.error("os: createtemp: invalid prefix");
-    if (nativeWindows()) return windowsCreateTemp(TempDir(), prefix, false, "createtemp");
-    directory := TempDir();
-    template := native.CString(directory + "/" + prefix + "XXXXXX");
-    fd := native.Mkstemp(native.Address(&template));
-    if (fd < 0) return Result<string>.error(nativeError("createtemp", directory));
-    native.Close(fd);
-    return Result<string>.value(native.FromC(native.Address(&template)));
+    target windows { return windowsCreateTemp(TempDir(), prefix, false, "createtemp"); }
+    target linux, macos {
+        directory := TempDir();
+        template := native.CString(directory + "/" + prefix + "XXXXXX");
+        fd := native.mkstemp(template.data);
+        if (fd < 0) return Result<string>.error(nativeError("createtemp", directory));
+        native.close(fd);
+        return Result<string>.value(native.FromC(native.Address(&template)));
+    }
+    return Result<string>.error(unsupported("createtemp"));
 }
 
 // ReadFile returns the whole contents of the file at path.

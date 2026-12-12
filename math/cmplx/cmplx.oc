@@ -1,0 +1,460 @@
+package cmplx;
+
+import "math";
+
+// Complex mathematics for complex128, built on the math package. Angles are
+// radians; branch cuts follow the principal values, with the cut of Log,
+// Sqrt and Pow along the negative real axis.
+
+// Abs returns |z|, without overflow for large parts.
+func Abs(z complex128) float { return math.Hypot(real(z), imag(z)); }
+
+// Phase returns the argument of z, in [-Pi, Pi].
+func Phase(z complex128) float { return math.Atan2(imag(z), real(z)); }
+
+// Polar returns the absolute value and phase of z.
+func Polar(z complex128) (float, float) { return Abs(z), Phase(z); }
+
+// Rect returns the complex number with absolute value r and phase theta.
+func Rect(r float, theta float) complex128 { return complex(r * math.Cos(theta), r * math.Sin(theta)); }
+
+// Conj returns the complex conjugate of z.
+func Conj(z complex128) complex128 { return complex(real(z), -imag(z)); }
+
+// Inf returns a complex infinity, complex(+Inf, +Inf).
+func Inf() complex128 { return complex(math.Inf(1), math.Inf(1)); }
+
+// NaN returns a complex not-a-number.
+func NaN() complex128 { return complex(math.NaN(), math.NaN()); }
+
+// IsInf reports whether either part of z is infinite.
+func IsInf(z complex128) bool { return math.IsInf(real(z), 0) || math.IsInf(imag(z), 0); }
+
+// IsNaN reports whether either part of z is NaN and neither is infinite.
+func IsNaN(z complex128) bool {
+    if (IsInf(z)) return false;
+    return math.IsNaN(real(z)) || math.IsNaN(imag(z));
+}
+
+// ldexp returns x * 2^exponent, scaling in steps so no factor overflows.
+func ldexp(x float, exponent int) float {
+    for (exponent > 1000) { x *= math.Float64frombits((2023 -> uint) << 52); exponent -= 1000; }
+    for (exponent < -1000) { x *= math.Float64frombits((23 -> uint) << 52); exponent += 1000; }
+    return x * math.Float64frombits(((exponent + 1023) -> uint) << 52);
+}
+
+// splitFloat returns m with |m| in [0.5, 1) and e such that v = m * 2^e, for
+// finite nonzero v.
+func splitFloat(v float) (float, int) {
+    shift := 0;
+    if (math.Abs(v) < 1e-300) { v = ldexp(v, 600); shift = -600; }
+    bits := math.Float64bits(v);
+    exp := (((bits >> 52) & 0x7ff) -> int) - 1022;
+    mantissa := math.Float64frombits((bits & 0x800fffffffffffff) | ((1022 -> uint) << 52));
+    return mantissa, exp + shift;
+}
+
+// expTimes returns t * e^a without forming e^a, which can overflow or
+// underflow while the product fits: e^a = m * 2^k with m in [1, 2).
+func expTimes(a float, t float) float {
+    if (math.IsNaN(t)) return t;
+    // A zero factor stays zero even when e^a is infinite.
+    if (t == 0 && !math.IsNaN(a)) return t;
+    if (math.Abs(a) <= 700 || math.IsNaN(a) || math.IsInf(a, 0)) return t * math.Exp(a);
+    // Even the smallest nonzero binary64 factor overflows above this bound.
+    // Bound the exponent before converting to int or entering ldexp's loop.
+    if (a > 1500) return math.Copysign(math.Inf(1), t);
+    if (a < -1500) return math.Copysign(0.0, t);
+    k := math.Floor(a / math.Ln2) -> int;
+    // Cody-Waite: k * ln2 in two parts keeps the reduced argument exact.
+    m := math.Exp((a - (k -> float) * 6.93147180369123816490e-01) - (k -> float) * 1.90821492927058770002e-10);
+    if (m < 1.0) { m *= 2.0; k--; }
+    if (k > 0) return ldexp(t, k) * m;
+    return ldexp(t * m, k);
+}
+
+// Exp returns e^z.
+func Exp(z complex128) complex128 {
+    if (imag(z) == 0) return complex(math.Exp(real(z)), imag(z));
+    return complex(expTimes(real(z), math.Cos(imag(z))), expTimes(real(z), math.Sin(imag(z))));
+}
+
+// scaledAbs returns |z| / 2^shift and shift, scaling very large or small
+// parts by exact powers of two so the magnitude neither overflows nor
+// loses bits as a subnormal.
+func scaledAbs(z complex128) (float, int) {
+    largest := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
+    shift := 0;
+    if (largest > 1e300) shift = 600;
+    else if (largest < 1e-300 && largest > 0) shift = -600;
+    return math.Hypot(ldexp(real(z), -shift), ldexp(imag(z), -shift)), shift;
+}
+
+// twoSum returns s = a + b and the exact rounding error e so a + b == s + e.
+func twoSum(a float, b float) (float, float) {
+    s := a + b;
+    v := s - a;
+    return s, (a - (s - v)) + (b - v);
+}
+
+// twoProd returns p = a * b and the exact rounding error e so a * b == p + e
+// (Dekker/Veltkamp split, valid for bounded inputs such as |a|, |b| <= 1.5).
+func twoProd(a float, b float) (float, float) {
+    p := a * b;
+    ca := 134217729.0 * a;
+    aHi := ca - (ca - a);
+    aLo := a - aHi;
+    cb := 134217729.0 * b;
+    bHi := cb - (cb - b);
+    bLo := b - bHi;
+    return p, ((aHi * bHi - p) + aHi * bLo + aLo * bHi) + aLo * bLo;
+}
+
+// logMagnitude returns log|z|, preserving small real parts near the unit
+// circle via compensated 0.5 * log1p(|z|^2 - 1), along with scaledAbs's
+// magnitude, shift, and whether z lies near the unit circle where Hypot
+// rounding loses precision.
+func logMagnitude(z complex128) (float, float, int, bool) {
+    magnitude, shift := scaledAbs(z);
+    logModulus := math.Log(magnitude) + (shift -> float) * math.Ln2;
+    nearUnit := false;
+    if (shift == 0 && math.IsFinite(real(z)) && math.IsFinite(imag(z))) {
+        u := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
+        v := math.Min(math.Abs(real(z)), math.Abs(imag(z)));
+        if (u == 1.0 && v > 0 && v < 1e-150) {
+            // Keep subnormal v^2 scaled so twoProd does not lose precision.
+            mv, ev := splitFloat(v);
+            logModulus = ldexp(0.5 * mv * mv, 2 * ev);
+            nearUnit = true;
+        } else if (u >= 0.5 && u <= 1.5) {
+            u2, u2e := twoProd(u, u);
+            v2, v2e := twoProd(v, v);
+            t0, e0 := twoSum(u2, -1.0);
+            t1, e1 := twoSum(t0, v2);
+            delta := t1 + (e0 + e1 + u2e + v2e);
+            if (math.Abs(delta) < 0.5) {
+                if (math.Abs(delta) < 1e-4) {
+                    logModulus = 0.5 * delta * (1.0 - delta * (0.5 - delta * (1.0 / 3.0 - delta * 0.25)));
+                } else {
+                    logModulus = 0.5 * math.Log(1.0 + delta);
+                }
+                if (delta != 0) nearUnit = true;
+            }
+        }
+    }
+    return logModulus, magnitude, shift, nearUnit;
+}
+
+// Log returns the natural logarithm of z.
+func Log(z complex128) complex128 {
+    if (IsInf(z)) return complex(math.Inf(1), Phase(z));
+    logModulus, _, _, _ := logMagnitude(z);
+    return complex(logModulus, Phase(z));
+}
+
+// Log10 returns the base-10 logarithm of z.
+func Log10(z complex128) complex128 {
+    l := Log(z);
+    return complex(real(l) / 2.302585092994046, imag(l) / 2.302585092994046);
+}
+
+// Sqrt returns the principal square root of z, whose real part is never
+// negative.
+func Sqrt(z complex128) complex128 {
+    x := real(z);
+    y := imag(z);
+    originalY := y;
+    if (y == 0) {
+        if (x >= 0) return complex(math.Sqrt(x), y);
+        return complex(0.0, math.Copysign(math.Sqrt(-x), y));
+    }
+    if (math.IsInf(y, 0)) return complex(math.Inf(1), y);
+    // Scale by an even power of two so neither |z| nor the halves below
+    // overflow or vanish, then scale the root back by its square root.
+    largest := math.Max(math.Abs(x), math.Abs(y));
+    shift := 0;
+    if (largest > 1e300) shift = 600;
+    else if (largest < 1e-300) shift = -600;
+    x = ldexp(x, -shift);
+    y = ldexp(y, -shift);
+    t := math.Sqrt(math.Hypot(x, y) / 2 + math.Abs(x) / 2);
+    large := ldexp(t, shift / 2);
+    if (x >= 0) return complex(large, originalY / (2 * large));
+    return complex(math.Abs(originalY) / (2 * large), math.Copysign(large, originalY));
+}
+
+// Pow returns x^y. Pow(0, y) is 1 for y == 0, 0 when real(y) > 0, and
+// complex infinity otherwise. Real bases with real exponents, and powers of
+// 1, -1, i and -i with integer exponents, are exact where math.Pow is.
+func Pow(x complex128, y complex128) complex128 {
+    if (y == complex(0.0, 0.0)) return complex(1.0, 0.0);
+    if (x == complex(0.0, 0.0)) {
+        if (real(y) > 0) return complex(0.0, 0.0);
+        return Inf();
+    }
+    n := real(y);
+    if (real(x) == 1.0 && imag(x) == 0.0 && imag(y) == 0.0 && math.IsNaN(n)) return complex(1.0, 0.0);
+    if (imag(y) == 0 && math.Trunc(n) == n && (real(x) == 0 || imag(x) == 0)) {
+        // An axis base: |x|^n times a unit power that n mod 4 selects, with
+        // no phase product to overflow.
+        onReal := imag(x) == 0;
+        axis := onReal ? real(x) : imag(x);
+        magnitude := math.Pow(math.Abs(axis), n);
+        quarter := axis < 0 ? 2 : 0;
+        if (!onReal) quarter += 1;
+        turn := ((math.Mod(math.Mod(n, 4.0) * (quarter -> float), 4.0) + 4) -> int) % 4;
+        // Keep the branch-cut side: write x = |axis| * u * (1 + i*eta) for a
+        // unit u and an infinitesimal eta whose sign the zero component
+        // gives. Then x^n = |axis|^n * u^n * (1 + i*n*eta), and n*eta signs
+        // the result's zero component.
+        eta := math.Copysign(1.0, onReal ? imag(x) : real(x));
+        if ((axis < 0) != !onReal) eta = -eta;
+        side := n == 0 ? 1.0 : n * eta;
+        if (turn == 0) return complex(magnitude, math.Copysign(0.0, side));
+        if (turn == 1) return complex(math.Copysign(0.0, -side), magnitude);
+        if (turn == 2) return complex(-magnitude, math.Copysign(0.0, -side));
+        return complex(math.Copysign(0.0, side), -magnitude);
+    }
+    if (imag(y) == 0 && imag(x) == 0 && math.IsFinite(n) && math.Trunc(n) != n && math.Trunc(2 * n) == 2 * n) {
+        // Exact half-integer powers on the real axis: avoid cosine residuals
+        // like cos(3*pi/2) * 1e462 overflowing to infinity.
+        magnitude := math.Pow(math.Abs(real(x)), n);
+        if (real(x) > 0) return complex(magnitude, math.Copysign(0.0, n * imag(x)));
+        turn := ((math.Mod(2 * n, 4.0) + 4) -> int) % 4;
+        if (math.Signbit(imag(x))) turn = (4 - turn) % 4;
+        return complex(0.0, turn == 1 ? magnitude : -magnitude);
+    }
+    if (imag(y) == 0 && imag(x) == 0 && real(x) > 0 && math.IsFinite(real(x)) && math.IsFinite(n)) {
+        // Positive real bases with real exponents use math.Pow directly so
+        // large exact powers like (2^1020)^0.25 avoid logarithm rounding.
+        return complex(math.Pow(real(x), n), math.Copysign(0.0, n * imag(x)));
+    }
+    m := imag(y);
+    if (real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && math.IsFinite(m) && n != 0) {
+        // When one component is dwarfed by the other by more than 2^30,
+        // atan(r) == r to >90 bits while Phase(x) can round onto the dominant
+        // axis (losing the small ratio near pi/2 or underflowing near 0).
+        // Carry the scaled ratio through radial scaling so exponents keep the
+        // small output component.
+        ma, ea := splitFloat(real(x));
+        mb, eb := splitFloat(imag(x));
+        if (eb - ea < -30 || ea - eb < -30) {
+            smallImag := eb - ea < -30;
+            mDelta := smallImag ? mb / ma : -ma / mb;
+            eDelta := smallImag ? eb - ea : ea - eb;
+            mn, en := splitFloat(n);
+            imagDeltaSmall := m == 0;
+            if (!imagDeltaSmall) {
+                _, em := splitFloat(m);
+                imagDeltaSmall = em + eDelta < -53;
+            }
+            if (en + eDelta < -30 && imagDeltaSmall) {
+                fullLog, _, _, _ := logMagnitude(x);
+                theta0 := smallImag ? (real(x) < 0 ? math.Copysign(math.Pi, imag(x)) : 0.0) : math.Copysign(math.Pi / 2, imag(x));
+                exponent := m == 0 ? n * fullLog : n * fullLog - m * theta0;
+                if (!math.IsFinite(exponent)) {
+                    exponent = ((n / 1024) * fullLog - (m / 1024) * theta0) * 1024;
+                }
+                c0, s0 := 1.0, 0.0;
+                if (smallImag) {
+                    if (real(x) < 0) {
+                        r := math.Mod(n, 2.0);
+                        if (r == 0) { c0 = 1.0; s0 = 0.0; }
+                        else if (r == 1.0 || r == -1.0) { c0 = -1.0; s0 = 0.0; }
+                        else if (r == 0.5 || r == -1.5) { c0 = 0.0; s0 = imag(x) > 0 ? 1.0 : -1.0; }
+                        else if (r == -0.5 || r == 1.5) { c0 = 0.0; s0 = imag(x) > 0 ? -1.0 : 1.0; }
+                        else {
+                            a0 := reducedProduct(math.Copysign(math.Pi, imag(x)), n);
+                            c0 = math.Cos(a0); s0 = math.Sin(a0);
+                        }
+                    }
+                } else {
+                    r := math.Mod(n, 4.0);
+                    sign := imag(x) > 0 ? 1.0 : -1.0;
+                    if (r == 0) { c0 = 1.0; s0 = 0.0; }
+                    else if (r == 1.0 || r == -3.0) { c0 = 0.0; s0 = sign; }
+                    else if (r == 2.0 || r == -2.0) { c0 = -1.0; s0 = 0.0; }
+                    else if (r == 3.0 || r == -1.0) { c0 = 0.0; s0 = -sign; }
+                    else {
+                        a0 := reducedProduct(math.Copysign(math.Pi / 2, imag(x)), n);
+                        c0 = math.Cos(a0); s0 = math.Sin(a0);
+                    }
+                }
+                dMant := mn * mDelta;
+                dExp := eDelta + en;
+                if (m != 0) {
+                    pmMant, pmExp, pmScaled := scaledLogPhaseParts(x, fullLog, 0, m);
+                    if (pmScaled) {
+                        // Combine both tiny phase contributions at a common
+                        // binary scale before rounding so subnormal terms do
+                        // not cancel to zero prematurely.
+                        maxExp := dExp > pmExp ? dExp : pmExp;
+                        dMant = ldexp(dMant, dExp - maxExp) + ldexp(pmMant, pmExp - maxExp);
+                        dExp = maxExp;
+                    } else {
+                        cm, sm := math.Cos(pmMant), math.Sin(pmMant);
+                        cNew := c0 * cm - s0 * sm;
+                        sNew := s0 * cm + c0 * sm;
+                        c0 = cNew; s0 = sNew;
+                    }
+                }
+                deltaExp := exponent + (dExp -> float) * math.Ln2;
+                dAngle := ldexp(dMant, dExp);
+                re := c0 != 0 ? expTimes(exponent, c0 - s0 * dAngle) : expTimes(deltaExp, -s0 * dMant);
+                im := s0 != 0 ? expTimes(exponent, s0 + c0 * dAngle) : expTimes(deltaExp, c0 * dMant);
+                return complex(re, im);
+            }
+        }
+    }
+    theta := Phase(x);
+    logModulus, magnitude, shift, nearUnit := logMagnitude(x);
+    // |x|^re(y) and e^(-im(y)*theta) can overflow and underflow separately
+    // while their product is finite, so combine them as one exponent, and
+    // apply it to the phase factors without forming the radius.
+    firstAngle := reducedProduct(theta, n);
+    secondAngle := 0.0;
+    secondExp := 0;
+    secondScaled := false;
+    if (imag(y) != 0) secondAngle, secondExp, secondScaled = scaledLogPhaseParts(x, logModulus, shift, imag(y));
+    angle := secondScaled ? firstAngle : firstAngle + secondAngle;
+    if (!secondScaled && math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
+        angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);
+    if (imag(y) == 0 && shift == 0 && !nearUnit) {
+        // math.Pow is more accurate than e^(n log|x|) when the radius fits.
+        r := math.Pow(magnitude, n);
+        if (r != 0 && !math.IsInf(r, 0)) return complex(r * math.Cos(angle), r * math.Sin(angle));
+    }
+    exponent := imag(y) == 0 ? n * logModulus : n * logModulus - imag(y) * theta;
+    if (!math.IsFinite(exponent) && math.IsFinite(n) && math.IsFinite(logModulus) && math.IsFinite(imag(y)) && math.IsFinite(theta)) {
+        // log|x| and phase are bounded for finite nonzero bases. Scale the
+        // exponent components before multiplication, then restore the scale.
+        exponent = ((n / 1024) * logModulus - (imag(y) / 1024) * theta) * 1024;
+    }
+    if (secondScaled) {
+        // |secondAngle * 2^secondExp| < 2^-52, so cos(delta) == 1 and
+        // sin(delta) == delta to full binary64 precision; keep the binary
+        // exponent until radial scaling so underflowing products survive.
+        c1, s1 := axisCosSin(x, n, firstAngle);
+        deltaExp := exponent + (secondExp -> float) * math.Ln2;
+        delta := ldexp(secondAngle, secondExp);
+        re := c1 != 0 ? expTimes(exponent, c1 - s1 * delta) : expTimes(deltaExp, -s1 * secondAngle);
+        im := s1 != 0 ? expTimes(exponent, s1 + c1 * delta) : expTimes(deltaExp, c1 * secondAngle);
+        return complex(re, im);
+    }
+    return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
+}
+
+// axisCosSin returns exact (cos, sin) when x lies on an axis and n selects
+// a quarter-turn multiple, avoiding cosine/sine residuals near Pi/2 and Pi.
+func axisCosSin(x complex128, n float, firstAngle float) (float, float) {
+    if (imag(x) == 0 && math.IsFinite(n)) {
+        if (real(x) > 0) return 1.0, 0.0;
+        if (real(x) < 0) {
+            r := math.Mod(n, 2.0);
+            if (r == 0) return 1.0, 0.0;
+            if (r == 1.0 || r == -1.0) return -1.0, 0.0;
+            sign := math.Signbit(imag(x)) ? -1.0 : 1.0;
+            if (r == 0.5 || r == -1.5) return 0.0, sign;
+            if (r == -0.5 || r == 1.5) return 0.0, -sign;
+        }
+    } else if (real(x) == 0 && math.IsFinite(n)) {
+        r := math.Mod(n, 4.0);
+        sign := imag(x) > 0 ? 1.0 : -1.0;
+        if (r == 0) return 1.0, 0.0;
+        if (r == 1.0 || r == -3.0) return 0.0, sign;
+        if (r == 2.0 || r == -2.0) return -1.0, 0.0;
+        if (r == 3.0 || r == -1.0) return 0.0, -sign;
+    }
+    return math.Cos(firstAngle), math.Sin(firstAngle);
+}
+
+// scaledLogPhaseParts returns m * log|x|. When the exact product is nonzero
+// and smaller than 2^-53, it returns (mantissa, exp, true) representing
+// mantissa * 2^exp so callers can combine exp with radial scaling before
+// underflow. Otherwise it returns (value, 0, false).
+func scaledLogPhaseParts(x complex128, logModulus float, shift int, m float) (float, int, bool) {
+    if (shift == 0 && math.IsFinite(m) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
+        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
+        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
+        if (u == 1.0 && v > 0 && v < 1e-150) {
+            mv, ev := splitFloat(v);
+            mm, em := splitFloat(m);
+            mantissa := 0.5 * mm * mv * mv;
+            exp := em + 2 * ev;
+            if (exp < -53) return mantissa, exp, true;
+            return ldexp(mantissa, exp), 0, false;
+        }
+    }
+    if (logModulus != 0 && m != 0 && math.IsFinite(logModulus) && math.IsFinite(m)) {
+        ml, el := splitFloat(logModulus);
+        mm, em := splitFloat(m);
+        if (el + em < -53) return ml * mm, el + em, true;
+    }
+    return reducedProduct(logModulus, m), 0, false;
+}
+
+// reducedProduct returns theta * n modulo 2*Pi when the product would
+// overflow. Reduce before restoring each power of two so neither phase
+// term in Pow needs an unrepresentable intermediate.
+func reducedProduct(theta float, n float) float {
+    product := theta * n;
+    if (!math.IsInf(product, 0) || !math.IsFinite(theta) || !math.IsFinite(n)) return product;
+    shifts := 0;
+    for (math.IsInf(product, 0)) {
+        n /= 2;
+        shifts++;
+        product = theta * n;
+    }
+    product = math.Mod(product, 2 * math.Pi);
+    for (; shifts > 0; shifts--) product = math.Mod(product * 2, 2 * math.Pi);
+    return product;
+}
+
+// coshSinh returns cosh(x) and sinh(x) for |x| <= 20, keeping sinh accurate
+// near zero.
+func coshSinh(x float) (float, float) {
+    if (math.Abs(x) < 0.25) {
+        square := x * x;
+        sinh := x * (1 + square / 6 * (1 + square / 20 * (1 + square / 42 * (1 + square / 72))));
+        return math.Sqrt(1 + sinh * sinh), sinh;
+    }
+    e := math.Exp(x);
+    return (e + 1 / e) / 2, (e - 1 / e) / 2;
+}
+
+// Sin returns the sine of z.
+func Sin(z complex128) complex128 {
+    x := real(z);
+    y := imag(z);
+    if (math.Abs(y) > 20) {
+        // cosh(y) and |sinh(y)| are e^|y|/2 to double precision here; apply
+        // the trigonometric factors before the exponential can overflow.
+        return complex(expTimes(math.Abs(y) - math.Ln2, math.Sin(x)), expTimes(math.Abs(y) - math.Ln2, math.Cos(x)) * math.Copysign(1.0, y));
+    }
+    c, s := coshSinh(y);
+    return complex(math.Sin(x) * c, math.Cos(x) * s);
+}
+
+// Cos returns the cosine of z.
+func Cos(z complex128) complex128 {
+    x := real(z);
+    y := imag(z);
+    if (math.Abs(y) > 20) {
+        return complex(expTimes(math.Abs(y) - math.Ln2, math.Cos(x)), -expTimes(math.Abs(y) - math.Ln2, math.Sin(x)) * math.Copysign(1.0, y));
+    }
+    c, s := coshSinh(y);
+    return complex(math.Cos(x) * c, -math.Sin(x) * s);
+}
+
+// Tan returns the tangent of z.
+func Tan(z complex128) complex128 {
+    y := imag(z);
+    if (math.Abs(y) <= 20) return Sin(z) / Cos(z);
+    // tan z = (sin 2x + i sinh 2y) / (cos 2x + cosh 2y). Dividing through by
+    // e^(2|y|)/2, with e = e^(-2|y|), keeps every term bounded.
+    sine := math.Sin(real(z));
+    cosine := math.Cos(real(z));
+    e := math.Exp(-2 * math.Abs(y));
+    denominator := 1 + e * e + 2 * (cosine * cosine - sine * sine) * e;
+    return complex(expTimes(-2 * math.Abs(y), 4 * sine * cosine) / denominator, math.Copysign((1 - e * e) / denominator, y));
+}

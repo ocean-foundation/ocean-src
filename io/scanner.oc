@@ -18,6 +18,8 @@ func NewScanner(source os.File) Scanner {
     return Scanner{source, []i8{}, 0, false, source.SeekVersion()};
 }
 
+// checkSource panics if the source is closed or binary, and discards
+// buffered input after the source has been repositioned.
 func (scanner *Scanner) checkSource() {
     if (!scanner.source.CanRead()) return panic "scanner source is closed";
     if (scanner.source.IsBinary()) return panic "scanner cannot read a binary file";
@@ -29,10 +31,13 @@ func (scanner *Scanner) checkSource() {
         scanner.version = current;
     }
 }
+// whitespace reports whether character is ASCII whitespace.
 func whitespace(character i8) bool {
     return character == 32 || (character >= 9 && character <= 13);
 }
 
+// refill appends up to count bytes from the source to the buffer. It
+// returns an error message, or an empty string on success or at EOF.
 func (scanner *Scanner) refill(count int) string {
     if (scanner.ended) return "";
     read := scanner.source.Readchunk(count);
@@ -51,6 +56,8 @@ func (scanner *Scanner) refill(count int) string {
     return "";
 }
 
+// nextByte returns the next input byte, whether one was available, and an
+// error message.
 func (scanner *Scanner) nextByte() (i8, bool, string) {
     if (scanner.position == len(scanner.bytes) && !scanner.ended) {
         error := scanner.refill(4096);
@@ -62,6 +69,8 @@ func (scanner *Scanner) nextByte() (i8, bool, string) {
     return character, true, "";
 }
 
+// scanUntil returns the bytes before the next delimiter (any whitespace
+// when spaces is true) or EOF, consuming the delimiter.
 func (scanner *Scanner) scanUntil(delimiter i8, spaces bool) Result<string> {
     forward panic scanner.checkSource();
     result := []i8{};
@@ -75,15 +84,21 @@ func (scanner *Scanner) scanUntil(delimiter i8, spaces bool) Result<string> {
     return Result<string>.value(result -> string);
 }
 
+// Scan returns bytes before the next ASCII whitespace byte, consuming it.
+// The result can be empty; leading whitespace is not skipped.
 func (scanner *Scanner) Scan() Result<string> { forward panic return scanner.scanUntil(0->i8, true); }
+// Scanln returns the rest of the current line, without its newline.
 func (scanner *Scanner) Scanln() Result<string> { forward panic return scanner.scanUntil('\n', false); }
-func (scanner *Scanner) Scanc(character i8) Result<string> { forward panic return scanner.scanUntil(character, false); }
+// Scanc returns the input up to the next delimiter byte, consuming it.
+func (scanner *Scanner) Scanc(delimiter i8) Result<string> { forward panic return scanner.scanUntil(delimiter, false); }
 
-func (scanner *Scanner) Scann(n int) Result<ScanResult> {
-    if (n < 0) return panic "invalid scan size";
+// Scann reads up to count bytes. End is true when EOF came first. A
+// negative count panics.
+func (scanner *Scanner) Scann(count int) Result<ScanResult> {
+    if (count < 0) return panic "invalid scan size";
     forward panic scanner.checkSource();
     result := []i8{};
-    for (i := 0; i < n; i++) {
+    for (i := 0; i < count; i++) {
         character, present, failure := scanner.nextByte();
         if (failure != "") return Result<ScanResult>.error(failure);
         if (!present) return Result<ScanResult>.value(ScanResult{result, true});
@@ -92,6 +107,8 @@ func (scanner *Scanner) Scann(n int) Result<ScanResult> {
     return Result<ScanResult>.value(ScanResult{result, false});
 }
 
+// hasDelimiter reports whether a complete delimited segment, or remaining
+// data at EOF, can be read without blocking.
 func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
     forward panic scanner.checkSource();
     checked := scanner.position;
@@ -111,12 +128,20 @@ func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
         if (scanner.position < oldPosition) checked -= oldPosition;
     }
 }
+// HasNext reports a complete whitespace-delimited segment or remaining EOF data.
+// It returns false at exhausted EOF.
 func (scanner *Scanner) HasNext() Result<bool> { forward panic return scanner.hasDelimiter(0->i8, true); }
+// HasNextln reports a complete line or remaining EOF data.
+// It returns false at exhausted EOF.
 func (scanner *Scanner) HasNextln() Result<bool> { forward panic return scanner.hasDelimiter('\n', false); }
-func (scanner *Scanner) HasNextc(character i8) Result<bool> { forward panic return scanner.hasDelimiter(character, false); }
+// HasNextc reports a complete delimiter-terminated segment or remaining EOF
+// data. It returns false at exhausted EOF.
+func (scanner *Scanner) HasNextc(delimiter i8) Result<bool> { forward panic return scanner.hasDelimiter(delimiter, false); }
 
 stdinScanner: Scanner;
 stdinInitialized := false;
+// stdinError opens the shared stdin scanner on first use and returns an
+// error message, or an empty string.
 func stdinError() string {
     if (!stdinInitialized) {
         opened := os.Stdin();
@@ -125,11 +150,14 @@ func stdinError() string {
     } else if (!stdinScanner.source.CanRead()) return "scanner source is closed";
     return "";
 }
+// Scan reads bytes before the next ASCII whitespace byte from stdin,
+// consuming it. The result can be empty; leading whitespace is not skipped.
 func Scan() Result<string> {
     error := stdinError();
     if (error != "") return Result<string>.error(error);
     return stdinScanner.Scan();
 }
+// Scanln reads the rest of the current line from stdin.
 func Scanln() Result<string> {
     error := stdinError();
     if (error != "") return Result<string>.error(error);

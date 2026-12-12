@@ -61,7 +61,9 @@ func (program *Program) Send(message Msg) bool {
     program.tail++;
     return true;
 }
+// Quit asks the program to stop. It reports false if it already finished.
 func (program *Program) Quit() bool { return program.Send(QuitMsg{}); }
+// pop removes the oldest queued message, reporting false when none is queued.
 func (program *Program) pop() (Msg, bool) {
     program.gate.Lock();
     defer program.gate.Unlock();
@@ -73,10 +75,13 @@ func (program *Program) pop() (Msg, bool) {
     if (program.head == program.tail) { program.head = 0; program.tail = 0; }
     return message, true;
 }
+// start runs command on a new worker thread.
 func (program *Program) start(command Cmd) {
     if (command == zero(Cmd) || command == NoCmd) return;
     program.workers.append(threads.Spawn(func() { program.execute(command); }));
 }
+// execute runs command and sends its message, expanding batches and
+// sequences. A panic becomes a failure message.
 func (program *Program) execute(command Cmd) {
     defer func() {
         failure := recover();
@@ -108,6 +113,7 @@ func (program *Program) execute(command Cmd) {
     }
     program.Send(message);
 }
+// stopWorkers kills and awaits every worker thread in workers.
 func stopWorkers(workers *[]int) {
     for (i := 0; i < len(*workers); i++) threads.Kill((*workers)[i]);
     for (len(*workers) > 0) {
@@ -116,12 +122,14 @@ func stopWorkers(workers *[]int) {
         (*workers).remove(last);
     }
 }
+// reap awaits and forgets workers that have finished.
 func (program *Program) reap() {
     for (i := len(program.workers) - 1; i >= 0; i--) {
         id := program.workers[i];
         if (threads.IsDone(id)) { threads.Await(id); program.workers.remove(i); }
     }
 }
+// finish stops accepting messages and kills and awaits every worker.
 func (program *Program) finish() {
     program.gate.Lock();
     program.finished = true;
@@ -132,14 +140,20 @@ func (program *Program) finish() {
     program.workers = {};
 }
 
+// restore restores the terminal state of input.
 func restore(input os.File) { term.Restore(input).unwrap(); }
+// leaveMouse turns off mouse reporting.
 func leaveMouse(output os.File) { output.Write("\x1b[?1002l\x1b[?1006l").unwrap(); }
+// leaveMode writes sequence to output to turn off a terminal mode.
 func leaveMode(output os.File, sequence string) { output.Write(sequence).unwrap(); }
+// enterMode writes sequence to output to turn on a terminal mode.
 func enterMode(output os.File, sequence string) Result<bool> {
     written := output.Write(sequence);
     if (written == Result<int>.error) return Result<bool>.error(written.(Result<int>.error));
     return Result<bool>.value(true);
 }
+// leaveScreen shows the cursor and leaves the alternate screen, or moves
+// past the inline view.
 func leaveScreen(output os.File, alternate bool) {
     output.Write("\x1b[?2026l"+(alternate ? "\x1b[?25h\x1b[?1049l" : "\x1b[?25h\r\n")).unwrap();
 }

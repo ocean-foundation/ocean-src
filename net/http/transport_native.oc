@@ -1,7 +1,6 @@
 package http;
 import "sync";
 import "time";
-import "os";
 
 // libcurl handles native DNS, sockets and verified TLS. CONNECT_ONLY leaves
 // HTTP serialization and bounded response parsing in Ocean; no C callbacks.
@@ -9,7 +8,7 @@ extern i32 curl_global_init(int flags);
 extern *void curl_easy_init();
 extern void curl_easy_cleanup(*void handle);
 extern i32 curl_easy_setopt(*void handle, i32 option, ...);
-extern i32 curl_easy_send(*void handle, buffer<i8> data, uint size, *uint sent);
+extern i32 curl_easy_send(*void handle, buffer<const i8> data, uint size, *uint sent);
 extern i32 curl_easy_recv(*void handle, buffer<i8> data, uint size, *uint received);
 extern *void curl_multi_init();
 extern i32 curl_multi_add_handle(*void multi, *void easy);
@@ -17,26 +16,28 @@ extern i32 curl_multi_remove_handle(*void multi, *void easy);
 extern i32 curl_multi_cleanup(*void multi);
 extern i32 curl_multi_perform(*void multi, *i32 running);
 extern i32 curl_multi_poll(*void multi, *void extra, u32 count, i32 milliseconds, *i32 ready);
-extern *message curl_multi_info_read(*void multi, *i32 remaining);
-extern *versionInfo curl_version_info(i32 age);
-// Stable public libcurl ABI constants (curl/curl.h); Ocean has no const yet.
-optURL: i32 = 10002;
-optProxy: i32 = 10004;
-optCAInfo: i32 = 10065;
-optConnectOnly: i32 = 141;
-optNoSignal: i32 = 99;
-optVerifyPeer: i32 = 64;
-optVerifyHost: i32 = 81;
-optSSLVersion: i32 = 32;
-optSSLOptions: i32 = 216;
-optProtocols: i32 = 181;
-optHTTPVersion: i32 = 84;
-curlAgain: i32 = 81;
+extern *const message curl_multi_info_read(*void multi, *i32 remaining);
+extern *const versionInfo curl_version_info(i32 age);
+// Stable public libcurl ABI constants (curl/curl.h).
+optURL: const i32 = 10002;
+optProxy: const i32 = 10004;
+optCAInfo: const i32 = 10065;
+optConnectOnly: const i32 = 141;
+optNoSignal: const i32 = 99;
+optVerifyPeer: const i32 = 64;
+optVerifyHost: const i32 = 81;
+optSSLVersion: const i32 = 32;
+optSSLOptions: const i32 = 216;
+optProtocols: const i32 = 181;
+optHTTPVersion: const i32 = 84;
+curlAgain: const i32 = 81;
 struct message { kind i32; easy *void; result i32; }
 struct versionInfo { age i32; version *void; number u32; host *void; features i32; }
 
 initializationMutex: sync.Mutex;
 initialized: bool;
+// initialize checks the libcurl version and features and initializes it
+// once. It reports whether libcurl is usable.
 func initialize() bool {
     initializationMutex.Lock(); defer initializationMutex.Unlock();
     if (initialized) return true;
@@ -47,12 +48,14 @@ func initialize() bool {
     if (extern.curl_global_init(3) != 0) return false;
     initialized = true; return true;
 }
-func windows() bool { return os.OS() == "windows"; }
+// setLong sets a libcurl option that takes a C long.
 func setLong(handle *void, option i32, value int) bool {
     // C long is 32 bits on Windows, 64 bits on the Unix targets.
-    if (windows()) return extern.curl_easy_setopt(handle, option, value -> i32) == 0;
+    target windows { return extern.curl_easy_setopt(handle, option, value -> i32) == 0; }
     return extern.curl_easy_setopt(handle, option, value) == 0;
 }
+// pollBudget returns how many milliseconds to poll before checking the
+// deadline again: at most 10.
 func pollBudget(deadline int) i32 {
     if (deadline == 0) return 10;
     remaining := deadline - time.Monotonic();
@@ -60,6 +63,8 @@ func pollBudget(deadline int) i32 {
     if (remaining >= 10000000) return 10;
     return ((remaining + 999999) / 1000000) -> i32;
 }
+// exchange sends the request through libcurl and reads the response,
+// stopping at the deadline or on cancellation.
 func exchange(client Client, request Request, wire string, deadline int) Result<Response> {
     reason := interruption(request.Cancel, deadline);
     if (reason != "") return Result<Response>.error(reason);
@@ -79,9 +84,11 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     // A relocatable Windows executable must not depend on a build machine's
     // PEM path. OpenSSL supports the Windows trust store from curl 7.71 onward;
     // Schannel already uses it. Explicit private bundles keep their own policy.
-    if (windows() && client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
-        if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
-            return Result<Response>.error("http: native root CA setup failed");
+    target windows {
+        if (client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
+            if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
+                return Result<Response>.error("http: native root CA setup failed");
+        }
     }
     if (client.TLSClientConfig.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
         return Result<Response>.error("http: root CA setup failed");

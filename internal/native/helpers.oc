@@ -4,8 +4,8 @@ package native;
 // strings for Win32, errno, and reads from native structures. This package is
 // internal to the standard library; its API may change without notice.
 
-// CString returns text as a NUL-terminated byte array. Pass its .data address
-// to a bridge and keep the array alive for the duration of the call.
+// CString returns text as a NUL-terminated byte array. Pass its .data to a C
+// function and keep the array alive for the duration of the call.
 func CString(text string) []i8 { bytes := text -> []i8; bytes.append(0); return bytes; }
 
 // HasNUL reports whether text contains a NUL byte, which C APIs cannot accept.
@@ -32,43 +32,40 @@ func ReadU16(address int) int { return (*(address -> (*u16))) -> int; }
 func ReadU32(address int) int { return (*(address -> (*u32))) -> int; }
 func ReadI64(address int) int { return *(address -> (*int)); }
 
-// Errno returns the calling thread's C errno value (0 if unavailable).
-func Errno() int {
-    location := ErrnoLocation();
-    if (location == 0 || location == -1) return 0;
-    return ReadI32(location);
-}
-
-// SetErrno sets the calling thread's C errno value, when available.
-func SetErrno(code int) {
-    location := ErrnoLocation();
-    if (location != 0 && location != -1) *(location -> (*i32)) = code -> i32;
-}
-
-// The Darwin SDK adds ABI suffixes to some x86-64 symbols. A result of -1
-// selects the direct bridge on other targets, and zero is a failed lookup.
-func lookupDarwinX86(symbol string) int {
-    address := -1;
-    asm x86_64/macos { mov qword ptr ${address}, 0 }
-    if (address == 0) {
-        savedErrno := Errno();
-        name := CString(symbol);
-        address = Dlsym(-2, Address(&name)); // RTLD_DEFAULT
-        SetErrno(savedErrno);
+target native {
+    // The calling thread's errno. C declares errno as a macro over these
+    // functions, so it cannot be an extern variable.
+    func errnoPointer() *i32 {
+        target linux { return extern.__errno_location(); }
+        target macos { return extern.__error(); }
+        target windows { return extern._errno(); }
     }
-    return address;
+}
+
+// Errno returns the calling thread's C errno value (0 on Wasm).
+func Errno() int {
+    target native { return (*errnoPointer()) -> int; }
+    return 0;
+}
+
+// SetErrno sets the calling thread's C errno value, where there is one.
+func SetErrno(code int) {
+    target native { *errnoPointer() = code -> i32; }
 }
 
 // ErrorText describes a C errno value, for example "No such file or directory".
 func ErrorText(code int) string {
-    text := Strerror(code);
-    if (text == 0 || text == -1) return "error " + decimal(code);
-    return FromC(text);
+    target native {
+        text := extern.strerror(code -> i32);
+        if ((text -> int) != 0) return FromC(text -> int);
+    }
+    return "error " + decimal(code);
 }
 
 // LastError describes errno after a failed C call.
 func LastError() string { return ErrorText(Errno()); }
 
+// decimal formats n in base 10.
 func decimal(n int) string {
     if (n == 0) return "0";
     negative := n < 0;
@@ -163,38 +160,9 @@ func Zeroed(n int) []i8 {
 
 // WinOrdinalEqual uses Windows' uppercase table for an ordinal comparison.
 func WinOrdinalEqual(a *[]i8, b *[]i8) bool {
-    args := [4]int{Address(a), len(*a) / 2 - 1, Address(b), len(*b) / 2 - 1};
-    input := args.data -> int;
-    result := 0;
-    asm x86_64/windows {
-        mov r10, ${input}
-        mov rcx, [r10]
-        mov edx, [r10 + 8]
-        mov r8, [r10 + 16]
-        mov r9d, [r10 + 24]
-        sub rsp, 48
-        mov dword ptr [rsp + 32], 1
-        call CompareStringOrdinal
-        add rsp, 48
-        mov ${result}, rax
+    target windows {
+        return extern.CompareStringOrdinal(Address(a) -> (buffer<u16>), (len(*a) / 2 - 1) -> i32,
+            Address(b) -> (buffer<u16>), (len(*b) / 2 - 1) -> i32, 1) == 2; // CSTR_EQUAL
     }
-    asm aarch64/windows {
-        ldr x0, ${input}
-        ldp x2, x3, [x0, #16]
-        ldp x0, x1, [x0]
-        mov w4, #1
-        sub sp, sp, #64
-        stp x9, x10, [sp]
-        stp x11, x12, [sp, #16]
-        stp x13, x14, [sp, #32]
-        stp x15, x30, [sp, #48]
-        bl CompareStringOrdinal
-        ldp x9, x10, [sp]
-        ldp x11, x12, [sp, #16]
-        ldp x13, x14, [sp, #32]
-        ldp x15, x30, [sp, #48]
-        add sp, sp, #64
-        str x0, ${result}
-    }
-    return (result -> i32) == 2; // CSTR_EQUAL
+    return false;
 }

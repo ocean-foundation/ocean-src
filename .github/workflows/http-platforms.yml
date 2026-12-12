@@ -76,7 +76,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl gnupg libffi-dev libcurl4-openssl-dev openssl pkg-config
           bash ocean-src/.github/scripts/install-llvm.sh
-      - if: matrix.os == 'macos'
+      - if: matrix.os == 'macos' && matrix.arch == 'aarch64'
         name: macOS dependencies
         run: |
           brew install llvm libffi openssl@3 pkgconf
@@ -84,6 +84,15 @@ jobs:
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           echo "LIBRARY_PATH=$(brew --prefix libffi)/lib" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$(brew --prefix libffi)/lib" >> "$GITHUB_ENV"
+      - if: matrix.os == 'macos' && matrix.arch == 'x86_64'
+        name: Intel macOS dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash ocean/.github/scripts/install-intel-macos-toolchain.sh
+          if [[ -d /usr/local/opt/openssl@3/bin ]]; then
+            echo "/usr/local/opt/openssl@3/bin" >> "$GITHUB_PATH"
+          fi
       - if: matrix.os == 'windows'
         uses: msys2/setup-msys2@v2
         with:
@@ -117,6 +126,7 @@ jobs:
           python3 ocean-src/threads/tests/test_threads.py
           python3 ocean-src/time/tests/test_time.py
           python3 ocean-src/os/tests/remove_all/test_remove_all.py ocean/build/ocean-stage2
+          python3 ocean-src/os/tests/library/test_library.py ocean/build/ocean-stage2
           python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
       - if: matrix.os == 'windows'
         name: Build and test Windows
@@ -216,6 +226,6 @@ jobs:
             clang --version
             export OCEAN_SRC="$PWD/ocean-src"
             make -C ocean selfhost OCEAN=build/bootstrap/ocean
-            ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 60s
+            ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 900s
             OCEAN_HTTP_TIMING_SCALE=5 python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
             python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2

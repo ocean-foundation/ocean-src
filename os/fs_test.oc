@@ -1,5 +1,6 @@
 package os_test;
 
+import "internal/native";
 import "os";
 import "os/exec";
 import "strings";
@@ -109,6 +110,93 @@ func TestPermissionsAndLinks(t *testing.T) {
     if (os.Lstat(dir + "/link").hasError() == false || !os.Exists(sub + "/kept")) t.Error("RemoveAll followed a link");
 }
 
+target windows {
+    extern *void CreateFileW(buffer<const u16> path, u32 access, u32 share, *void security, u32 disposition, u32 flags, *void template);
+    extern i32 GetFileInformationByHandleEx(*void handle, i32 infoClass, *void info, u32 size);
+}
+
+func supportsFileIdentity(t *testing.T, path string) bool {
+    target windows {
+        wide := native.Wide(path);
+        if (wide.hasError()) { t.Errorf("wide path: {}", wide.error()); return false; }
+        bytes := wide.unwrap();
+        // FILE_READ_ATTRIBUTES (0x80), FILE_SHARE_ALL (7), OPEN_EXISTING (3), BACKUP_SEMANTICS (0x02000000).
+        handle := extern.CreateFileW(native.Address(&bytes) -> (buffer<u16>), 0x80, 7, 0 -> (*void), 3, 0x02000000, 0 -> (*void));
+        if ((handle -> int) == -1 || (handle -> int) == 0) {
+            t.Errorf("CreateFileW probe failed with error {}", native.GetLastError());
+            return false;
+        }
+        defer native.CloseHandle(handle);
+        // FileRemoteProtocolInfo (13) succeeds on remote/SMB handles, where Stat omits identity.
+        remote := native.Zeroed(128);
+        if (extern.GetFileInformationByHandleEx(handle, 13, native.Address(&remote) -> (*void), len(remote) -> u32) != 0) return false;
+        id: native.FileIdInfo;
+        if (extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0) {
+            allZero := true;
+            allOnes := true;
+            for (i := 0; i < 16; i++) {
+                if (id.Id[i] != 0) allZero = false;
+                if (id.Id[i] != 255) allOnes = false;
+            }
+            return !allZero && !allOnes;
+        }
+        code := native.GetLastError();
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87).
+        if (code == 1 || code == 50 || code == 87) return false;
+        t.Errorf("GetFileInformationByHandleEx(FileIdInfo) probe failed with error {}", code);
+        return false;
+    }
+    return true;
+}
+
+func TestWindowsStatCharacterDevice(t *testing.T) {
+    if (os.OS() != "windows") t.Skip("requires Windows");
+    nul := os.Stat("NUL").unwrap();
+    if ((nul.Mode & os.ModeType) != 0x2000 || nul.Perm() != 0 || nul.IsRegular() || nul.IsDir() || nul.IsSymlink())
+        t.Errorf("Stat(NUL) mode = {}", nul.Mode);
+    dir := scratch(t);
+    ordinaryPath := dir + os.PathSeparator() + "ordinary";
+    os.WriteFile(ordinaryPath, "x").unwrap();
+    ordinary := os.Stat(ordinaryPath).unwrap();
+    if (!ordinary.IsRegular() || (ordinary.Mode & os.ModeType) != os.ModeRegular)
+        t.Errorf("ordinary file mode = {}", ordinary.Mode);
+}
+
+func TestSameFile(t *testing.T) {
+    dir := scratch(t);
+    sep := os.PathSeparator();
+    pathA := dir + sep + "a";
+    pathCopy := dir + sep + "copy";
+    os.WriteFile(pathA, "same bytes").unwrap();
+    os.WriteFile(pathCopy, "same bytes").unwrap();
+    a := os.Stat(pathA).unwrap();
+    if (os.SameFile(a, os.Stat(pathCopy).unwrap())) t.Error("a copy is the same file");
+    if (os.SameFile(a, os.Stat(dir).unwrap())) t.Error("a file is its directory");
+    zero: os.FileInfo;
+    if (os.SameFile(zero, zero)) t.Error("zero FileInfos are the same file");
+    if (!supportsFileIdentity(t, pathA)) {
+        if (os.SameFile(a, os.Stat(pathA).unwrap())) t.Error("unidentified files should not match");
+        return;
+    }
+    if (!os.SameFile(a, os.Stat(pathA).unwrap())) t.Error("a file is not the same as itself");
+    if (!strings.HasPrefix(dir, "\\\\?\\")) {
+        if (!os.SameFile(a, os.Stat(dir + sep + "." + sep + "a").unwrap())) t.Error("two spellings of one path differ");
+    }
+    if (!os.SameFile(a, os.Lstat(pathA).unwrap())) t.Error("Lstat lacks the ordinary file identity");
+    if (os.OS() == "windows") return;
+    pathHard := dir + sep + "hard";
+    pathSoft := dir + sep + "soft";
+    hard := exec.Command("ln", "--", pathA, pathHard);
+    hard.Run().unwrap();
+    soft := exec.Command("ln", "-s", "--", "a", pathSoft);
+    soft.Run().unwrap();
+    if (!os.SameFile(a, os.Stat(pathHard).unwrap())) t.Error("a hard link is another file");
+    if (!os.SameFile(a, os.Stat(pathSoft).unwrap())) t.Error("Stat through a symbolic link is another file");
+    link := os.Lstat(pathSoft).unwrap();
+    if (!os.SameFile(link, os.Lstat(pathSoft).unwrap())) t.Error("Lstat of a symbolic link lacks its identity");
+    if (os.SameFile(a, link)) t.Error("Lstat of a symbolic link is its target");
+}
+
 func TestRemoveAllDirectoryBoundary(t *testing.T) {
     root := scratch(t);
     target := root + "/target";
@@ -214,28 +302,6 @@ func TestProgramAndTemporaryFiles(t *testing.T) {
     os.Remove(other).unwrap();
     if (other == path) t.Error("CreateTemp names should be unique");
     if (os.OS() == "windows" && !os.CreateTemp("\xff").hasError()) t.Error("CreateTemp invalid UTF-8");
-}
-
-func TestWindowsTemporaryACL(t *testing.T) {
-    if (os.OS() != "windows") { t.Skip("Windows ACLs"); return; }
-    dir := scratch(t);
-    file := os.CreateTemp("ocean-os-acl-").unwrap();
-    t.Cleanup(func() { os.Remove(file).unwrap(); });
-    paths := "'" + strings.ReplaceAll(dir, "'", "''") + "', '" + strings.ReplaceAll(file, "'", "''") + "'";
-    script := "$ErrorActionPreference = 'Stop'\n" +
-        "$sidType = [System.Security.Principal.SecurityIdentifier]\n" +
-        "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n" +
-        "foreach ($path in @(" + paths + ")) {\n" +
-        "  $acl = Get-Acl -LiteralPath $path\n" +
-        "  $rules = $acl.GetAccessRules($true, $true, $sidType)\n" +
-        "  if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $user -or\n" +
-        "      $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user -or\n" +
-        "      $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') {\n" +
-        "    throw ('unexpected temporary ACL on ' + $path)\n" +
-        "  }\n" +
-        "}";
-    check := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script);
-    if (check.Run().hasError()) t.Error("temporary file and directory must grant full access only to the current user");
 }
 
 func TestInvalidPaths(t *testing.T) {
