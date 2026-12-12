@@ -244,13 +244,11 @@ func Pow(x complex128, y complex128) complex128 {
                 imagDeltaSmall = em + eDelta < -53;
             }
             if (en + eDelta < -30 && imagDeltaSmall) {
-                dominantLog := math.Log(math.Abs(smallImag ? ma : mb)) + ((smallImag ? ea : eb) -> float) * math.Ln2;
                 fullLog, _, _, _ := logMagnitude(x);
-                logBase := dominantLog == 0 ? fullLog : dominantLog;
                 theta0 := smallImag ? (real(x) < 0 ? math.Copysign(math.Pi, imag(x)) : 0.0) : math.Copysign(math.Pi / 2, imag(x));
-                exponent := m == 0 ? n * logBase : n * logBase - m * theta0;
+                exponent := m == 0 ? n * fullLog : n * fullLog - m * theta0;
                 if (!math.IsFinite(exponent)) {
-                    exponent = ((n / 1024) * dominantLog - (m / 1024) * theta0) * 1024;
+                    exponent = ((n / 1024) * fullLog - (m / 1024) * theta0) * 1024;
                 }
                 c0, s0 := 1.0, 0.0;
                 if (smallImag) {

@@ -32,14 +32,17 @@ func Printfln(format string, items ...any) Result<int> {
     forward panic return Printf(format + "\n", items...);
 }
 
+func appendString(out *[]i8, text string) {
+    for (i := 0; i < len(text); i++) out.append(text[i]);
+}
+
 // Sprint formats each item and concatenates them, adding a space between
 // adjacent items when neither is a string.
 func Sprint(items ...any) string {
     out := make([]i8);
     for (i, item := range items) {
         if (i > 0 && !isString(items[i - 1]) && !isString(item)) out.append(' ');
-        text := sprintItem(item);
-        for (j := 0; j < len(text); j++) out.append(text[j]);
+        appendString(&out, sprintItem(item));
     }
     return out -> string;
 }
@@ -47,7 +50,7 @@ func Sprint(items ...any) string {
 // Sprintf replaces each {} placeholder with an argument. It panics if the
 // number of arguments differs from the number of placeholders.
 func Sprintf(format string, items ...any) Result<string> {
-    str := "";
+    out := make([]i8);
     itemsIndex := 0;
     for (i := 0; i < len(format); i++) {
         c := format[i];
@@ -57,29 +60,29 @@ func Sprintf(format string, items ...any) Result<string> {
                 if (i + 1 < len(format) && format[i + 1] == '}') {
                     i++;
                     if (itemsIndex < len(items)) {
-                        str += sprintItem(items[itemsIndex++]);
+                        appendString(&out, sprintItem(items[itemsIndex++]));
                     } else {
                         return panic "Sprintf() called with not enough variables to insert";
                     }
                 } else {
-                    str += c;
+                    out.append(c);
                 }
             case '\\':
                 if (i + 1 < len(format) && format[i + 1] == '{') {
-                    str += '{';
+                    out.append('{');
                     i++;
                 } else if (i + 1 < len(format) && format[i + 1] == '\\') {
-                    str += '\\';
+                    out.append('\\');
                     i++;
                 } else {
-                    str += c;
+                    out.append(c);
                 }
             default:
-                str += c;
+                out.append(c);
         }
     }
     if (itemsIndex < len(items)) return panic "Sprintf() called with too many variables to insert.";
-    return Result<string>.value(str);
+    return Result<string>.value(out -> string);
 }
 
 // isString reports whether item holds a string.
@@ -114,51 +117,70 @@ func sprintItem(item any) string {
         case bool:
             return item.(bool) ? "true" : "false";
         case []i8:
-            str := "[";
+            out := make([]i8);
+            out.append('[');
             for (i, value := range item.([]i8)) {
-                str += (i > 0 ? ", " : "") + sprintInt(value->int);
+                if (i > 0) appendString(&out, ", ");
+                appendString(&out, sprintInt(value->int));
             }
-            return str + "]";
+            out.append(']');
+            return out -> string;
         case string:
             return item.(string);
         case buffer:
             return "[buffer]";
         case mixed []any:
-            str := "[";
+            out := make([]i8);
+            out.append('[');
             for (i, value := range item.(mixed []any)) {
-                str += (i > 0 ? " " : "") + sprintItem(value);
+                if (i > 0) out.append(' ');
+                appendString(&out, sprintItem(value));
             }
-            return str + "]";
+            out.append(']');
+            return out -> string;
         case array<any>:
-            str := "[";
+            out := make([]i8);
+            out.append('[');
             for (i, value := range item.(array<any>)) {
-                str += (i > 0 ? " " : "") + sprintItem(value);
+                if (i > 0) out.append(' ');
+                appendString(&out, sprintItem(value));
             }
-            return str + "]";
+            out.append(']');
+            return out -> string;
         default:
             wide, ok := sprintWideFloat(item);
             if (ok) return wide;
             integer := reflect.VarIntegerDecimal(item);
             if (integer != "") return integer;
             if (reflect.IsEnum(item)) {
-                str := reflect.EnumVariant(item);
+                variant := reflect.EnumVariant(item);
                 fields := reflect.Fields(item);
-                if (len(fields) == 0) return str;
-                str += "(";
+                if (len(fields) == 0) return variant;
+                out := make([]i8);
+                appendString(&out, variant);
+                out.append('(');
                 for (i, field := range fields) {
-                    if (i > 0) str += ", ";
-                    if (field.Name != "") str += field.Name + ": ";
-                    str += sprintItem(field.Value);
+                    if (i > 0) appendString(&out, ", ");
+                    if (field.Name != "") {
+                        appendString(&out, field.Name);
+                        appendString(&out, ": ");
+                    }
+                    appendString(&out, sprintItem(field.Value));
                 }
-                return str + ")";
+                out.append(')');
+                return out -> string;
             }
             if (reflect.IsStruct(item)) {
-                str := "{";
+                out := make([]i8);
+                out.append('{');
                 for (i, field := range reflect.Fields(item)) {
-                    if (i > 0) str += ", ";
-                    str += field.Name + ": " + sprintItem(field.Value);
+                    if (i > 0) appendString(&out, ", ");
+                    appendString(&out, field.Name);
+                    appendString(&out, ": ");
+                    appendString(&out, sprintItem(field.Value));
                 }
-                return str + "}";
+                out.append('}');
+                return out -> string;
             }
             return "[unknown type]";
     }

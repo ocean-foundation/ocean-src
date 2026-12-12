@@ -217,4 +217,6 @@ func TestAxisPowerBranchSide(t *testing.T) {
     if (real(exactReal) != math.Pow(base, 0.25) || imag(exactReal) != 0.0) t.Error("(2^1020)^0.25 exact real path");
     tinyPhase := cmplx.Pow(complex(1.5, 0.0), complex(1700.0, math.Float64frombits(1)));
     if (math.Abs(imag(tinyPhase) - 4.538146785226392e-25) > 1e-35) t.Error("Pow underflowing phase product");
+    nearUnit := cmplx.Pow(complex(1.0 + math.Pow(2.0, -27.0), math.Pow(2.0, -200.0)), complex(95265423246.7538, 0.0));
+    if (!math.IsFinite(real(nearUnit)) || math.Abs(real(nearUnit) - 1.7976903708562603e308) > 1e298) t.Error("Pow near-unit compensated log");
 }
