@@ -9,7 +9,9 @@ For JS/Wasm, a declaration the Ocean runtime does not define, such as `read`,
 becomes a host import. The runtime defines `write` itself and forwards output to
 the `env.ocean_write(fd, pointer, length)` import. Hosts must supply every
 import the finished module lists. Other standard packages call them under their C names
-(`native.openat(...)`, `native.GetLastError()`) from matching target blocks.
+(`native.openat(...)`, `native.GetLastError()`) from matching target blocks;
+earlier capitalized integer-address wrappers (such as `Realpath` and `Readdir`)
+were removed in favor of these typed declarations.
 On x86-64 macOS, `asm("...")` labels bind the 64-bit inode symbols the SDK
 headers select (such as `stat$INODE64`), so structures use the 64-bit inode
 layouts on every macOS target.

@@ -17,8 +17,9 @@ age := object["Age"].(json.Number).Int64().unwrap();
   to its original width, and `f80` with enough digits to round-trip on x86-64
   only), structs (exported fields only), `map[string]any`,
   `mixed []any`, and dynamic `[]string`, `[]int`, `[]float`, and `[]bool`
-  arrays. Object keys are sorted. Complex numbers have no JSON form and are
-  errors.
+  arrays. Object keys are sorted. Built-in complex numbers have no JSON form and
+  are errors (defined types over complex reflect as structs unless converted to
+  a built-in complex type).
 - `Unmarshal(text string) Result<any>` decodes to null, bool, string, `Number`,
   `mixed []any`, or `map[string]any`. Duplicate object keys retain the last value.
 - `Valid(text string) bool` checks an entire JSON document.

@@ -141,6 +141,8 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!math.IsInf(real(sqRealAxis), 1) || !close(imag(sqRealAxis), -2e300)) t.Error("Pow preserves near-real-axis phase ratio");
     nearNegTwo := cmplx.Pow(complex(1e-300, 1e-200), complex(-1.9999999999999998, 0.0));
     if (!math.IsInf(imag(nearNegTwo), -1)) t.Error("Pow near -2 exponent does not snap residue to exact -2");
+    gap54 := cmplx.Pow(complex(5.551115123125783e-17, 1.0), complex(2.0, 0.0));
+    if (!close(imag(gap54), 1.1102230246251565e-16)) t.Error("Pow preserves near-axis imaginary component at gap 54");
     negThreeHalves := cmplx.Pow(complex(-1e308, 0.0), complex(1.5, 0.0));
     if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
     nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));

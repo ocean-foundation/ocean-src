@@ -513,19 +513,19 @@ func bigMulPow10(a *[]u64, power int) {
 }
 
 // bigBitLength returns the number of bits needed to represent a.
-func bigBitLength(a []u64) int {
-    if (len(a) == 0) return 0;
-    top := a[len(a) - 1];
-    length := (len(a) - 1) * 32;
+func bigBitLength(a *[]u64) int {
+    if (len(*a) == 0) return 0;
+    top := (*a)[len(*a) - 1];
+    length := (len(*a) - 1) * 32;
     for (; top != 0; top >>= 1) length++;
     return length;
 }
 
 // bigBit reports whether bit index of a is set.
-func bigBit(a []u64, index int) bool {
+func bigBit(a *[]u64, index int) bool {
     limb := index / 32;
-    if (index < 0 || limb >= len(a)) return false;
-    return ((a[limb] >> ((index % 32) -> u64)) & 1) != 0;
+    if (index < 0 || limb >= len(*a)) return false;
+    return (((*a)[limb] >> ((index % 32) -> u64)) & 1) != 0;
 }
 
 // bigShiftLeft returns a shifted left by count bits.
@@ -555,19 +555,19 @@ func bigShiftRightOne(a *[]u64) {
 
 // bigCompare returns -1, 0, or 1 as a is less than, equal to, or greater
 // than b.
-func bigCompare(a []u64, b []u64) int {
-    if (len(a) != len(b)) return len(a) < len(b) ? -1 : 1;
-    for (i := len(a) - 1; i >= 0; i--) {
-        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+func bigCompare(a *[]u64, b *[]u64) int {
+    if (len(*a) != len(*b)) return len(*a) < len(*b) ? -1 : 1;
+    for (i := len(*a) - 1; i >= 0; i--) {
+        if ((*a)[i] != (*b)[i]) return (*a)[i] < (*b)[i] ? -1 : 1;
     }
     return 0;
 }
 
 // bigSubtract sets a to a - b, for a >= b.
-func bigSubtract(a *[]u64, b []u64) {
+func bigSubtract(a *[]u64, b *[]u64) {
     borrow := 0 -> u64;
     for (i := 0; i < len(*a); i++) {
-        subtrahend := (i < len(b) ? b[i] : 0) + borrow;
+        subtrahend := (i < len(*b) ? (*b)[i] : 0) + borrow;
         if ((*a)[i] >= subtrahend) { (*a)[i] -= subtrahend; borrow = 0; }
         else { (*a)[i] = (*a)[i] + 4294967296 - subtrahend; borrow = 1; }
     }
@@ -576,25 +576,33 @@ func bigSubtract(a *[]u64, b []u64) {
 
 // bigTop returns a >> drop, which must fit in 128 bits, and whether any
 // dropped bit was set.
-func bigTop(a []u64, drop int) (varuint(128), bool) {
+func bigTop(a *[]u64, drop int) (varuint(128), bool) {
     value := 0 -> varuint(128);
-    for (i := bigBitLength(a) - 1; i >= drop; i--) value = shl(value, 1) | (bigBit(a, i) ? wideOne() : 0 -> varuint(128));
+    bitLen := bigBitLength(a);
+    for (i := bitLen - 1; i >= drop; i--) value = shl(value, 1) | (bigBit(a, i) ? wideOne() : 0 -> varuint(128));
     sticky := false;
-    for (i := 0; i < drop && i < bigBitLength(a); i++) { if (bigBit(a, i)) { sticky = true; break; } }
+    fullLimbs := drop / 32;
+    for (i := 0; i < fullLimbs && i < len(*a); i++) {
+        if ((*a)[i] != 0) { sticky = true; break; }
+    }
+    if (!sticky && drop > 0 && drop % 32 != 0 && fullLimbs < len(*a)) {
+        mask := ((1 -> u64) << ((drop % 32) -> u64)) - 1;
+        if (((*a)[fullLimbs] & mask) != 0) sticky = true;
+    }
     return value, sticky;
 }
 
 // bigDivide returns the quotient of numerator / divisor, which must fit in
 // 128 bits, and whether the remainder is nonzero.
 func bigDivide(numerator []u64, divisor []u64) (varuint(128), bool) {
-    shift := bigBitLength(numerator) - bigBitLength(divisor);
+    shift := bigBitLength(&numerator) - bigBitLength(&divisor);
     quotient := 0 -> varuint(128);
     if (shift < 0) return quotient, len(numerator) != 0;
     remainder := numerator;
     shifted := bigShiftLeft(divisor, shift);
     for (i := shift; i >= 0; i--) {
-        if (bigCompare(remainder, shifted) >= 0) {
-            bigSubtract(&remainder, shifted);
+        if (bigCompare(&remainder, &shifted) >= 0) {
+            bigSubtract(&remainder, &shifted);
             quotient |= shl(wideOne(), i);
         }
         bigShiftRightOne(&shifted);
@@ -713,15 +721,15 @@ func parseExact(digits string, decExp int, layout floatLayout, signBit varuint(1
     exponent := 0;
     if (decExp >= 0) {
         bigMulPow10(&number, decExp);
-        drop := bigBitLength(number) - (layout.precision + 2);
+        drop := bigBitLength(&number) - (layout.precision + 2);
         if (drop < 0) drop = 0;
-        quotient, sticky = bigTop(number, drop);
+        quotient, sticky = bigTop(&number, drop);
         exponent = drop;
     } else {
         divisor := []u64{1};
         bigMulPow10(&divisor, -decExp);
         // Scale so the quotient has precision + 3 or + 4 bits.
-        shift := layout.precision + 3 + bigBitLength(divisor) - bigBitLength(number);
+        shift := layout.precision + 3 + bigBitLength(&divisor) - bigBitLength(&number);
         if (shift >= 0) number = bigShiftLeft(number, shift);
         else divisor = bigShiftLeft(divisor, -shift);
         quotient, sticky = bigDivide(number, divisor);

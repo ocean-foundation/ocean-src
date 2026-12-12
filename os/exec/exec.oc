@@ -34,7 +34,8 @@ struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int;
 // Cancellation stops commands that use it from another thread. Keep it at a
 // stable address and never copy it after first use. Cancellation is permanent.
 struct Cancellation { mutex sync.Mutex; canceled bool; }
-// Cancel stops every command using c. It is safe to call from any thread.
+// Cancel requests cancellation, which Run, Wait, and WaitTimeout observe. It is
+// safe to call from any thread.
 func (c *Cancellation) Cancel() { c.mutex.Lock(); c.canceled = true; c.mutex.Unlock(); }
 // Canceled reports whether Cancel has been called.
 func (c *Cancellation) Canceled() bool {

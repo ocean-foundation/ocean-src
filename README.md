@@ -272,8 +272,10 @@ unchanged.
 including 18446744073709551615 for `uint`/`u64`.
 
 The other float types print with two decimal places like `float`: `f16`,
-`bf16`, `f128`, and `f80` (x86-64 only), exactly and without libc. Complex
-values print as `(re+imi)`, such as `(1.50-2.00i)`. `io.ParseFloat32`,
+`bf16`, `f128`, and `f80` (x86-64 only), exactly and without libc. Built-in
+complex values print as `(re+imi)`, such as `(1.50-2.00i)` (defined types over
+complex use struct formatting unless explicitly converted to a built-in complex
+type). `io.ParseFloat32`,
 `ParseFloat16`, `ParseBFloat16`, `ParseFloat128` and `ParseFloat80` parse
 with `ParseFloat`'s grammar, rounding once to the nearest value of their type
 (ties to even), and `io.FormatFloat32`, `FormatFloat16`, `FormatBFloat16`,

@@ -219,18 +219,19 @@ func Pow(x complex128, y complex128) complex128 {
         return complex(0.0, turn == 1 ? magnitude : -magnitude);
     }
     if (imag(y) == 0 && real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && n != 0) {
-        // When one component is dwarfed by the other by more than 2^55,
-        // Phase(x) rounds onto the dominant axis (losing the small ratio near
-        // pi/2 or underflowing near 0). Carry the scaled ratio through radial
-        // scaling so real exponents keep the small output component.
+        // When one component is dwarfed by the other by more than 2^30,
+        // atan(r) == r to >90 bits while Phase(x) can round onto the dominant
+        // axis (losing the small ratio near pi/2 or underflowing near 0).
+        // Carry the scaled ratio through radial scaling so real exponents keep
+        // the small output component.
         ma, ea := splitFloat(real(x));
         mb, eb := splitFloat(imag(x));
-        if (eb - ea < -55 || ea - eb < -55) {
-            smallImag := eb - ea < -55;
+        if (eb - ea < -30 || ea - eb < -30) {
+            smallImag := eb - ea < -30;
             mDelta := smallImag ? mb / ma : -ma / mb;
             eDelta := smallImag ? eb - ea : ea - eb;
             mn, en := splitFloat(n);
-            if (en + eDelta < -53) {
+            if (en + eDelta < -30) {
                 dominantLog := math.Log(math.Abs(smallImag ? ma : mb)) + ((smallImag ? ea : eb) -> float) * math.Ln2;
                 exponent := n * dominantLog;
                 c0, s0 := 1.0, 0.0;

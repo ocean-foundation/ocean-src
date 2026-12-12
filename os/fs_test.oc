@@ -149,8 +149,9 @@ func TestWindowsStatCharacterDevice(t *testing.T) {
     if ((nul.Mode & os.ModeType) != 0x2000 || nul.Perm() != 0 || nul.IsRegular() || nul.IsDir() || nul.IsSymlink())
         t.Errorf("Stat(NUL) mode = {}", nul.Mode);
     dir := scratch(t);
-    os.WriteFile(dir + "/ordinary", "x").unwrap();
-    ordinary := os.Stat(dir + "/ordinary").unwrap();
+    ordinaryPath := dir + os.PathSeparator() + "ordinary";
+    os.WriteFile(ordinaryPath, "x").unwrap();
+    ordinary := os.Stat(ordinaryPath).unwrap();
     if (!ordinary.IsRegular() || (ordinary.Mode & os.ModeType) != os.ModeRegular)
         t.Errorf("ordinary file mode = {}", ordinary.Mode);
 }
