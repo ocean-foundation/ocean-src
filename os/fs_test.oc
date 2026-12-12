@@ -128,7 +128,12 @@ func supportsFileIdentity(t *testing.T, path string) bool {
         }
         defer native.CloseHandle(handle);
         id: native.FileIdInfo;
-        if (extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0) return true;
+        if (extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0) {
+            for (i := 0; i < 16; i++) {
+                if (id.Id[i] != 0) return true;
+            }
+            return false;
+        }
         code := native.GetLastError();
         // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87).
         if (code == 1 || code == 50 || code == 87) return false;

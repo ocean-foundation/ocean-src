@@ -670,11 +670,14 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
             // When the prefix bounds round to adjacent finite values, compare
             // the original decimal directly against their exact midpoint.
             upperMag := upperVal & magMask;
-            if (!layout.explicitLead && upperMag == lowerMag + 1) {
+            sigBits := layout.precision - 1;
+            lowerOrdered := layout.explicitLead ? shl(shr(lowerMag, fractionBits), sigBits) | (lowerMag & lowMask(sigBits)) : lowerMag;
+            upperOrdered := layout.explicitLead ? shl(shr(upperMag, fractionBits), sigBits) | (upperMag & lowMask(sigBits)) : upperMag;
+            if (upperOrdered == lowerOrdered + 1) {
                 expBits := (shr(lowerMag, fractionBits) & lowMask(layout.exponentBits)) -> int;
                 mant := lowerMag & lowMask(fractionBits);
-                binExp := (expBits == 0 ? 1 : expBits) - layout.bias() - (layout.precision - 1);
-                if (expBits != 0) mant |= shl(wideOne(), fractionBits);
+                binExp := (expBits == 0 ? 1 : expBits) - layout.bias() - sigBits;
+                if (!layout.explicitLead && expBits != 0) mant |= shl(wideOne(), fractionBits);
                 midDigits, midScale := decimalDigits((mant << 1) | 1, binExp - 1);
                 cmp := compareParsedDecimal(decimal.digits, decimal.exponent, midDigits, midScale);
                 if (cmp < 0) return lower;

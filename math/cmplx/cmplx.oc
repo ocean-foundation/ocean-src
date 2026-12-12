@@ -237,11 +237,10 @@ func Pow(x complex128, y complex128) complex128 {
                 if (smallImag) {
                     if (real(x) < 0) {
                         r := math.Mod(n, 2.0);
-                        if (r < 0) r += 2.0;
                         if (r == 0) { c0 = 1.0; s0 = 0.0; }
-                        else if (r == 1.0) { c0 = -1.0; s0 = 0.0; }
-                        else if (r == 0.5) { c0 = 0.0; s0 = imag(x) > 0 ? 1.0 : -1.0; }
-                        else if (r == 1.5) { c0 = 0.0; s0 = imag(x) > 0 ? -1.0 : 1.0; }
+                        else if (r == 1.0 || r == -1.0) { c0 = -1.0; s0 = 0.0; }
+                        else if (r == 0.5 || r == -1.5) { c0 = 0.0; s0 = imag(x) > 0 ? 1.0 : -1.0; }
+                        else if (r == -0.5 || r == 1.5) { c0 = 0.0; s0 = imag(x) > 0 ? -1.0 : 1.0; }
                         else {
                             a0 := reducedProduct(math.Copysign(math.Pi, imag(x)), n);
                             c0 = math.Cos(a0); s0 = math.Sin(a0);
@@ -249,12 +248,11 @@ func Pow(x complex128, y complex128) complex128 {
                     }
                 } else {
                     r := math.Mod(n, 4.0);
-                    if (r < 0) r += 4.0;
                     sign := imag(x) > 0 ? 1.0 : -1.0;
                     if (r == 0) { c0 = 1.0; s0 = 0.0; }
-                    else if (r == 1.0) { c0 = 0.0; s0 = sign; }
-                    else if (r == 2.0) { c0 = -1.0; s0 = 0.0; }
-                    else if (r == 3.0) { c0 = 0.0; s0 = -sign; }
+                    else if (r == 1.0 || r == -3.0) { c0 = 0.0; s0 = sign; }
+                    else if (r == 2.0 || r == -2.0) { c0 = -1.0; s0 = 0.0; }
+                    else if (r == 3.0 || r == -1.0) { c0 = 0.0; s0 = -sign; }
                     else {
                         a0 := reducedProduct(math.Copysign(math.Pi / 2, imag(x)), n);
                         c0 = math.Cos(a0); s0 = math.Sin(a0);

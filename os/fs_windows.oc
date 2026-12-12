@@ -91,7 +91,7 @@ target windows {
         }
         info.inode = low -> int;
         info.inodeHigh = high -> int;
-        info.identified = true;
+        if (low != 0 || high != 0) info.identified = true;
     }
 
     // Keep the original UTF-16 spelling so deletion can address every name that
