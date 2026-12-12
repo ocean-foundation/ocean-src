@@ -93,6 +93,8 @@ func (state *widthState) widen() int {
     return added;
 }
 
+// advance returns how many cells scalar adds to the current grapheme
+// cluster's width.
 func (state *widthState) advance(scalar int) int {
     if (scalar == 8205) { state.joining = state.afterEmoji; state.modifiable = false; return 0; }
     if (scalar >= 127995 && scalar <= 127999) {
@@ -243,6 +245,8 @@ func paint(view string, previousView string, previousRows int, alternate bool, s
     if (payload == "") return "",rows;
     return "\x1b[?2026h"+payload+"\x1b[?2026l",rows;
 }
+// render writes the changes between previousView and view to output and
+// returns the zero-based final row offset used for subsequent cursor movement.
 func render(output os.File, view string, previousView string, previousRows int, alternate bool, size term.Size, force bool) Result<int> {
     text, rows := paint(view,previousView,previousRows,alternate,size,force);
     if (text != "") {

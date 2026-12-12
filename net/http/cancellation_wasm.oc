@@ -2,7 +2,9 @@ package http;
 // Keep Cancellation at a stable address. Never copy it after first use.
 // It is caller-owned and can cancel several requests; cancellation is permanent.
 struct Cancellation { canceled bool; }
+// Cancel cancels every request using c.
 func (c *Cancellation) Cancel() { c.canceled = true; }
+// Canceled reports whether Cancel has been called.
 func (c *Cancellation) Canceled() bool {
     return c.canceled;
 }

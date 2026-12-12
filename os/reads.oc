@@ -2,6 +2,7 @@ package os;
 
 struct ReadResult { Bytes array<i8>; End bool; }
 
+// IsBinary reports whether file is open in a binary mode.
 func (file File) IsBinary() bool {
     if (!file.IsOpen()) return false;
     index := file.slot;

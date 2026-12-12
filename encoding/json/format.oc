@@ -64,6 +64,7 @@ func Indent(text string, prefix string, indent string) Result<string> {
     return Result<string>.value(out -> string);
 }
 
+// newline appends a line break, prefix, and depth copies of indent to out.
 func newline(out *[]i8, prefix string, indent string, depth int) {
     (*out).append('\n');
     (*out).append(prefix...);

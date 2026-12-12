@@ -13,6 +13,7 @@ EndOfInput: string = "json: end of input";
 // Encoder writes a stream of JSON documents, one per line.
 struct Encoder { out Writer; prefix string; indent string; }
 
+// NewEncoder returns an Encoder that writes compact documents to out.
 func NewEncoder(out Writer) Encoder { e: Encoder; e.out = out; return e; }
 
 // SetIndent makes later Encode calls format like MarshalIndent. Empty strings
@@ -35,6 +36,7 @@ func (e *Encoder) Encode(value any) Result<bool> {
 // only the document being decoded.
 struct Decoder { in Reader; buffer []i8; pos int; eof bool; failure string; reported bool; }
 
+// NewDecoder returns a Decoder that reads documents from in.
 func NewDecoder(in Reader) Decoder { d: Decoder; d.in = in; return d; }
 
 // fill reads one more chunk; it returns false at end of input or on an error,
@@ -49,7 +51,9 @@ func (d *Decoder) fill() bool {
     return true;
 }
 
+// blank reports whether c is JSON whitespace.
 func blank(c i8) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+// delimiter reports whether c ends a bare literal such as a number or true.
 func delimiter(c i8) bool {
     return blank(c) || c == ',' || c == ':' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"';
 }

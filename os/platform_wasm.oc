@@ -1,4 +1,0 @@
-package os;
-
-func OS() string { return "js"; }
-func Arch() string { return "wasm"; }

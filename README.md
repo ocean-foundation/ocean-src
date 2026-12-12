@@ -271,6 +271,18 @@ unchanged.
 `u32`, `u16`, and `u8` values as decimal strings across their full ranges,
 including 18446744073709551615 for `uint`/`u64`.
 
+The other float types print with two decimal places like `float`: `f16`,
+`bf16`, `f128`, and `f80` (x86-64 only), exactly and without libc. Built-in
+complex values print as `(re+imi)`, such as `(1.50-2.00i)` (defined types over
+complex use struct formatting unless explicitly converted to a built-in complex
+type). `io.ParseFloat32`,
+`ParseFloat16`, `ParseBFloat16`, `ParseFloat128` and `ParseFloat80` parse
+with `ParseFloat`'s grammar, rounding once to the nearest value of their type
+(ties to even), and `io.FormatFloat32`, `FormatFloat16`, `FormatBFloat16`,
+`FormatFloat128` and `FormatFloat80` print up to 9, 5, 4, 36 and 21 significant
+digits that round-trip finite values, and `inf`/`-inf` for infinities. The `nan` spelling
+canonicalizes NaNs and does not preserve their payloads.
+
 ## Native threads and synchronization
 
 `threads` provides native function spawning, completion queries, joins, explicit
@@ -280,6 +292,18 @@ whole process and all threads, without running deferred calls.
 
 Use these packages with the matching updated compiler. Linux/macOS use pthreads
 and Windows uses Win32 APIs; Wasm rejects native threading and synchronization.
+
+JavaScript/Wasm hosts using `io` float formatting (including `FormatFloat`) must
+provide the compiler-rt integer shift imports `env.__ashlti3` and
+`env.__lshrti3`. The merged C-interop compiler still emits these imports even
+though the formatter splits variable shifts into 64-bit halves. Each helper
+takes `(resultPointer: i32, low: i64, high: i64, shift: i32)`, returns nothing,
+and stores the 128-bit result as two little-endian 64-bit halves in linear
+memory. The JavaScript host uses BigInt for the i64 arguments. See
+[`net/http/tests/wasm.py`](net/http/tests/wasm.py) for working implementations
+and the other compiler-rt helpers a program may require. Hosts should inspect
+`WebAssembly.Module.imports` for their compiled module; missing helpers prevent
+instantiation, even before the formatting function runs.
 Only programs requiring the native runtime receive it and POSIX `-pthread`
 linking. See [threads](threads/README.md) and [sync](sync/README.md) for API,
 cancellation, ownership, and shutdown behavior.
@@ -294,14 +318,16 @@ Commands use native threads; updates stay on the application thread. See the
 for lifecycle, I/O, and cancellation rules.
 
 [`time`](time/README.md) provides `Sleep(nanoseconds int)` and nanosecond-based
-units: `time.Sleep(10 * time.Millisecond)`. Unit values are ordinary exported
-integers, treated as constants by convention until Ocean gains constant declarations.
+units: `time.Sleep(10 * time.Millisecond)`. Unit values are
+`const int` bindings.
 
 [`math`](math/README.md) provides floating-point trigonometry, powers,
 logarithms, roots, rounding, and IEEE helpers without C extern functions.
 `math.Pow(x float, y float) float` accepts fractional exponents. Native assembly
 accelerates fractional powers on x86-64 and square roots on supported native
-architectures; portable Ocean routines cover the remaining paths.
+architectures; portable Ocean routines cover the remaining paths. It also
+converts the other float types to and from their bits, and
+[`math/cmplx`](math/cmplx/README.md) provides complex128 functions.
 
 ## HTTP, JSON, and processes
 
