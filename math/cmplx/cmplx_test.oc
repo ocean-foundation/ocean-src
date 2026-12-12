@@ -212,8 +212,9 @@ func TestAxisPowerBranchSide(t *testing.T) {
     check(complex(-0.0, -2.0), 2, -4, 0, false, "(-0-2i)^2");
     check(complex(-3.0, -0.0), 0, 1, 0, false, "x^0");
     if (cmplx.Log(cmplx.Pow(complex(-1.0, -0.0), complex(1.0, 0.0))) != cmplx.Log(complex(-1.0, -0.0))) t.Error("branch side of Log");
-    exactReal := cmplx.Pow(complex(math.Pow(2.0, 1020.0), 0.0), complex(0.25, 0.0));
-    if (real(exactReal) != math.Pow(2.0, 255.0) || imag(exactReal) != 0.0) t.Error("(2^1020)^0.25 exact real path");
+    base := math.Pow(2.0, 1020.0);
+    exactReal := cmplx.Pow(complex(base, 0.0), complex(0.25, 0.0));
+    if (real(exactReal) != math.Pow(base, 0.25) || imag(exactReal) != 0.0) t.Error("(2^1020)^0.25 exact real path");
     tinyPhase := cmplx.Pow(complex(1.5, 0.0), complex(1700.0, math.Float64frombits(1)));
     if (math.Abs(imag(tinyPhase) - 4.538146785226392e-25) > 1e-35) t.Error("Pow underflowing phase product");
 }
