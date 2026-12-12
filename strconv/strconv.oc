@@ -5,6 +5,7 @@ package strconv;
 
 func digit(value int) i8 { return "0123456789abcdefghijklmnopqrstuvwxyz"[value]; }
 
+// checkBase panics unless base is from 2 to 36.
 func checkBase(base int) {
     if (base < 2 || base > 36) panic "strconv: base must be from 2 to 36";
 }
@@ -40,6 +41,7 @@ func FormatUint(n uint, base int) string {
     return digits[i:] -> string;
 }
 
+// digitValue returns the value of the digit c in bases up to 36, or 99.
 func digitValue(c i8) int {
     if (c >= '0' && c <= '9') return (c - '0') -> int;
     if (c >= 'a' && c <= 'z') return (c - 'a') -> int + 10;
@@ -124,6 +126,7 @@ func Quote(text string) string {
     return out -> string;
 }
 
+// appendRune appends the UTF-8 encoding of r to out.
 func appendRune(out *[]i8, r int) {
     if (r < 128) { (*out).append(r -> i8); return; }
     if (r < 2048) { (*out).append((192 | (r >> 6)) -> i8, (128 | (r & 63)) -> i8); return; }

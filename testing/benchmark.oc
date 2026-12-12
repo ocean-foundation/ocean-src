@@ -22,9 +22,11 @@ struct BenchmarkResult { N int; T int; Bytes int; }
 // benchmark, in nanoseconds.
 DefaultBenchmarkTime: int = time.Second;
 
+// StartTimer resumes timing. Timing starts automatically.
 func (b *B) StartTimer() {
     if (!b.timing) { b.started = time.Monotonic(); b.timing = true; }
 }
+// StopTimer pauses timing, for work that should not be measured.
 func (b *B) StopTimer() {
     if (b.timing) { b.elapsed += time.Monotonic() - b.started; b.timing = false; }
 }
@@ -42,6 +44,7 @@ func (b *B) Elapsed() int {
 // SetBytes records how many bytes one iteration processes, for MB/s.
 func (b *B) SetBytes(n int) { b.bytes = n; }
 
+// round runs f once with N set to n and measures it.
 func (b *B) round(f func(*B), n int) {
     b.N = n; b.elapsed = 0; b.timing = false;
     b.StartTimer();
@@ -66,12 +69,14 @@ func (r BenchmarkResult) String() string {
     return text;
 }
 
+// perOp formats the nanoseconds per iteration, with two decimals below 100.
 func perOp(r BenchmarkResult) string {
     if (r.N <= 0) return "0";
     if (r.T / r.N >= 100) return io.Sprint(r.T / r.N);
     return fixed2((r.T -> float) / (r.N -> float));
 }
 
+// fixed2 formats value with two decimal places.
 func fixed2(value float) string {
     scaled := (value * 100.0 + 0.5) -> int;
     cents := io.Sprint(scaled % 100);
@@ -79,6 +84,7 @@ func fixed2(value float) string {
     return io.Sprint(scaled / 100) + "." + cents;
 }
 
+// pad right-aligns text to width with spaces.
 func pad(text string, width int) string {
     for (len(text) < width) text = " " + text;
     return text;

@@ -1,11 +1,10 @@
 package time;
 
-// Nanosecond-based units. Ocean has no const declarations yet; treat these
-// exported integer bindings as constants and do not assign to them.
-Nanosecond: int = 1;
-Microsecond: int = 1000;
-Millisecond: int = 1000000;
-Second: int = 1000000000;
+// Nanosecond-based units.
+Nanosecond: const int = 1;
+Microsecond: const int = 1000;
+Millisecond: const int = 1000000;
+Second: const int = 1000000000;
 
 struct timespec { seconds int; nanoseconds int; }
 

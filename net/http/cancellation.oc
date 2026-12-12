@@ -1,18 +1,24 @@
 package http;
 import "time";
+// WithCancel returns a copy of r that cancel can cancel.
 func (r Request) WithCancel(cancel *Cancellation) Request {
     copy := r; copy.Cancel = cancel; return copy;
 }
+// NewRequestWithCancel is NewRequest with a Cancellation attached.
 func NewRequestWithCancel(cancel *Cancellation, method string, url string, body string) Result<Request> {
     result := NewRequest(method, url, body);
     if (result.hasError()) return result;
     return Result<Request>.value(result.unwrap().WithCancel(cancel));
 }
+// interruption returns why a request should stop (canceled or past its
+// deadline), or an empty string.
 func interruption(cancel *Cancellation, deadline int) string {
     if (cancel != zero(*Cancellation) && cancel.Canceled()) return "http: request canceled";
     if (deadline > 0 && time.Monotonic() >= deadline) return "http: timeout exceeded";
     return "";
 }
+// deadlineFor returns the monotonic deadline timeout nanoseconds from now,
+// or 0 when timeout is not positive.
 func deadlineFor(timeout int) int {
     if (timeout <= 0) return 0;
     start := time.Monotonic();

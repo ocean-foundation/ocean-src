@@ -21,8 +21,7 @@ func main() {
 | `Millisecond` | 1,000,000 |
 | `Second` | 1,000,000,000 |
 
-Ocean currently has no constant declaration. These are exported integer bindings
-used as constants by convention; do not assign to them. Duration arithmetic is
+These are `const int` bindings, so assigning to them is a compile error. Duration arithmetic is
 ordinary signed 64-bit integer arithmetic; ensure products fit in `int`.
 
 Linux x86-64/AArch64/RISC-V64 use native nanosleep system calls. macOS

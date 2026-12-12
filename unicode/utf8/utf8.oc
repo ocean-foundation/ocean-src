@@ -3,11 +3,11 @@ package utf8;
 // UTF-8 encoding and decoding of code points held in an int.
 
 // RuneError (U+FFFD) is returned for invalid or truncated input.
-RuneError := 65533;
+RuneError: const int = 65533;
 // MaxRune is the largest Unicode code point.
-MaxRune := 1114111;
+MaxRune: const int = 1114111;
 // UTFMax is the longest encoding in bytes.
-UTFMax := 4;
+UTFMax: const int = 4;
 
 // Decode decodes the UTF-8 sequence starting at byte offset at in text and
 // returns the code point and its length in bytes. Invalid, overlong,

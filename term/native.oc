@@ -1,19 +1,22 @@
 package term;
-import "os";
 
-// Kernel ABI: Linux termios (36 bytes), Darwin termios (72 bytes), or a
-// Win32 console mode DWORD. Nine contiguous 64-bit words preserve all 72
-// bytes without relying on Ocean collection headers at the native boundary.
-struct settings { a, b, c, d, e, f, g, h, i int; }
+// Terminal settings as the kernel or console API reads and writes them: the
+// Linux kernel termios (TCGETS, 36 bytes), Darwin termios (72 bytes), or a
+// Win32 console mode DWORD.
+target linux { type flag = u32; struct settings { iflag, oflag, cflag, lflag u32; line u8; cc buffer<u8, 19>; } }
+target macos { type flag = u64; struct settings { iflag, oflag, cflag, lflag u64; cc buffer<u8, 20>; ispeed, ospeed u64; } }
+target windows, js { type flag = u32; struct settings { mode u32; } }
 
-// 1 Linux, 2 macOS, 3 Windows, 0 unsupported (Wasm).
-func platform() int {
-    system := os.OS();
-    if (system == "linux") return 1;
-    if (system == "macos") return 2;
-    if (system == "windows") return 3;
-    return 0;
+// struct winsize (TIOCGWINSZ) and CONSOLE_SCREEN_BUFFER_INFO.
+struct windowSize { rows, columns, xpixels, ypixels u16; }
+struct consoleInfo {
+    sizeX, sizeY, cursorX, cursorY i16; attributes u16;
+    left, top, right, bottom, maxX, maxY i16;
 }
+
+// ioctl requests: TCGETS/TIOCGETA, TCSETS/TIOCSETA, TIOCGWINSZ.
+target linux { getRequest: const int = 21505; setRequest: const int = 21506; sizeRequest: const int = 21523; }
+target macos { getRequest: const int = 1078490131; setRequest: const int = 2152231956; sizeRequest: const int = 1074295912; }
 
 // Returns negative errno-style status; -4096 means unsupported target.
 func control(handle int, request int, data *void) int {
@@ -161,17 +164,4 @@ func console(handle int, operation int, data *void) int {
         str x22, ${result}
     }
     return result;
-}
-
-func word(state settings, offset int, width int) int {
-    raw: *void = &state;
-    bytes := raw -> buffer<u8>;
-    value := 0;
-    for (i := 0; i < width; i++) value |= (bytes[offset + i]->int) << (8 * i);
-    return value;
-}
-func putWord(state *settings, offset int, width int, value int) {
-    raw: *void = state;
-    bytes := raw -> buffer<u8>;
-    for (i := 0; i < width; i++) bytes[offset + i] = (value >> (8 * i))->u8;
 }

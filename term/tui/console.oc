@@ -48,6 +48,7 @@ func outputMode(handle int) Result<int> {
     return Result<int>.value(result);
 }
 
+// setOutputMode sets the Windows console output mode of handle.
 func setOutputMode(handle int, mode int) Result<bool> {
     result := 1;
     asm x86_64/windows {
@@ -82,4 +83,5 @@ func setOutputMode(handle int, mode int) Result<bool> {
     if (result == 0) return Result<bool>.error("could not set console output mode");
     return Result<bool>.value(true);
 }
+// restoreOutputMode restores the console output mode of output.
 func restoreOutputMode(output os.File, mode int) { setOutputMode(output.NativeHandle(), mode).unwrap(); }

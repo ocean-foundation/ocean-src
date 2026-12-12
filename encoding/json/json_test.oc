@@ -57,3 +57,20 @@ func TestUTF8AndEscapes(t *testing.T) {
     invalid := []i8{-64, -128} -> string;
     if (!Marshal(invalid).hasError() || Valid("\"" + invalid + "\"")) t.Fatal("invalid UTF-8 accepted");
 }
+
+func TestMarshalWideFloats(t *testing.T) {
+    half: f16 = 0.5;
+    brain: bf16 = -2.5;
+    tenth: f128 = 0.1;
+    if (Marshal(half).unwrap() != "0.5" || Marshal(brain).unwrap() != "-2.5") t.Error("f16 and bf16");
+    if (Marshal(tenth).unwrap() != "0.100000000000000000000000000000000005") t.Errorf("f128: {}", Marshal(tenth).unwrap());
+    target x86_64 {
+        ten: f80 = 10.0;
+        if (Marshal(ten).unwrap() != "10.0") t.Errorf("f80: {}", Marshal(ten).unwrap());
+    }
+    inf: f128 = 1.0 / 0.0;
+    if (!Marshal(inf).hasError()) t.Error("non-finite f128");
+    if (!Marshal(complex(1.0, 2.0)).hasError()) t.Error("complex values have no JSON form");
+    number := Number{"0.1"};
+    if (number.Float128().unwrap() != tenth || number.Float32().unwrap() != (0.1 -> f32)) t.Error("Number widths");
+}

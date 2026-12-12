@@ -28,6 +28,7 @@ func HasSuffix(text string, suffix string) bool {
     return true;
 }
 
+// matchesAt reports whether needle occurs in text at offset at.
 func matchesAt(text *string, needle *string, at int) bool {
     for (j := 0; j < len(*needle); j++) { if ((*text)[at + j] != (*needle)[j]) return false; }
     return true;
@@ -57,6 +58,7 @@ func indexFrom(text *string, needle *string, from int) int {
     return -1;
 }
 
+// hashByte returns byte i of text as an unsigned hash input.
 func hashByte(text *string, i int) u32 { return ((*text)[i] -> u8) -> u32; }
 
 // indexRabinKarp is indexFrom using a rolling hash over a window of len(needle).
@@ -80,6 +82,7 @@ func indexRabinKarp(text *string, needle *string, from int) int {
     return -1;
 }
 
+// hasByte reports whether c occurs in set.
 func hasByte(set *string, c i8) bool {
     for (i := 0; i < len(*set); i++) { if ((*set)[i] == c) return true; }
     return false;
@@ -338,6 +341,7 @@ func ToUpper(text string) string {
     return bytes -> string;
 }
 
+// lowerByte returns c in lower case if it is an ASCII letter.
 func lowerByte(c i8) i8 { if (c >= 'A' && c <= 'Z') return c + 32; return c; }
 
 // EqualFold reports whether a and b are equal, ignoring ASCII case.
