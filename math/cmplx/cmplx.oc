@@ -240,8 +240,10 @@ func Pow(x complex128, y complex128) complex128 {
             }
             if (en + eDelta < -30 && imagDeltaSmall) {
                 dominantLog := math.Log(math.Abs(smallImag ? ma : mb)) + ((smallImag ? ea : eb) -> float) * math.Ln2;
+                fullLog, _, _, _ := logMagnitude(x);
+                logBase := dominantLog == 0 ? fullLog : dominantLog;
                 theta0 := smallImag ? (real(x) < 0 ? math.Copysign(math.Pi, imag(x)) : 0.0) : math.Copysign(math.Pi / 2, imag(x));
-                exponent := m == 0 ? n * dominantLog : n * dominantLog - m * theta0;
+                exponent := m == 0 ? n * logBase : n * logBase - m * theta0;
                 if (!math.IsFinite(exponent)) {
                     exponent = ((n / 1024) * dominantLog - (m / 1024) * theta0) * 1024;
                 }
@@ -271,7 +273,7 @@ func Pow(x complex128, y complex128) complex128 {
                     }
                 }
                 if (m != 0) {
-                    phaseM := reducedProduct(dominantLog, m);
+                    phaseM := reducedProduct(fullLog, m);
                     cm, sm := math.Cos(phaseM), math.Sin(phaseM);
                     cNew := c0 * cm - s0 * sm;
                     sNew := s0 * cm + c0 * sm;
@@ -292,6 +294,16 @@ func Pow(x complex128, y complex128) complex128 {
     // apply it to the phase factors without forming the radius.
     firstAngle := reducedProduct(theta, n);
     secondAngle := imag(y) == 0 ? 0.0 : reducedProduct(logModulus, imag(y));
+    if (logModulus == 0 && shift == 0 && imag(y) != 0 && math.IsFinite(imag(y)) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
+        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
+        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
+        if (u == 1.0 && v > 0) {
+            // log|x| = 0.5 * v^2 underflows in float64, but imag(y) * 0.5 * v^2 can fit.
+            mv, ev := splitFloat(v);
+            mm, em := splitFloat(imag(y));
+            secondAngle = ldexp(0.5 * mm * mv * mv, em + 2 * ev);
+        }
+    }
     angle := firstAngle + secondAngle;
     if (math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
         angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);

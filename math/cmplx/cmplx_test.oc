@@ -149,6 +149,11 @@ func TestUnbalancedComponents(t *testing.T) {
     if (math.Abs(imag(nonAxisCorr) - 1.1641455611319503e-10) > 1e-14) t.Error("Pow retains angular correction when base phase is nonzero");
     nonRealExp := cmplx.Pow(complex(1e100, 1e200), complex(2.0, 1e-300));
     if (!math.IsInf(real(nonRealExp), -1) || !close(imag(nonRealExp), 2e300)) t.Error("Pow preserves scaled phase for nonreal exponents");
+    r40 := math.Pow(2.0, -40.0);
+    minorLogPhase := cmplx.Pow(complex(1.0, r40), complex(math.Pow(2.0, -80.0), r40));
+    if (!close(imag(minorLogPhase), 1.128474576789396e-36)) t.Error("Pow includes minor component in nonreal phaseM");
+    scaledLogPhase := cmplx.Pow(complex(1.0, 1e-200), complex(0.0, 1e200));
+    if (!close(imag(scaledLogPhase), 1.8393972058572116e-201)) t.Error("Pow preserves scaled underflowing log in phase multiplication");
     negThreeHalves := cmplx.Pow(complex(-1e308, 0.0), complex(1.5, 0.0));
     if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
     nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));

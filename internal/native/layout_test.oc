@@ -54,7 +54,9 @@ func TestWindowsLayouts(t *testing.T) {
     basic: native.FileBasicInfo;
     if (sizeof(native.FileBasicInfo) != 40 || offset(&basic.LastWriteTime, &basic) != 16)
         t.Error("FILE_BASIC_INFO layout");
-    if (sizeof(native.FileStandardInfo) != 24) t.Error("FILE_STANDARD_INFO size");
+    standard: native.FileStandardInfo;
+    if (sizeof(native.FileStandardInfo) != 24 || offset(&standard.EndOfFile, &standard) != 8)
+        t.Error("FILE_STANDARD_INFO layout");
     entry: native.FileFullDirInfo;
     if (offset(&entry.NameLength, &entry) != 60 || offset(&entry.Name, &entry) != 68)
         t.Error("FILE_FULL_DIR_INFO field offsets");
