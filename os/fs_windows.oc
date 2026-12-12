@@ -15,17 +15,30 @@ target windows {
         return operationError(operation, path, windowsErrorText(code -> int));
     }
 
+    func windowsDriveRoot(path string) bool {
+        start := 0;
+        if (len(path) >= 4 && windowsPathSeparator(path[0]) && windowsPathSeparator(path[1]) &&
+            (path[2] == '?' || path[2] == '.') && windowsPathSeparator(path[3])) start = 4;
+        if (len(path) < start + 3 || path[start + 1] != ':' || !windowsPathSeparator(path[start + 2])) return false;
+        letter := path[start] | 32;
+        if (letter < 'a' || letter > 'z') return false;
+        for (i := start + 3; i < len(path); i++) {
+            if (!windowsPathSeparator(path[i])) return false;
+        }
+        return true;
+    }
+
     func windowsStat(path string, data *[]i8, follow bool) Result<FileInfo> {
         operation := follow ? "stat" : "lstat";
         // Read metadata and identity through one handle; Stat follows the final link.
         // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS; Lstat adds OPEN_REPARSE_POINT.
         handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
         if (handle == -1 || handle == 0) {
-            // When opening a UNC share root fails (for a reason other than
-            // access denial), report it as a directory with unavailable
-            // metadata (Size 0, ModTime 0, unidentified) if GetDriveTypeW
-            // identifies it as DRIVE_REMOTE.
-            if (code != 5 && windowsUNCShareRoot(path) && windowsIsRemoteDrive(path)) {
+            // When opening a UNC share root or mapped drive root fails (for a
+            // reason other than access denial), report it as a directory with
+            // unavailable metadata (Size 0, ModTime 0, unidentified) if
+            // GetDriveTypeW identifies it as DRIVE_REMOTE.
+            if (code != 5 && (windowsUNCShareRoot(path) || windowsDriveRoot(path)) && windowsIsRemoteDrive(path)) {
                 return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: ModeDir | 0x1ff});
             }
             return Result<FileInfo>.error(windowsFileError(operation, path, code));
@@ -91,7 +104,8 @@ target windows {
         }
         info.inode = low -> int;
         info.inodeHigh = high -> int;
-        if (low != 0 || high != 0) info.identified = true;
+        allOnes := (0 -> uint) - 1;
+        if ((low != 0 || high != 0) && (low != allOnes || high != allOnes)) info.identified = true;
     }
 
     // Keep the original UTF-16 spelling so deletion can address every name that

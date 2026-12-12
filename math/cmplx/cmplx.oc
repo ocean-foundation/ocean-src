@@ -68,6 +68,7 @@ func expTimes(a float, t float) float {
     k := math.Floor(a / math.Ln2) -> int;
     // Cody-Waite: k * ln2 in two parts keeps the reduced argument exact.
     m := math.Exp((a - (k -> float) * 6.93147180369123816490e-01) - (k -> float) * 1.90821492927058770002e-10);
+    if (m < 1.0) { m *= 2.0; k--; }
     if (k > 0) return ldexp(t, k) * m;
     return ldexp(t * m, k);
 }
@@ -260,8 +261,9 @@ func Pow(x complex128, y complex128) complex128 {
                     }
                 }
                 deltaExp := exponent + ((eDelta + en) -> float) * math.Ln2;
-                re := c0 != 0 ? expTimes(exponent, c0) : expTimes(deltaExp, -s0 * mn * mDelta);
-                im := s0 != 0 ? expTimes(exponent, s0) : expTimes(deltaExp, c0 * mn * mDelta);
+                dAngle := ldexp(mn * mDelta, eDelta + en);
+                re := c0 != 0 ? expTimes(exponent, c0 - s0 * dAngle) : expTimes(deltaExp, -s0 * mn * mDelta);
+                im := s0 != 0 ? expTimes(exponent, s0 + c0 * dAngle) : expTimes(deltaExp, c0 * mn * mDelta);
                 return complex(re, im);
             }
         }
