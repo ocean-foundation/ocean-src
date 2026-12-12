@@ -219,12 +219,13 @@ func Pow(x complex128, y complex128) complex128 {
         if (math.Signbit(imag(x))) turn = (4 - turn) % 4;
         return complex(0.0, turn == 1 ? magnitude : -magnitude);
     }
-    if (imag(y) == 0 && real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && n != 0) {
+    m := imag(y);
+    if (real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && math.IsFinite(m) && n != 0) {
         // When one component is dwarfed by the other by more than 2^30,
         // atan(r) == r to >90 bits while Phase(x) can round onto the dominant
         // axis (losing the small ratio near pi/2 or underflowing near 0).
-        // Carry the scaled ratio through radial scaling so real exponents keep
-        // the small output component.
+        // Carry the scaled ratio through radial scaling so exponents keep the
+        // small output component.
         ma, ea := splitFloat(real(x));
         mb, eb := splitFloat(imag(x));
         if (eb - ea < -30 || ea - eb < -30) {
@@ -232,9 +233,18 @@ func Pow(x complex128, y complex128) complex128 {
             mDelta := smallImag ? mb / ma : -ma / mb;
             eDelta := smallImag ? eb - ea : ea - eb;
             mn, en := splitFloat(n);
-            if (en + eDelta < -30) {
+            imagDeltaSmall := m == 0;
+            if (!imagDeltaSmall) {
+                _, em := splitFloat(m);
+                imagDeltaSmall = em + eDelta < -53;
+            }
+            if (en + eDelta < -30 && imagDeltaSmall) {
                 dominantLog := math.Log(math.Abs(smallImag ? ma : mb)) + ((smallImag ? ea : eb) -> float) * math.Ln2;
-                exponent := n * dominantLog;
+                theta0 := smallImag ? (real(x) < 0 ? math.Copysign(math.Pi, imag(x)) : 0.0) : math.Copysign(math.Pi / 2, imag(x));
+                exponent := m == 0 ? n * dominantLog : n * dominantLog - m * theta0;
+                if (!math.IsFinite(exponent)) {
+                    exponent = ((n / 1024) * dominantLog - (m / 1024) * theta0) * 1024;
+                }
                 c0, s0 := 1.0, 0.0;
                 if (smallImag) {
                     if (real(x) < 0) {
@@ -259,6 +269,13 @@ func Pow(x complex128, y complex128) complex128 {
                         a0 := reducedProduct(math.Copysign(math.Pi / 2, imag(x)), n);
                         c0 = math.Cos(a0); s0 = math.Sin(a0);
                     }
+                }
+                if (m != 0) {
+                    phaseM := reducedProduct(dominantLog, m);
+                    cm, sm := math.Cos(phaseM), math.Sin(phaseM);
+                    cNew := c0 * cm - s0 * sm;
+                    sNew := s0 * cm + c0 * sm;
+                    c0 = cNew; s0 = sNew;
                 }
                 deltaExp := exponent + ((eDelta + en) -> float) * math.Ln2;
                 dAngle := ldexp(mn * mDelta, eDelta + en);

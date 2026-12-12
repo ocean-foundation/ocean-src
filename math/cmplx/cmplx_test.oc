@@ -147,6 +147,8 @@ func TestUnbalancedComponents(t *testing.T) {
     if (!math.IsFinite(real(expMax)) || !close(real(expMax), 1.7976931348622732e308)) t.Error("Exp stays finite near max binary64 exponent");
     nonAxisCorr := cmplx.Pow(complex(5.820766091346741e-11, 1.0), complex(2.0000000000000004, 0.0));
     if (math.Abs(imag(nonAxisCorr) - 1.1641455611319503e-10) > 1e-14) t.Error("Pow retains angular correction when base phase is nonzero");
+    nonRealExp := cmplx.Pow(complex(1e100, 1e200), complex(2.0, 1e-300));
+    if (!math.IsInf(real(nonRealExp), -1) || !close(imag(nonRealExp), 2e300)) t.Error("Pow preserves scaled phase for nonreal exponents");
     negThreeHalves := cmplx.Pow(complex(-1e308, 0.0), complex(1.5, 0.0));
     if (real(negThreeHalves) != 0 || !math.IsInf(imag(negThreeHalves), -1)) t.Error("Pow(-1e308, 1.5) keeps zero real part");
     nearUnit := cmplx.Pow(complex(1.0, 1e-8), complex(1e20, 0.0));

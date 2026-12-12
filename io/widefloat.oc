@@ -650,10 +650,12 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
     if (magnitude > (bias + 1) * 30103 / 100000) return Result<varuint(128)>.error("float out of range");
     if (magnitude < (minExponent - layout.precision) * 30103 / 100000 - 1) return Result<varuint(128)>.value(signBit);
 
-    // When a long decimal prefix already decides rounding, compare its lower
-    // and upper bounds before building large integers for thousands of digits.
+    // When a long decimal tail already decides rounding, compare its lower
+    // and upper prefix bounds before building large integers for thousands of
+    // digits. Modest-length inputs go straight to parseExact so extreme
+    // exponents do not expand a full midpoint unnecessarily.
     prefixLimit := layout.digits + 8;
-    if (len(decimal.digits) > prefixLimit) {
+    if (len(decimal.digits) > prefixLimit + 64) {
         prefix := decimal.digits[:prefixLimit];
         prefixExp := decimal.exponent + (len(decimal.digits) - prefixLimit);
         lower := parseExact(prefix, prefixExp, layout, signBit);

@@ -17,11 +17,13 @@ extern func second_count(workers i32) i32 {
         threads.Spawn(func() {
             defer groupp.Done();
             lockp.Lock();
-            (*countsp)["seen"] += 1;
-            lockp.Unlock();
+            defer lockp.Unlock();
+            n, _ := (*countsp)["seen"];
+            (*countsp)["seen"] = n + 1;
         });
     }
     group.Wait();
-    return counts["seen"] -> i32;
+    total, _ := counts["seen"];
+    return total -> i32;
 }
 extern func second_argc() i32 { return len(os.Args()) -> i32; }
