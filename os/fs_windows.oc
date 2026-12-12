@@ -88,11 +88,16 @@ target windows {
         return Result<FileInfo>.value(info);
     }
 
-    // Identity is optional on filesystems without FileIdInfo. Never substitute
-    // the legacy 64-bit file index: it is not guaranteed unique on ReFS.
+    // Identity is optional on filesystems without FileIdInfo and omitted on
+    // remote/network handles (FileRemoteProtocolInfo), where volume serials are
+    // not unique across servers. Never substitute the legacy 64-bit file index:
+    // it is not guaranteed unique on ReFS.
     func windowsHandleIdentity(info *FileInfo, handle int) {
         query := windowsKernelSymbol("GetFileInformationByHandleEx");
         if (query == 0) return;
+        // FileRemoteProtocolInfo (13) succeeds only for remote handles (SMB, etc.).
+        remote := native.Zeroed(128);
+        if ((windowsCall(query, handle, 13, native.Address(&remote), len(remote)) -> i32) != 0) return;
         information: native.FileIdInfo;
         if ((windowsCall(query, handle, 18, (&information) -> int, sizeof(information)) -> i32) == 0) return;
         info.device = information.VolumeSerialNumber -> int;

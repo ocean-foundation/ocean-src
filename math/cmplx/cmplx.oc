@@ -121,7 +121,12 @@ func logMagnitude(z complex128) (float, float, int, bool) {
     if (shift == 0 && math.IsFinite(real(z)) && math.IsFinite(imag(z))) {
         u := math.Max(math.Abs(real(z)), math.Abs(imag(z)));
         v := math.Min(math.Abs(real(z)), math.Abs(imag(z)));
-        if (u >= 0.5 && u <= 1.5) {
+        if (u == 1.0 && v > 0 && v < 1e-150) {
+            // Keep subnormal v^2 scaled so twoProd does not lose precision.
+            mv, ev := splitFloat(v);
+            logModulus = ldexp(0.5 * mv * mv, 2 * ev);
+            nearUnit = true;
+        } else if (u >= 0.5 && u <= 1.5) {
             u2, u2e := twoProd(u, u);
             v2, v2e := twoProd(v, v);
             t0, e0 := twoSum(u2, -1.0);
@@ -275,17 +280,28 @@ func Pow(x complex128, y complex128) complex128 {
                         c0 = math.Cos(a0); s0 = math.Sin(a0);
                     }
                 }
+                dMant := mn * mDelta;
+                dExp := eDelta + en;
                 if (m != 0) {
-                    phaseM := scaledLogPhase(x, fullLog, 0, m);
-                    cm, sm := math.Cos(phaseM), math.Sin(phaseM);
-                    cNew := c0 * cm - s0 * sm;
-                    sNew := s0 * cm + c0 * sm;
-                    c0 = cNew; s0 = sNew;
+                    pmMant, pmExp, pmScaled := scaledLogPhaseParts(x, fullLog, 0, m);
+                    if (pmScaled) {
+                        // Combine both tiny phase contributions at a common
+                        // binary scale before rounding so subnormal terms do
+                        // not cancel to zero prematurely.
+                        maxExp := dExp > pmExp ? dExp : pmExp;
+                        dMant = ldexp(dMant, dExp - maxExp) + ldexp(pmMant, pmExp - maxExp);
+                        dExp = maxExp;
+                    } else {
+                        cm, sm := math.Cos(pmMant), math.Sin(pmMant);
+                        cNew := c0 * cm - s0 * sm;
+                        sNew := s0 * cm + c0 * sm;
+                        c0 = cNew; s0 = sNew;
+                    }
                 }
-                deltaExp := exponent + ((eDelta + en) -> float) * math.Ln2;
-                dAngle := ldexp(mn * mDelta, eDelta + en);
-                re := c0 != 0 ? expTimes(exponent, c0 - s0 * dAngle) : expTimes(deltaExp, -s0 * mn * mDelta);
-                im := s0 != 0 ? expTimes(exponent, s0 + c0 * dAngle) : expTimes(deltaExp, c0 * mn * mDelta);
+                deltaExp := exponent + (dExp -> float) * math.Ln2;
+                dAngle := ldexp(dMant, dExp);
+                re := c0 != 0 ? expTimes(exponent, c0 - s0 * dAngle) : expTimes(deltaExp, -s0 * dMant);
+                im := s0 != 0 ? expTimes(exponent, s0 + c0 * dAngle) : expTimes(deltaExp, c0 * dMant);
                 return complex(re, im);
             }
         }
@@ -328,22 +344,15 @@ func Pow(x complex128, y complex128) complex128 {
     return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
 }
 
-// scaledLogPhase returns m * log|x| (modulo 2*Pi when large), preserving
-// m * 0.5 * v^2 in scaled form when u == 1 and v^2 underflows in float64.
-func scaledLogPhase(x complex128, logModulus float, shift int, m float) float {
-    mantissa, exp, scaled := scaledLogPhaseParts(x, logModulus, shift, m);
-    return scaled ? ldexp(mantissa, exp) : mantissa;
-}
-
 // scaledLogPhaseParts returns m * log|x|. When the exact product is nonzero
 // and smaller than 2^-53, it returns (mantissa, exp, true) representing
 // mantissa * 2^exp so callers can combine exp with radial scaling before
 // underflow. Otherwise it returns (value, 0, false).
 func scaledLogPhaseParts(x complex128, logModulus float, shift int, m float) (float, int, bool) {
-    if (logModulus == 0 && shift == 0 && math.IsFinite(m) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
+    if (shift == 0 && math.IsFinite(m) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
         u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
         v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
-        if (u == 1.0 && v > 0) {
+        if (u == 1.0 && v > 0 && v < 1e-150) {
             mv, ev := splitFloat(v);
             mm, em := splitFloat(m);
             mantissa := 0.5 * mm * mv * mv;

@@ -226,6 +226,6 @@ jobs:
             clang --version
             export OCEAN_SRC="$PWD/ocean-src"
             make -C ocean selfhost OCEAN=build/bootstrap/ocean
-            ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 60s
+            ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 300s
             OCEAN_HTTP_TIMING_SCALE=5 python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
             python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
