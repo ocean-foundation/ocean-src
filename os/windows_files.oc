@@ -321,17 +321,16 @@ func windowsUNCShareRoot(path string) bool {
     return end == len(path);
 }
 
-// windowsIsRemoteDrive reports whether a UNC share root is identified as
-// DRIVE_REMOTE (4) by GetDriveTypeW.
-func windowsIsRemoteDrive(path string) bool {
+// windowsDriveType returns GetDriveTypeW for path (with trailing separator).
+func windowsDriveType(path string) u32 {
     root := path;
     if (len(root) > 0 && !windowsPathSeparator(root[len(root) - 1])) root += "\\";
     converted := windowsPath(root);
-    if (converted.hasError()) return false;
+    if (converted.hasError()) return 0;
     wide := converted.unwrap();
     query := windowsKernelSymbol("GetDriveTypeW");
-    if (query == 0) return false;
-    return (windowsCall(query, wide.data -> int, 0, 0, 0) -> u32) == 4; // DRIVE_REMOTE
+    if (query == 0) return 0;
+    return windowsCall(query, wide.data -> int, 0, 0, 0) -> u32;
 }
 
 // windowsStatShareRoot reports whether a UNC share root exists and is a

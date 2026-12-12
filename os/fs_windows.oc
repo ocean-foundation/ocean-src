@@ -34,11 +34,15 @@ target windows {
         // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS; Lstat adds OPEN_REPARSE_POINT.
         handle, code := openWindowsFile(native.Address(data), 0x80, 0, 3, follow ? 0x02000000 : 0x02200000);
         if (handle == -1 || handle == 0) {
-            // When opening a UNC share root or mapped drive root fails (for a
-            // reason other than access denial), report it as a directory with
-            // unavailable metadata (Size 0, ModTime 0, unidentified) if
-            // GetDriveTypeW identifies it as DRIVE_REMOTE.
-            if (code != 5 && (windowsUNCShareRoot(path) || windowsDriveRoot(path)) && windowsIsRemoteDrive(path)) {
+            // Fixed volume roots keep the directory fallback even if opening
+            // for metadata fails (matching UCRT _wstat64). Remote/UNC roots
+            // only fall back when the provider rejects metadata opens
+            // (ERROR_INVALID_FUNCTION/NOT_SUPPORTED/INVALID_PARAMETER), so
+            // offline or access-denied remote roots still report their error.
+            if (windowsDriveRoot(path) && windowsDriveType(path) == 3) { // DRIVE_FIXED
+                return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: ModeDir | 0x1ff});
+            }
+            if ((code == 1 || code == 50 || code == 87) && (windowsUNCShareRoot(path) || windowsDriveRoot(path)) && windowsDriveType(path) == 4) { // DRIVE_REMOTE
                 return Result<FileInfo>.value(FileInfo{Name: lastElement(path), Mode: ModeDir | 0x1ff});
             }
             return Result<FileInfo>.error(windowsFileError(operation, path, code));

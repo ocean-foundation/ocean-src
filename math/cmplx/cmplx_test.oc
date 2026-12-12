@@ -228,4 +228,6 @@ func TestAxisPowerBranchSide(t *testing.T) {
     if (!math.IsInf(real(compensatedOverflow), 1)) t.Error("Pow keeps compensated log beyond 1e-6 delta cutoff");
     axisNonReal := cmplx.Pow(complex(0.0, 1e200), complex(1.0, 1e-300));
     if (!close(real(axisNonReal), -4.6051701859880914e-98) || !close(imag(axisNonReal), 1e200)) t.Error("Pow keeps exact axis coefficients for nonreal exponents");
+    tanSubnormal := cmplx.Tan(complex(math.Pi / 4, 372.6));
+    if (real(tanSubnormal) != math.Float64frombits(1)) t.Error("Tan preserves subnormal real part");
 }

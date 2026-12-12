@@ -270,7 +270,9 @@ func approxSignificant(mantissa varuint(128), binaryExponent int, significantDig
     q := joinHalves(approxBits64(v.limbs, fbits + 64), approxBits64(v.limbs, fbits));
     if (q < pow10Low || q >= pow10High) return "", 0, false;
     frac := approxBits64(v.limbs, fbits - 64);
-    margin := (1 -> u64) << 20;
+    // v carries 256 bits while q + frac consumes at most 184 bits, leaving >70
+    // guard bits; a 16-ULP margin is well above worst-case truncation error.
+    margin := 16 -> u64;
     half := (1 -> u64) << 63;
     maxU64 := (0 -> u64) - 1;
     if (frac < margin || frac > maxU64 - margin) return "", 0, false;

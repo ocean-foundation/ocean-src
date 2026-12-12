@@ -456,5 +456,5 @@ func Tan(z complex128) complex128 {
     cosine := math.Cos(real(z));
     e := math.Exp(-2 * math.Abs(y));
     denominator := 1 + e * e + 2 * (cosine * cosine - sine * sine) * e;
-    return complex(4 * sine * cosine * e / denominator, math.Copysign((1 - e * e) / denominator, y));
+    return complex(expTimes(-2 * math.Abs(y), 4 * sine * cosine) / denominator, math.Copysign((1 - e * e) / denominator, y));
 }

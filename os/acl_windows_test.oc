@@ -145,9 +145,9 @@ func TestWindowsTemporaryACL(t *testing.T) {
             aceFlags := *((aceAddr + 1) -> (*u8));
             aceMask := *((aceAddr + 4) -> (*u32));
             aceSid := aceAddr + 8;
-            // ACCESS_ALLOWED_ACE_TYPE (0), FILE_ALL_ACCESS (0x001F01FF).
-            if (aceType != 0 || aceMask != 0x001f01ff || (win32Call(equalSid, [5]int{aceSid, userSid, 0, 0, 0}) -> i32) == 0) {
-                t.Errorf("temporary path {} must grant FullControl only to the current user (type={}, mask={})", path, aceType, aceMask);
+            // ACCESS_ALLOWED_ACE_TYPE (0), FILE_ALL_ACCESS (0x001F01FF), INHERIT_ONLY_ACE (0x08) clear.
+            if (aceType != 0 || (aceFlags & 0x08) != 0 || aceMask != 0x001f01ff || (win32Call(equalSid, [5]int{aceSid, userSid, 0, 0, 0}) -> i32) == 0) {
+                t.Errorf("temporary path {} must grant FullControl only to the current user (type={}, flags={}, mask={})", path, aceType, aceFlags, aceMask);
             }
             // Directory ACE must carry OBJECT_INHERIT_ACE (1) | CONTAINER_INHERIT_ACE (2).
             if (isDir && (aceFlags & 3) != 3) {
