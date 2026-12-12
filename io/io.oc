@@ -35,12 +35,13 @@ func Printfln(format string, items ...any) Result<int> {
 // Sprint formats each item and concatenates them, adding a space between
 // adjacent items when neither is a string.
 func Sprint(items ...any) string {
-    totalString := "";
+    out := make([]i8);
     for (i, item := range items) {
-        if (i > 0 && !isString(items[i - 1]) && !isString(item)) totalString += " ";
-        totalString += sprintItem(item);
+        if (i > 0 && !isString(items[i - 1]) && !isString(item)) out.append(' ');
+        text := sprintItem(item);
+        for (j := 0; j < len(text); j++) out.append(text[j]);
     }
-    return totalString;
+    return out -> string;
 }
 
 // Sprintf replaces each {} placeholder with an argument. It panics if the

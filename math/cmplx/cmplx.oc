@@ -219,6 +219,11 @@ func Pow(x complex128, y complex128) complex128 {
         if (math.Signbit(imag(x))) turn = (4 - turn) % 4;
         return complex(0.0, turn == 1 ? magnitude : -magnitude);
     }
+    if (imag(y) == 0 && imag(x) == 0 && real(x) > 0 && math.IsFinite(real(x)) && math.IsFinite(n)) {
+        // Positive real bases with real exponents use math.Pow directly so
+        // large exact powers like (2^1020)^0.25 avoid logarithm rounding.
+        return complex(math.Pow(real(x), n), math.Copysign(0.0, n * imag(x)));
+    }
     m := imag(y);
     if (real(x) != 0 && imag(x) != 0 && math.IsFinite(real(x)) && math.IsFinite(imag(x)) && math.IsFinite(n) && math.IsFinite(m) && n != 0) {
         // When one component is dwarfed by the other by more than 2^30,
@@ -293,9 +298,12 @@ func Pow(x complex128, y complex128) complex128 {
     // while their product is finite, so combine them as one exponent, and
     // apply it to the phase factors without forming the radius.
     firstAngle := reducedProduct(theta, n);
-    secondAngle := imag(y) == 0 ? 0.0 : scaledLogPhase(x, logModulus, shift, imag(y));
-    angle := firstAngle + secondAngle;
-    if (math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
+    secondAngle := 0.0;
+    secondExp := 0;
+    secondScaled := false;
+    if (imag(y) != 0) secondAngle, secondExp, secondScaled = scaledLogPhaseParts(x, logModulus, shift, imag(y));
+    angle := secondScaled ? firstAngle : firstAngle + secondAngle;
+    if (!secondScaled && math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
         angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);
     if (imag(y) == 0 && shift == 0 && !nearUnit) {
         // math.Pow is more accurate than e^(n log|x|) when the radius fits.
@@ -308,22 +316,50 @@ func Pow(x complex128, y complex128) complex128 {
         // exponent components before multiplication, then restore the scale.
         exponent = ((n / 1024) * logModulus - (imag(y) / 1024) * theta) * 1024;
     }
+    if (secondScaled) {
+        // |secondAngle * 2^secondExp| < 2^-52, so cos(delta) == 1 and
+        // sin(delta) == delta to full binary64 precision; keep the binary
+        // exponent until radial scaling so underflowing products survive.
+        c1, s1 := math.Cos(firstAngle), math.Sin(firstAngle);
+        deltaExp := exponent + (secondExp -> float) * math.Ln2;
+        delta := ldexp(secondAngle, secondExp);
+        re := c1 != 0 ? expTimes(exponent, c1 - s1 * delta) : expTimes(deltaExp, -s1 * secondAngle);
+        im := s1 != 0 ? expTimes(exponent, s1 + c1 * delta) : expTimes(deltaExp, c1 * secondAngle);
+        return complex(re, im);
+    }
     return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
 }
 
 // scaledLogPhase returns m * log|x| (modulo 2*Pi when large), preserving
 // m * 0.5 * v^2 in scaled form when u == 1 and v^2 underflows in float64.
 func scaledLogPhase(x complex128, logModulus float, shift int, m float) float {
+    mantissa, exp, scaled := scaledLogPhaseParts(x, logModulus, shift, m);
+    return scaled ? ldexp(mantissa, exp) : mantissa;
+}
+
+// scaledLogPhaseParts returns m * log|x|. When the exact product is nonzero
+// and smaller than 2^-53, it returns (mantissa, exp, true) representing
+// mantissa * 2^exp so callers can combine exp with radial scaling before
+// underflow. Otherwise it returns (value, 0, false).
+func scaledLogPhaseParts(x complex128, logModulus float, shift int, m float) (float, int, bool) {
     if (logModulus == 0 && shift == 0 && math.IsFinite(m) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
         u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
         v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
         if (u == 1.0 && v > 0) {
             mv, ev := splitFloat(v);
             mm, em := splitFloat(m);
-            return ldexp(0.5 * mm * mv * mv, em + 2 * ev);
+            mantissa := 0.5 * mm * mv * mv;
+            exp := em + 2 * ev;
+            if (exp < -53) return mantissa, exp, true;
+            return ldexp(mantissa, exp), 0, false;
         }
     }
-    return reducedProduct(logModulus, m);
+    if (logModulus != 0 && m != 0 && math.IsFinite(logModulus) && math.IsFinite(m)) {
+        ml, el := splitFloat(logModulus);
+        mm, em := splitFloat(m);
+        if (el + em < -53) return ml * mm, el + em, true;
+    }
+    return reducedProduct(logModulus, m), 0, false;
 }
 
 // reducedProduct returns theta * n modulo 2*Pi when the product would

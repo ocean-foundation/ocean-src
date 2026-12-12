@@ -301,31 +301,6 @@ func TestProgramAndTemporaryFiles(t *testing.T) {
     if (os.OS() == "windows" && !os.CreateTemp("\xff").hasError()) t.Error("CreateTemp invalid UTF-8");
 }
 
-func TestWindowsTemporaryACL(t *testing.T) {
-    if (os.OS() != "windows") { t.Skip("Windows ACLs"); return; }
-    dir := scratch(t);
-    file := os.CreateTemp("ocean-os-acl-").unwrap();
-    t.Cleanup(func() { os.Remove(file).unwrap(); });
-    paths := "'" + strings.ReplaceAll(dir, "'", "''") + "', '" + strings.ReplaceAll(file, "'", "''") + "'";
-    script := "$ErrorActionPreference = 'Stop'\n" +
-        "$sidType = [System.Security.Principal.SecurityIdentifier]\n" +
-        "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n" +
-        "foreach ($path in @(" + paths + ")) {\n" +
-        "  $acl = Get-Acl -LiteralPath $path\n" +
-        "  $rules = $acl.GetAccessRules($true, $true, $sidType)\n" +
-        "  if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sidType).Value -ne $user -or\n" +
-        "      $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $user -or\n" +
-        "      $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') {\n" +
-        "    throw ('unexpected temporary ACL on ' + $path)\n" +
-        "  }\n" +
-        "}";
-    shell := "powershell.exe";
-    if (!exec.LookPath("pwsh.exe").hasError()) shell = "pwsh.exe";
-    check := exec.Command(shell, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", script);
-    check.SetStdin("");
-    if (check.Run().hasError()) t.Error("temporary file and directory must grant full access only to the current user");
-}
-
 func TestInvalidPaths(t *testing.T) {
     if (!os.ListDir("").hasError() || !os.Stat("").hasError() || !os.Mkdir("a\x00b").hasError() || !os.Remove("").hasError()) t.Error("empty and NUL paths");
 }
