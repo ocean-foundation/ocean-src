@@ -76,7 +76,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl gnupg libffi-dev libcurl4-openssl-dev openssl pkg-config
           bash ocean-src/.github/scripts/install-llvm.sh
-      - if: matrix.os == 'macos'
+      - if: matrix.os == 'macos' && matrix.arch == 'aarch64'
         name: macOS dependencies
         run: |
           brew install llvm libffi openssl@3 pkgconf
@@ -84,6 +84,15 @@ jobs:
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           echo "LIBRARY_PATH=$(brew --prefix libffi)/lib" >> "$GITHUB_ENV"
           echo "DYLD_LIBRARY_PATH=$(brew --prefix libffi)/lib" >> "$GITHUB_ENV"
+      - if: matrix.os == 'macos' && matrix.arch == 'x86_64'
+        name: Intel macOS dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash ocean/.github/scripts/install-intel-macos-toolchain.sh
+          if [[ -d /usr/local/opt/openssl@3/bin ]]; then
+            echo "/usr/local/opt/openssl@3/bin" >> "$GITHUB_PATH"
+          fi
       - if: matrix.os == 'windows'
         uses: msys2/setup-msys2@v2
         with:

@@ -319,7 +319,10 @@ func TestWindowsTemporaryACL(t *testing.T) {
         "    throw ('unexpected temporary ACL on ' + $path)\n" +
         "  }\n" +
         "}";
-    check := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script);
+    shell := "powershell.exe";
+    if (!exec.LookPath("pwsh.exe").hasError()) shell = "pwsh.exe";
+    check := exec.Command(shell, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", script);
+    check.SetStdin("");
     if (check.Run().hasError()) t.Error("temporary file and directory must grant full access only to the current user");
 }
 
