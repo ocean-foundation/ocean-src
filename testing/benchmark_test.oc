@@ -55,9 +55,13 @@ func TestBenchmarkTimerControl(t *testing.T) {
 func TestBenchmarkBytesAndFormat(t *testing.T) {
     result := testing.BenchmarkFor(0, func(b *testing.B) {
         b.SetBytes(1000000);
-        time.Sleep(10 * time.Millisecond);
     });
-    if (result.Bytes != 1000000 || result.MBPerSec() <= 0.0 || result.MBPerSec() > 100.0) t.Fatalf("MB/s: {}", result.MBPerSec());
+    if (result.N != 1 || result.Bytes != 1000000) t.Fatalf("SetBytes result: N={} Bytes={}", result.N, result.Bytes);
+    throughput := testing.BenchmarkResult{N: 5, T: 250 * time.Millisecond, Bytes: 1000000};
+    if (throughput.MBPerSec() != 20.0) t.Fatalf("MB/s: {}", throughput.MBPerSec());
+    if (throughput.String() != "         5      50000000 ns/op       20.00 MB/s") t.Fatalf("throughput format: '{}'", throughput.String());
+    zeroElapsed := testing.BenchmarkResult{N: 1, T: 0, Bytes: 1000000};
+    if (zeroElapsed.MBPerSec() != 0.0) t.Fatalf("zero-elapsed MB/s: {}", zeroElapsed.MBPerSec());
     fixed := testing.BenchmarkResult{N: 4, T: 10, Bytes: 0};
     if (fixed.String() != "         4          2.50 ns/op") t.Fatalf("format: '{}'", fixed.String());
     large := testing.BenchmarkResult{N: 2, T: 2000, Bytes: 0};
