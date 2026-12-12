@@ -273,7 +273,7 @@ func Pow(x complex128, y complex128) complex128 {
                     }
                 }
                 if (m != 0) {
-                    phaseM := reducedProduct(fullLog, m);
+                    phaseM := scaledLogPhase(x, fullLog, 0, m);
                     cm, sm := math.Cos(phaseM), math.Sin(phaseM);
                     cNew := c0 * cm - s0 * sm;
                     sNew := s0 * cm + c0 * sm;
@@ -293,17 +293,7 @@ func Pow(x complex128, y complex128) complex128 {
     // while their product is finite, so combine them as one exponent, and
     // apply it to the phase factors without forming the radius.
     firstAngle := reducedProduct(theta, n);
-    secondAngle := imag(y) == 0 ? 0.0 : reducedProduct(logModulus, imag(y));
-    if (logModulus == 0 && shift == 0 && imag(y) != 0 && math.IsFinite(imag(y)) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
-        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
-        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
-        if (u == 1.0 && v > 0) {
-            // log|x| = 0.5 * v^2 underflows in float64, but imag(y) * 0.5 * v^2 can fit.
-            mv, ev := splitFloat(v);
-            mm, em := splitFloat(imag(y));
-            secondAngle = ldexp(0.5 * mm * mv * mv, em + 2 * ev);
-        }
-    }
+    secondAngle := imag(y) == 0 ? 0.0 : scaledLogPhase(x, logModulus, shift, imag(y));
     angle := firstAngle + secondAngle;
     if (math.IsInf(angle, 0) && math.IsFinite(firstAngle) && math.IsFinite(secondAngle))
         angle = math.Mod(firstAngle, 2 * math.Pi) + math.Mod(secondAngle, 2 * math.Pi);
@@ -319,6 +309,21 @@ func Pow(x complex128, y complex128) complex128 {
         exponent = ((n / 1024) * logModulus - (imag(y) / 1024) * theta) * 1024;
     }
     return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
+}
+
+// scaledLogPhase returns m * log|x| (modulo 2*Pi when large), preserving
+// m * 0.5 * v^2 in scaled form when u == 1 and v^2 underflows in float64.
+func scaledLogPhase(x complex128, logModulus float, shift int, m float) float {
+    if (logModulus == 0 && shift == 0 && math.IsFinite(m) && math.IsFinite(real(x)) && math.IsFinite(imag(x))) {
+        u := math.Max(math.Abs(real(x)), math.Abs(imag(x)));
+        v := math.Min(math.Abs(real(x)), math.Abs(imag(x)));
+        if (u == 1.0 && v > 0) {
+            mv, ev := splitFloat(v);
+            mm, em := splitFloat(m);
+            return ldexp(0.5 * mm * mv * mv, em + 2 * ev);
+        }
+    }
+    return reducedProduct(logModulus, m);
 }
 
 // reducedProduct returns theta * n modulo 2*Pi when the product would

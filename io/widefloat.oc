@@ -652,10 +652,12 @@ func parseBits(text string, layout floatLayout) Result<varuint(128)> {
 
     // When a long decimal tail already decides rounding, compare its lower
     // and upper prefix bounds before building large integers for thousands of
-    // digits. Modest-length inputs go straight to parseExact so extreme
-    // exponents do not expand a full midpoint unnecessarily.
+    // digits. Skip the prefix path when the exponent magnitude dominates the
+    // input length, where one direct parseExact is cheaper than two prefix
+    // divisors plus midpoint expansion.
     prefixLimit := layout.digits + 8;
-    if (len(decimal.digits) > prefixLimit + 64) {
+    absMagnitude := magnitude < 0 ? -magnitude : magnitude;
+    if (len(decimal.digits) > prefixLimit + 64 && len(decimal.digits) > absMagnitude / 2) {
         prefix := decimal.digits[:prefixLimit];
         prefixExp := decimal.exponent + (len(decimal.digits) - prefixLimit);
         lower := parseExact(prefix, prefixExp, layout, signBit);
