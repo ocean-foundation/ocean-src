@@ -127,6 +127,9 @@ func supportsFileIdentity(t *testing.T, path string) bool {
             return false;
         }
         defer native.CloseHandle(handle);
+        // FileRemoteProtocolInfo (13) succeeds on remote/SMB handles, where Stat omits identity.
+        remote := native.Zeroed(128);
+        if (extern.GetFileInformationByHandleEx(handle, 13, native.Address(&remote) -> (*void), len(remote) -> u32) != 0) return false;
         id: native.FileIdInfo;
         if (extern.GetFileInformationByHandleEx(handle, 18, &id, sizeof(id) -> u32) != 0) {
             allZero := true;

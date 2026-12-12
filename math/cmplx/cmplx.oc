@@ -138,7 +138,7 @@ func logMagnitude(z complex128) (float, float, int, bool) {
                 } else {
                     logModulus = 0.5 * math.Log(1.0 + delta);
                 }
-                if (delta != 0 && math.Abs(delta) < 1e-6) nearUnit = true;
+                if (delta != 0) nearUnit = true;
             }
         }
     }
@@ -334,7 +334,7 @@ func Pow(x complex128, y complex128) complex128 {
         // |secondAngle * 2^secondExp| < 2^-52, so cos(delta) == 1 and
         // sin(delta) == delta to full binary64 precision; keep the binary
         // exponent until radial scaling so underflowing products survive.
-        c1, s1 := math.Cos(firstAngle), math.Sin(firstAngle);
+        c1, s1 := axisCosSin(x, n, firstAngle);
         deltaExp := exponent + (secondExp -> float) * math.Ln2;
         delta := ldexp(secondAngle, secondExp);
         re := c1 != 0 ? expTimes(exponent, c1 - s1 * delta) : expTimes(deltaExp, -s1 * secondAngle);
@@ -342,6 +342,30 @@ func Pow(x complex128, y complex128) complex128 {
         return complex(re, im);
     }
     return complex(expTimes(exponent, math.Cos(angle)), expTimes(exponent, math.Sin(angle)));
+}
+
+// axisCosSin returns exact (cos, sin) when x lies on an axis and n selects
+// a quarter-turn multiple, avoiding cosine/sine residuals near Pi/2 and Pi.
+func axisCosSin(x complex128, n float, firstAngle float) (float, float) {
+    if (imag(x) == 0 && math.IsFinite(n)) {
+        if (real(x) > 0) return 1.0, 0.0;
+        if (real(x) < 0) {
+            r := math.Mod(n, 2.0);
+            if (r == 0) return 1.0, 0.0;
+            if (r == 1.0 || r == -1.0) return -1.0, 0.0;
+            sign := math.Signbit(imag(x)) ? -1.0 : 1.0;
+            if (r == 0.5 || r == -1.5) return 0.0, sign;
+            if (r == -0.5 || r == 1.5) return 0.0, -sign;
+        }
+    } else if (real(x) == 0 && math.IsFinite(n)) {
+        r := math.Mod(n, 4.0);
+        sign := imag(x) > 0 ? 1.0 : -1.0;
+        if (r == 0) return 1.0, 0.0;
+        if (r == 1.0 || r == -3.0) return 0.0, sign;
+        if (r == 2.0 || r == -2.0) return -1.0, 0.0;
+        if (r == 3.0 || r == -1.0) return 0.0, -sign;
+    }
+    return math.Cos(firstAngle), math.Sin(firstAngle);
 }
 
 // scaledLogPhaseParts returns m * log|x|. When the exact product is nonzero

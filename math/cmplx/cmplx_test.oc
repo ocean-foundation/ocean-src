@@ -224,4 +224,8 @@ func TestAxisPowerBranchSide(t *testing.T) {
     tiny := math.Float64frombits(1);
     combinedTiny := cmplx.Pow(complex(1.5, tiny), complex(1700.0, -2794.0 * tiny));
     if (!close(imag(combinedTiny), 5.19129514396048e-25)) t.Error("Pow combines tiny phase contributions before subnormal rounding");
+    compensatedOverflow := cmplx.Pow(complex(1.000001, 8.852270327534185e-9), complex(709783067.8330727, 0.0));
+    if (!math.IsInf(real(compensatedOverflow), 1)) t.Error("Pow keeps compensated log beyond 1e-6 delta cutoff");
+    axisNonReal := cmplx.Pow(complex(0.0, 1e200), complex(1.0, 1e-300));
+    if (!close(real(axisNonReal), -4.6051701859880914e-98) || !close(imag(axisNonReal), 1e200)) t.Error("Pow keeps exact axis coefficients for nonreal exponents");
 }
