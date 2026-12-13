@@ -1,3 +1,4 @@
+@target(native)
 package http;
 import "sync";
 // Keep Cancellation at a stable address. Never copy it after first use.

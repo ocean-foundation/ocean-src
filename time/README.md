@@ -49,7 +49,7 @@ CLOCK_MONOTONIC, macOS uses clock_gettime(CLOCK_MONOTONIC), and Windows uses
 GetTickCount64 converted from milliseconds (its precision is not nanoseconds).
 The JavaScript/Wasm variant imports `env.ocean_time_monotonic_ns() -> i64`; a JS
 host returns BigInt nanoseconds from a monotonic source such as performance.now().
-The compiler selects `_native.oc` and `_wasm.oc` files before parsing imports.
+The compiler selects `@target(native)` and `@target(wasm)` files before parsing imports.
 
 `Now() int` returns wall-clock nanoseconds since the Unix epoch (UTC). It can
 jump when the system clock changes; measure durations with `Monotonic`. Linux

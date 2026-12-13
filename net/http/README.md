@@ -99,9 +99,9 @@ the library and the OS loader can find its shared library/DLL and dependencies.
 Static builds need `pkg-config` and libcurl's static transitive libraries.
 Set `PKG_CONFIG_LIBDIR` to the target's package metadata for cross builds.
 
-Requires compiler support for `_native.oc`/`_wasm.oc` source variants (and their
-`_native_test.oc`/`_wasm_test.oc` counterparts), selected before import resolution.
-Use the compiler from the same change; old compilers load both implementations.
+Native and WebAssembly source files use `@target(native)` and `@target(wasm)` on
+their `package` declarations so the compiler selects the matching files before
+import resolution.
 
 ## JavaScript/WebAssembly
 

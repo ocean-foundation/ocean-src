@@ -1,3 +1,4 @@
+@target(native)
 package time;
 
 import "internal/native";
@@ -6,12 +7,12 @@ import "internal/native";
 // (1970-01-01 00:00:00 UTC). Unlike Monotonic, it can jump when the system
 // clock is changed; use Monotonic to measure durations.
 func Now() int {
-    target linux, macos {
+    @target(linux, macos) {
         stamp: native.Timespec;
         if (native.clock_gettime(0, &stamp) != 0) panic "wall clock unavailable";
         return stamp.Sec * 1000000000 + stamp.Nsec;
     }
-    target windows {
+    @target(windows) {
         // FILETIME counts 100ns ticks since 1601-01-01.
         ticks: native.Filetime;
         native.GetSystemTimePreciseAsFileTime(&ticks);

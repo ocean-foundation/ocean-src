@@ -6,6 +6,7 @@ import "io";
 
 struct copyTest { name string; src, dest, count int; }
 
+@test
 func TestCopyRegions(t *testing.T) {
     t.Parallel();
     // Generate a table covering all overlaps, equal pointers and adjacency.
@@ -35,6 +36,7 @@ func TestCopyRegions(t *testing.T) {
     }
 }
 
+@test
 func TestCopySeparateStorage(t *testing.T) {
     t.Parallel();
     source: [4]u8 = {0, 128, 255, 42};
@@ -49,11 +51,13 @@ func TestCopySeparateStorage(t *testing.T) {
     if (source != [4]u8{0, 128, 255, 42}) t.Fatal("source changed");
 }
 
+@test
 func TestCopyZero(t *testing.T) {
     t.Parallel();
     mem.Copy(zero(*void), zero(*void), 0);
 }
 
+@test
 func TestCopyNegative(t *testing.T) {
     t.Parallel();
     defer func() {

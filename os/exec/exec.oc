@@ -132,7 +132,7 @@ func (c *Cmd) execute(capture bool, combined bool, start Optional<*Process>) Res
     native.error = zero(buffer<i8>);
     native.exitCode = -1;
     if (start.hasValue()) {
-        target linux, macos {
+        @target(linux, macos) {
             if (len(c.Path) > 0 && c.Path[0] == '/') {
                 st: libc.StatBuf;
                 if (libc.stat(storage[0].data, &st) != 0 || ((st.Mode -> int) & 0xf000) == 0x4000)

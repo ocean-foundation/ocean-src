@@ -8,7 +8,7 @@ is a directory or an Ocean file selecting its containing package; it defaults to
 `check` commands always ignore these files, including those in dependencies.
 Test sources are never linked into a normal executable or library object.
 
-Tests are top-level functions whose names start with `Test`, with exactly one
+Tests are top-level functions marked `@test` in `_test.oc` files, with exactly one
 `*testing.T` parameter and no results, type parameters, or variadic parameters:
 
 ```ocean
@@ -16,6 +16,7 @@ Tests are top-level functions whose names start with `Test`, with exactly one
 package arithmetic;
 import "testing";
 
+@test
 func TestAnswer(t *testing.T) {
     if (privateAnswer() != 42) t.Fatal("wrong answer");
     t.Run("positive", func(t *testing.T) {
@@ -54,6 +55,7 @@ that round as a `BenchmarkResult` with `N`, `T` (nanoseconds), and `Bytes`.
 Inside a test, `t.Benchmark(name, f)` does the same and logs the result:
 
 ```ocean
+@test
 func TestJoinSpeed(t *testing.T) {
     parts := []string{"a", "b", "c"};
     t.Benchmark("Join", func(b *testing.B) {
@@ -74,7 +76,7 @@ test timeout.
 
 ## Scheduling
 
-Each package first runs its top-level `Test*` functions serially. Calling
+Each package first runs its top-level `@test` functions serially. Calling
 `t.Parallel()` pauses the calling test and releases its execution slot so the
 next serial test can start. Once that package's serial phase finishes, its
 paused tests resume, sharing the command-wide worker budget with other packages.
@@ -95,10 +97,12 @@ must be called on the test's own thread, at most once, and before cleanup.
 The earlier `Parallel(name, callback)` API is removed.
 
 ```ocean
+@test
 func TestConcurrent(t *testing.T) {
     t.Parallel(); // pause here until this package's serial phase ends
     // This body now shares the command-wide worker pool.
 }
+@test
 func TestCases(t *testing.T) {
     t.Run("first", func(t *testing.T) {
         t.Parallel(); // resumes after TestCases' body returns

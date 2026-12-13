@@ -1,3 +1,4 @@
+@target(native)
 package http;
 import "sync";
 import "time";
@@ -51,7 +52,7 @@ func initialize() bool {
 // setLong sets a libcurl option that takes a C long.
 func setLong(handle *void, option i32, value int) bool {
     // C long is 32 bits on Windows, 64 bits on the Unix targets.
-    target windows { return extern.curl_easy_setopt(handle, option, value -> i32) == 0; }
+    @target(windows) { return extern.curl_easy_setopt(handle, option, value -> i32) == 0; }
     return extern.curl_easy_setopt(handle, option, value) == 0;
 }
 // pollBudget returns how many milliseconds to poll before checking the
@@ -84,7 +85,7 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     // A relocatable Windows executable must not depend on a build machine's
     // PEM path. OpenSSL supports the Windows trust store from curl 7.71 onward;
     // Schannel already uses it. Explicit private bundles keep their own policy.
-    target windows {
+    @target(windows) {
         if (client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
             if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
                 return Result<Response>.error("http: native root CA setup failed");

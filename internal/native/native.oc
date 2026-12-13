@@ -8,25 +8,25 @@ package native;
 // fields are padding or members the standard library does not read.
 
 // struct timespec: the Windows C runtime's tv_nsec is a 32-bit long.
-target windows { struct Timespec { Sec int; Nsec i32; } }
-target !windows { struct Timespec { Sec int; Nsec int; } }
+@target(windows) { struct Timespec { Sec int; Nsec i32; } }
+@target(!windows) { struct Timespec { Sec int; Nsec int; } }
 
 // struct stat (struct stat64 layout on macOS).
-target x86_64/linux {
+@target(x86_64/linux) {
     struct StatBuf {
         Dev u64; Ino u64; Nlink u64; Mode u32; Uid u32; Gid u32; _ i32;
         Rdev u64; Size int; Blksize int; Blocks int;
         Atime Timespec; Mtime Timespec; Ctime Timespec; _ buffer<int, 3>;
     }
 }
-target aarch64/linux, riscv64/linux {
+@target(aarch64/linux, riscv64/linux) {
     struct StatBuf {
         Dev u64; Ino u64; Mode u32; Nlink u32; Uid u32; Gid u32;
         Rdev u64; _ u64; Size int; Blksize i32; _ i32; Blocks int;
         Atime Timespec; Mtime Timespec; Ctime Timespec; _ buffer<i32, 2>;
     }
 }
-target macos {
+@target(macos) {
     struct StatBuf {
         Dev i32; Mode u16; Nlink u16; Ino u64; Uid u32; Gid u32; Rdev i32;
         Atime Timespec; Mtime Timespec; Ctime Timespec; Birthtime Timespec;
@@ -35,12 +35,12 @@ target macos {
 }
 
 // struct dirent (the 64-bit inode layout on macOS).
-target linux { struct Dirent { Ino u64; Off int; Reclen u16; Type u8; Name buffer<i8, 256>; } }
-target macos { struct Dirent { Ino u64; Seekoff u64; Reclen u16; Namlen u16; Type u8; Name buffer<i8, 1024>; } }
+@target(linux) { struct Dirent { Ino u64; Off int; Reclen u16; Type u8; Name buffer<i8, 256>; } }
+@target(macos) { struct Dirent { Ino u64; Seekoff u64; Reclen u16; Namlen u16; Type u8; Name buffer<i8, 1024>; } }
 
 // sigset_t: glibc reserves 1024 bits; macOS uses one 32-bit word.
-target linux { struct Sigset { Bits buffer<u64, 16>; } }
-target macos { struct Sigset { Bits u32; } }
+@target(linux) { struct Sigset { Bits buffer<u64, 16>; } }
+@target(macos) { struct Sigset { Bits u32; } }
 
 // struct _stat64 from the Windows C runtime.
 struct Stat64 {
@@ -86,117 +86,117 @@ struct Win32FindData {
 // write take a size_t count and return ssize_t. The Windows C runtime's take
 // an unsigned int count and return int, as do wasm32's, where size_t is 32
 // bits: the Ocean runtime defines write, and read is a host import.
-target linux, macos {
+@target(linux, macos) {
     type IOCount = uint;
-    export extern int read(i32 fd, buffer<i8> buf, IOCount count);
-    export extern int write(i32 fd, buffer<const i8> buf, IOCount count);
+    @export extern int read(i32 fd, buffer<i8> buf, IOCount count);
+    @export extern int write(i32 fd, buffer<const i8> buf, IOCount count);
 }
-target windows, js {
+@target(windows, js) {
     type IOCount = u32;
-    export extern i32 read(i32 fd, buffer<i8> buf, IOCount count);
-    export extern i32 write(i32 fd, buffer<const i8> buf, IOCount count);
+    @export extern i32 read(i32 fd, buffer<i8> buf, IOCount count);
+    @export extern i32 write(i32 fd, buffer<const i8> buf, IOCount count);
 }
-export extern i32 timespec_get(*Timespec time, i32 base);
-export extern void free(*void memory);
+@export extern i32 timespec_get(*Timespec time, i32 base);
+@export extern void free(*void memory);
 
 // errno and messages
-target linux { export extern *i32 __errno_location(); }
-target macos { export extern *i32 __error(); }
-target windows { export extern *i32 _errno(); }
-target native { export extern buffer<i8> strerror(i32 code); }
+@target(linux) { @export extern *i32 __errno_location(); }
+@target(macos) { @export extern *i32 __error(); }
+@target(windows) { @export extern *i32 _errno(); }
+@target(native) { @export extern buffer<i8> strerror(i32 code); }
 
 // POSIX: environment and process
-target linux, macos {
-    export extern i32 pthread_mutex_lock(*void mutex);
-    export extern i32 pthread_mutex_unlock(*void mutex);
-    export extern buffer<i8> getenv(buffer<const i8> name);
-    export extern i32 setenv(buffer<const i8> name, buffer<const i8> value, i32 overwrite);
-    export extern i32 unsetenv(buffer<const i8> name);
-    export extern i32 getpid();
-    export extern buffer<i8> getcwd(buffer<i8> buf, uint size);
-    export extern i32 chdir(buffer<const i8> path);
+@target(linux, macos) {
+    @export extern i32 pthread_mutex_lock(*void mutex);
+    @export extern i32 pthread_mutex_unlock(*void mutex);
+    @export extern buffer<i8> getenv(buffer<const i8> name);
+    @export extern i32 setenv(buffer<const i8> name, buffer<const i8> value, i32 overwrite);
+    @export extern i32 unsetenv(buffer<const i8> name);
+    @export extern i32 getpid();
+    @export extern buffer<i8> getcwd(buffer<i8> buf, uint size);
+    @export extern i32 chdir(buffer<const i8> path);
 }
 
 // POSIX: files and directories. On x86-64 macOS the SDK headers select the
 // 64-bit inode symbols ($INODE64), so structures use that layout everywhere
 // on macOS.
-target linux, macos {
-    export extern i32 openat(i32 directory, buffer<const i8> path, i32 flags, ...);
-    export extern i32 unlinkat(i32 directory, buffer<const i8> path, i32 flags);
-    export extern i32 rmdir(buffer<const i8> path);
-    export extern i32 unlink(buffer<const i8> path);
-    export extern i32 rename(buffer<const i8> from, buffer<const i8> to);
-    export extern i32 closedir(*void directory);
-    export extern int readlink(buffer<const i8> path, buffer<i8> buf, uint size);
-    export extern buffer<i8> mkdtemp(buffer<i8> template);
-    export extern i32 mkstemp(buffer<i8> template);
-    export extern i32 close(i32 fd);
+@target(linux, macos) {
+    @export extern i32 openat(i32 directory, buffer<const i8> path, i32 flags, ...);
+    @export extern i32 unlinkat(i32 directory, buffer<const i8> path, i32 flags);
+    @export extern i32 rmdir(buffer<const i8> path);
+    @export extern i32 unlink(buffer<const i8> path);
+    @export extern i32 rename(buffer<const i8> from, buffer<const i8> to);
+    @export extern i32 closedir(*void directory);
+    @export extern int readlink(buffer<const i8> path, buffer<i8> buf, uint size);
+    @export extern buffer<i8> mkdtemp(buffer<i8> template);
+    @export extern i32 mkstemp(buffer<i8> template);
+    @export extern i32 close(i32 fd);
 }
-target linux {
-    export extern i32 mkdir(buffer<const i8> path, u32 mode);
-    export extern i32 chmod(buffer<const i8> path, u32 mode);
+@target(linux) {
+    @export extern i32 mkdir(buffer<const i8> path, u32 mode);
+    @export extern i32 chmod(buffer<const i8> path, u32 mode);
 }
-target macos {
-    export extern i32 mkdir(buffer<const i8> path, u16 mode);
-    export extern i32 chmod(buffer<const i8> path, u16 mode);
-    export extern i32 _NSGetExecutablePath(buffer<i8> buf, *u32 size);
+@target(macos) {
+    @export extern i32 mkdir(buffer<const i8> path, u16 mode);
+    @export extern i32 chmod(buffer<const i8> path, u16 mode);
+    @export extern i32 _NSGetExecutablePath(buffer<i8> buf, *u32 size);
 }
-target linux, aarch64/macos {
-    export extern i32 stat(buffer<const i8> path, *StatBuf st);
-    export extern i32 fstat(i32 fd, *StatBuf st);
-    export extern i32 lstat(buffer<const i8> path, *StatBuf st);
-    export extern *void fdopendir(i32 fd);
-    export extern *void opendir(buffer<const i8> path);
-    export extern *Dirent readdir(*void directory);
-    export extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved);
+@target(linux, aarch64/macos) {
+    @export extern i32 stat(buffer<const i8> path, *StatBuf st);
+    @export extern i32 fstat(i32 fd, *StatBuf st);
+    @export extern i32 lstat(buffer<const i8> path, *StatBuf st);
+    @export extern *void fdopendir(i32 fd);
+    @export extern *void opendir(buffer<const i8> path);
+    @export extern *Dirent readdir(*void directory);
+    @export extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved);
 }
-target x86_64/macos {
-    export extern i32 stat(buffer<const i8> path, *StatBuf st) asm("_stat$INODE64");
-    export extern i32 fstat(i32 fd, *StatBuf st) asm("_fstat$INODE64");
-    export extern i32 lstat(buffer<const i8> path, *StatBuf st) asm("_lstat$INODE64");
-    export extern *void fdopendir(i32 fd) asm("_fdopendir$INODE64");
-    export extern *void opendir(buffer<const i8> path) asm("_opendir$INODE64");
-    export extern *Dirent readdir(*void directory) asm("_readdir$INODE64");
-    export extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved) asm("_realpath$DARWIN_EXTSN");
+@target(x86_64/macos) {
+    @export @symbol("_stat$INODE64") extern i32 stat(buffer<const i8> path, *StatBuf st);
+    @export @symbol("_fstat$INODE64") extern i32 fstat(i32 fd, *StatBuf st);
+    @export @symbol("_lstat$INODE64") extern i32 lstat(buffer<const i8> path, *StatBuf st);
+    @export @symbol("_fdopendir$INODE64") extern *void fdopendir(i32 fd);
+    @export @symbol("_opendir$INODE64") extern *void opendir(buffer<const i8> path);
+    @export @symbol("_readdir$INODE64") extern *Dirent readdir(*void directory);
+    @export @symbol("_realpath$DARWIN_EXTSN") extern buffer<i8> realpath(buffer<const i8> path, buffer<i8> resolved);
 }
 
 // POSIX: clocks and signals
-target linux, macos {
-    export extern i32 clock_gettime(i32 clock, *Timespec time);
-    export extern i32 sigemptyset(*Sigset set);
-    export extern i32 sigaddset(*Sigset set, i32 signal);
-    export extern i32 sigismember(*const Sigset set, i32 signal);
-    export extern i32 pthread_sigmask(i32 how, *const Sigset set, *Sigset old);
-    export extern i32 sigpending(*Sigset set);
-    export extern i32 sigwait(*const Sigset set, *i32 signal);
+@target(linux, macos) {
+    @export extern i32 clock_gettime(i32 clock, *Timespec time);
+    @export extern i32 sigemptyset(*Sigset set);
+    @export extern i32 sigaddset(*Sigset set, i32 signal);
+    @export extern i32 sigismember(*const Sigset set, i32 signal);
+    @export extern i32 pthread_sigmask(i32 how, *const Sigset set, *Sigset old);
+    @export extern i32 sigpending(*Sigset set);
+    @export extern i32 sigwait(*const Sigset set, *i32 signal);
 }
-target linux { export extern i32 sigtimedwait(*const Sigset set, *void info, *const Timespec timeout); }
-target macos {
-    export extern bool os_unfair_lock_trylock(*void lock);
-    export extern void os_unfair_lock_unlock(*void lock);
+@target(linux) { @export extern i32 sigtimedwait(*const Sigset set, *void info, *const Timespec timeout); }
+@target(macos) {
+    @export extern bool os_unfair_lock_trylock(*void lock);
+    @export extern void os_unfair_lock_unlock(*void lock);
 }
 
 // Windows (UTF-16 paths and strings)
-target windows {
-    export extern u32 GetLastError();
-    export extern void SetLastError(u32 code);
-    export extern u32 GetEnvironmentVariableW(buffer<const u16> name, buffer<u16> value, u32 size);
-    export extern i32 SetEnvironmentVariableW(buffer<const u16> name, buffer<const u16> value);
-    export extern u32 GetCurrentProcessId();
-    export extern u32 GetCurrentDirectoryW(u32 size, buffer<u16> buf);
-    export extern i32 SetCurrentDirectoryW(buffer<const u16> path);
-    export extern u32 GetModuleFileNameW(*void module, buffer<u16> buf, u32 size);
-    export extern buffer<u16> _wfullpath(buffer<u16> absolute, buffer<const u16> relative, uint size);
-    export extern u32 GetTempPathW(u32 size, buffer<u16> buf);
-    export extern u32 GetFileAttributesW(buffer<const u16> path);
-    export extern i32 CreateDirectoryW(buffer<const u16> path, *void security);
-    export extern i32 RemoveDirectoryW(buffer<const u16> path);
-    export extern i32 DeleteFileW(buffer<const u16> path);
-    export extern i32 MoveFileExW(buffer<const u16> from, buffer<const u16> to, u32 flags);
-    export extern i32 _wstat64(buffer<const u16> path, *Stat64 st);
-    export extern i32 _wchmod(buffer<const u16> path, i32 mode);
-    export extern i32 CloseHandle(*void handle);
-    export extern *void LocalFree(*void memory);
-    export extern void GetSystemTimePreciseAsFileTime(*Filetime time);
-    export extern i32 CompareStringOrdinal(buffer<const u16> a, i32 aLength, buffer<const u16> b, i32 bLength, i32 ignoreCase);
+@target(windows) {
+    @export extern u32 GetLastError();
+    @export extern void SetLastError(u32 code);
+    @export extern u32 GetEnvironmentVariableW(buffer<const u16> name, buffer<u16> value, u32 size);
+    @export extern i32 SetEnvironmentVariableW(buffer<const u16> name, buffer<const u16> value);
+    @export extern u32 GetCurrentProcessId();
+    @export extern u32 GetCurrentDirectoryW(u32 size, buffer<u16> buf);
+    @export extern i32 SetCurrentDirectoryW(buffer<const u16> path);
+    @export extern u32 GetModuleFileNameW(*void module, buffer<u16> buf, u32 size);
+    @export extern buffer<u16> _wfullpath(buffer<u16> absolute, buffer<const u16> relative, uint size);
+    @export extern u32 GetTempPathW(u32 size, buffer<u16> buf);
+    @export extern u32 GetFileAttributesW(buffer<const u16> path);
+    @export extern i32 CreateDirectoryW(buffer<const u16> path, *void security);
+    @export extern i32 RemoveDirectoryW(buffer<const u16> path);
+    @export extern i32 DeleteFileW(buffer<const u16> path);
+    @export extern i32 MoveFileExW(buffer<const u16> from, buffer<const u16> to, u32 flags);
+    @export extern i32 _wstat64(buffer<const u16> path, *Stat64 st);
+    @export extern i32 _wchmod(buffer<const u16> path, i32 mode);
+    @export extern i32 CloseHandle(*void handle);
+    @export extern *void LocalFree(*void memory);
+    @export extern void GetSystemTimePreciseAsFileTime(*Filetime time);
+    @export extern i32 CompareStringOrdinal(buffer<const u16> a, i32 aLength, buffer<const u16> b, i32 bLength, i32 ignoreCase);
 }

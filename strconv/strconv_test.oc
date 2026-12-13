@@ -3,6 +3,7 @@ package strconv_test;
 import "strconv";
 import "testing";
 
+@test
 func TestFormat(t *testing.T) {
     if (strconv.Itoa(0) != "0" || strconv.Itoa(-42) != "-42" || strconv.Itoa(1234567) != "1234567") t.Error("Itoa");
     if (strconv.Itoa(-9223372036854775807 - 1) != "-9223372036854775808") t.Error("Itoa min");
@@ -12,6 +13,7 @@ func TestFormat(t *testing.T) {
     if (strconv.FormatBool(true) != "true" || strconv.FormatBool(false) != "false") t.Error("FormatBool");
 }
 
+@test
 func TestParse(t *testing.T) {
     if (strconv.Atoi("42").unwrap() != 42 || strconv.Atoi("-7").unwrap() != -7 || strconv.Atoi("+0007").unwrap() != 7) t.Error("Atoi");
     if (strconv.ParseInt("ff", 16).unwrap() != 255 || strconv.ParseInt("-FF", 16).unwrap() != -255) t.Error("ParseInt hex");
@@ -26,6 +28,7 @@ func TestParse(t *testing.T) {
     if (!strconv.ParseBool("true").unwrap() || strconv.ParseBool("false").unwrap() || !strconv.ParseBool("yes").hasError()) t.Error("ParseBool");
 }
 
+@test
 func TestInvalidBase(t *testing.T) {
     func() {
         defer func() {
@@ -39,6 +42,7 @@ func TestInvalidBase(t *testing.T) {
     strconv.ParseUint("1", 1);
 }
 
+@test
 func TestQuote(t *testing.T) {
     if (strconv.Quote("a\"b\\c\n\t\x01é") != "\"a\\\"b\\\\c\\n\\t\\x01é\"") t.Errorf("Quote: {}", strconv.Quote("a\"b\\c\n\t\x01é"));
     if (strconv.Quote("\x00" + "1") != "\"\\x001\"") t.Error("Quote NUL before digit");

@@ -3,6 +3,7 @@ package utf8_test;
 import "testing";
 import "unicode/utf8";
 
+@test
 func TestDecode(t *testing.T) {
     text := "aé日😀";
     c, w := utf8.Decode(text, 0);
@@ -25,6 +26,7 @@ func TestDecode(t *testing.T) {
     if (c != utf8.RuneError || w != 1) t.Error("DecodeLast invalid");
 }
 
+@test
 func TestEncode(t *testing.T) {
     if (utf8.Encode('a') != "a" || utf8.Encode('é') != "é" || utf8.Encode(128512) != "😀") t.Error("Encode");
     if (utf8.Encode(55296) != "\xef\xbf\xbd" || utf8.Encode(-1) != "\xef\xbf\xbd") t.Error("Encode invalid");

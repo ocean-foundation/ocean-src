@@ -19,7 +19,7 @@ func BFloat16frombits(bits u16) bf16 { raw: *void = &bits; return *(raw -> (*bf1
 func Float128bits(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
 func Float128frombits(bits varuint(128)) f128 { raw: *void = &bits; return *(raw -> (*f128)); }
 
-target x86_64 {
+@target(x86_64) {
     // Float80bits and Float80frombits use the x87 80-bit format (f80) in the
     // low 80 bits: a 64-bit significand with an explicit leading bit, then
     // the 15-bit exponent and the sign.

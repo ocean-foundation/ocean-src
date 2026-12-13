@@ -2,6 +2,7 @@ package tui;
 
 import "testing";
 
+@test
 func TestMouseReports(t *testing.T) {
     sequences := []string{"[<0;1;1M", "[<30;81;25m", "[<32;4;5M", "[<35;4;5M", "[<64;10;20M", "[<65;10;20M", "[<66;10;20M", "[<67;10;20M"};
     expected := []MouseMsg{
@@ -25,6 +26,7 @@ func TestMouseReports(t *testing.T) {
     }
 }
 
+@test
 func TestSplitMouseInput(t *testing.T) {
     // Every possible read boundary must preserve the entire mouse report and
     // the following key, without leaking report digits as application keys.

@@ -16,6 +16,7 @@ func decodeAll(input string, end bool) mixed []Msg {
     return messages;
 }
 
+@test
 func TestBracketedPaste(t *testing.T) {
     messages := decodeAll("a\x1b[200~line 1\nq\x1b[A\x1b[201~b", false);
     if (len(messages) != 3) t.Fatalf("expected 3 messages, got {}", len(messages));
@@ -24,6 +25,7 @@ func TestBracketedPaste(t *testing.T) {
     if (messages[2] != KeyMsg{"rune", "b", false}) t.Fatal("key after paste");
 }
 
+@test
 func TestSplitPaste(t *testing.T) {
     // Every read boundary, including inside both markers, yields one paste.
     input := "\x1b[200~hello\x1b[201~x" -> []i8;
@@ -42,6 +44,7 @@ func TestSplitPaste(t *testing.T) {
     }
 }
 
+@test
 func TestPasteOpenerSurvivesIdlePolls(t *testing.T) {
     // The read loop may dispatch many times before the rest of the opener
     // arrives; the partial opener must not time out into keys.
@@ -65,11 +68,13 @@ func TestPasteOpenerSurvivesIdlePolls(t *testing.T) {
     if (!ok || message != KeyMsg{"esc", "", false}) t.Fatal("lone Escape");
 }
 
+@test
 func TestUnterminatedPasteAtEnd(t *testing.T) {
     messages := decodeAll("\x1b[200~partial", true);
     if (len(messages) != 1 || messages[0] != PasteMsg{"partial"}) t.Fatal("input ending inside a paste");
 }
 
+@test
 func TestFocusReports(t *testing.T) {
     messages := decodeAll("\x1b[I\x1b[O", false);
     if (len(messages) != 2 || messages[0] != FocusMsg{true} || messages[1] != FocusMsg{false}) t.Fatal("focus reports");
@@ -77,6 +82,7 @@ func TestFocusReports(t *testing.T) {
 
 struct keyCase { input string; expected KeyMsg; }
 
+@test
 func TestModifiedKeys(t *testing.T) {
     cases := []keyCase{
         {"\x1b[1;5A", KeyMsg{"ctrl+up", "", false}},
@@ -123,6 +129,7 @@ func TestModifiedKeys(t *testing.T) {
     }
 }
 
+@test
 func TestEmojiWidths(t *testing.T) {
     size := term.Size{Width: 9, Height: 1};
     // Family ZWJ sequence, thumbs-up with a skin tone, and a flag are each two
@@ -136,6 +143,7 @@ func TestEmojiWidths(t *testing.T) {
     if (joiners != "a​b́c\x1b[0m") t.Fatal("zero-width scalars");
 }
 
+@test
 func TestWidthEdgeCases(t *testing.T) {
     // Legacy-computing symbols such as U+1FB00 are one column wide.
     sextants, ignored := frame("🬀🬀🬀🬀", term.Size{Width: 5, Height: 1});

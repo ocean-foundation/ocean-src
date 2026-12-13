@@ -20,6 +20,7 @@ func (c *chunks) Readchunk(count int) Result<[]i8> {
     return Result<[]i8>.value(bytes);
 }
 
+@test
 func TestEncoder(t *testing.T) {
     out: sink;
     encoder := NewEncoder(&out);
@@ -34,6 +35,7 @@ func TestEncoder(t *testing.T) {
     if (!shortEncoder.Encode(1).hasError()) t.Fatal("short write");
 }
 
+@test
 func TestDecoderStream(t *testing.T) {
     stream := " {\"a\": [1, \"]}\\\"\"]}\n[]\n\"s\" 12 -3.5e1 true null\n{\"b\":{}}  ";
     for (size := 1; size <= 8; size++) {
@@ -52,6 +54,7 @@ func TestDecoderStream(t *testing.T) {
     }
 }
 
+@test
 func TestDecoderErrors(t *testing.T) {
     truncated := chunks{"[1, 2", 0, 2, -1};
     d1 := NewDecoder(&truncated);
@@ -71,6 +74,7 @@ func TestDecoderErrors(t *testing.T) {
     if (d3.More() || d3.Decode().error() != "read failed") t.Fatal("a reported read error ends More but stays sticky");
 }
 
+@test
 func TestDecoderLargeStream(t *testing.T) {
     text := "";
     for (i := 0; i < 3000; i++) text += "{\"index\":" + itoaTest(i) + ",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n";
@@ -85,6 +89,7 @@ func TestDecoderLargeStream(t *testing.T) {
     if (count != 3000 || len(decoder.buffer) > 200000) t.Fatalf("decoded {} documents, buffer {}", count, len(decoder.buffer));
 }
 
+@test
 func TestDecoderDropsWhitespace(t *testing.T) {
     text := "1" + strings.Repeat(" ", 200000) + "2";
     source := chunks{text, 0, 4096, -1};
@@ -94,6 +99,7 @@ func TestDecoderDropsWhitespace(t *testing.T) {
     if (len(decoder.buffer) > 8192) t.Fatalf("buffer kept {} bytes of whitespace", len(decoder.buffer));
 }
 
+@test
 func TestFileStream(t *testing.T) {
     path := os.CreateTemp("ocean-json-").unwrap();
     defer os.Remove(path);

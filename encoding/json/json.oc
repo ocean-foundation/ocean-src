@@ -142,7 +142,7 @@ func encode(value any, depth int) Result<string> {
             }
             return Result<string>.value(out + "}");
         default:
-            target x86_64 {
+            @target(x86_64) {
                 if (x, ok := value.(f80); ok) {
                     text := io.FormatFloat80(x);
                     if (!Valid(text)) return Result<string>.error("json: non-finite float");
