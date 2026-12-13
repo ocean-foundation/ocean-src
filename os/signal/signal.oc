@@ -9,15 +9,15 @@ import "time";
 // Wasm have no POSIX signals: Block returns an error there.
 
 // pthread_sigmask's how argument.
-target macos { blockSignals: const int = 1; unblockSignals: const int = 2; }
-target !macos { blockSignals: const int = 0; unblockSignals: const int = 1; }
+@target(macos) { blockSignals: const int = 1; unblockSignals: const int = 2; }
+@target(!macos) { blockSignals: const int = 0; unblockSignals: const int = 1; }
 
 // Signal numbers (the same on Linux and macOS).
 Hangup: const int = 1;
 Interrupt: const int = 2;
 Terminate: const int = 15;
 
-target linux, macos {
+@target(linux, macos) {
     func signalSet() native.Sigset {
         set: native.Sigset;
         native.sigemptyset(&set);
@@ -31,7 +31,7 @@ target linux, macos {
 // mask applies pthread_sigmask with operation how to SIGINT, SIGTERM and
 // SIGHUP.
 func mask(how int) Result<bool> {
-    target linux, macos {
+    @target(linux, macos) {
         set := signalSet();
         if (native.pthread_sigmask(how -> i32, &set, zero(*native.Sigset)) != 0) return Result<bool>.error("signal: could not change the signal mask");
         return Result<bool>.value(true);
@@ -53,13 +53,13 @@ macSignalLock: i32 = 0;
 // take consumes one pending blocked signal, waiting up to the given time
 // (Linux), or returns 0.
 func take(nanoseconds int) int {
-    target linux {
+    @target(linux) {
         set := signalSet();
         timeout := native.Timespec{nanoseconds / 1000000000, nanoseconds % 1000000000};
         number := native.sigtimedwait(&set, zero(*void), &timeout);
         return number > 0 ? number -> int : 0;
     }
-    target macos {
+    @target(macos) {
         // macOS has no sigtimedwait. Serialize the pending check and consumption
         // with other collectors without blocking a competing Pending call.
         set := signalSet();
@@ -86,8 +86,8 @@ func Pending() int { return take(0); }
 // returns its number, or 0 if none arrived in time.
 func Wait(nanoseconds int) int {
     if (nanoseconds < 0) nanoseconds = 0;
-    target linux { return take(nanoseconds); }
-    target macos {
+    @target(linux) { return take(nanoseconds); }
+    @target(macos) {
         // Poll against the monotonic clock so scheduling delays count toward the timeout.
         start := time.Monotonic();
         for (;;) {

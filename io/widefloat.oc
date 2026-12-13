@@ -358,7 +358,7 @@ func bf16Bits(x bf16) varuint(128) { raw: *void = &x; return (*(raw -> (*u16))) 
 func f32Bits(x f32) varuint(128) { raw: *void = &x; return (*(raw -> (*u32))) -> varuint(128); }
 func f64Bits(x float) varuint(128) { raw: *void = &x; return (*(raw -> (*uint))) -> varuint(128); }
 func f128Bits(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
-target x86_64 {
+@target(x86_64) {
     func f80Bits(x f80) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))) & lowMask(80); }
 }
 
@@ -370,7 +370,7 @@ func FormatFloat32(value f32) string { return formatBits(f32Bits(value), f32Layo
 func FormatFloat16(value f16) string { return formatBits(f16Bits(value), f16Layout(), -1); }
 func FormatBFloat16(value bf16) string { return formatBits(bf16Bits(value), bf16Layout(), -1); }
 func FormatFloat128(value f128) string { return formatBits(f128Bits(value), f128Layout(), -1); }
-target x86_64 {
+@target(x86_64) {
     func FormatFloat80(value f80) string { return formatBits(f80Bits(value), f80Layout(), -1); }
 }
 
@@ -400,7 +400,7 @@ func sprintWideFloat(item any) (string, bool) {
             z := item.(complex<f128>);
             return complexText(formatBits(f128Bits(real(z)), f128Layout(), 2), formatBits(f128Bits(imag(z)), f128Layout(), 2)), true;
     }
-    target x86_64 {
+    @target(x86_64) {
         if (x, ok := item.(f80); ok) return formatBits(f80Bits(x), f80Layout(), 2), true;
         if (z, ok := item.(complex<f80>); ok)
             return complexText(formatBits(f80Bits(real(z)), f80Layout(), 2), formatBits(f80Bits(imag(z)), f80Layout(), 2)), true;
@@ -810,7 +810,7 @@ func ParseFloat128(text string) Result<f128> {
     pointer: *void = &raw;
     return Result<f128>.value(*(pointer -> (*f128)));
 }
-target x86_64 {
+@target(x86_64) {
     // ParseFloat80 parses text to the nearest f80 (x86-64 only).
     func ParseFloat80(text string) Result<f80> {
         bits := parseBits(text, f80Layout());

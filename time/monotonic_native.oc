@@ -1,3 +1,4 @@
+@target(native)
 package time;
 
 // Monotonic returns a monotonic timestamp in nanoseconds. Its origin is

@@ -1,3 +1,4 @@
+@target(native)
 package os_test;
 
 import "io";
@@ -5,6 +6,7 @@ import "os";
 import "testing";
 import "time";
 
+@test
 func TestTargetPlatform(t *testing.T) {
     system := os.OS();
     architecture := os.Arch();
@@ -17,6 +19,7 @@ func TestTargetPlatform(t *testing.T) {
     if (architecture == "riscv64" && system != "linux") t.Fatal("RISC-V should report Linux");
 }
 
+@test
 func TestWindowsKnownFolder(t *testing.T) {
     savedGamesID := "4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4";
     savedGames := os.WindowsKnownFolder(savedGamesID);
@@ -40,6 +43,7 @@ func TestWindowsKnownFolder(t *testing.T) {
     }
 }
 
+@test
 func TestWindowsFilesystem(t *testing.T) {
     if (os.OS() != "windows") {
         if (!os.WindowsStat(".").hasError()) {
@@ -71,6 +75,7 @@ func TestWindowsFilesystem(t *testing.T) {
     if (contents != "new") t.Fatal("rename did not replace the destination");
 }
 
+@test
 func TestWindowsReadDirDriveRelative(t *testing.T) {
     if (os.OS() != "windows") t.Skip("requires Windows");
     drive := os.WindowsLookupEnv("SystemDrive").unwrap();
@@ -84,6 +89,7 @@ func TestWindowsReadDirDriveRelative(t *testing.T) {
     }
 }
 
+@test
 func TestWindowsStatUNCShareRoot(t *testing.T) {
     if (os.OS() != "windows") t.Skip("requires Windows");
     share := os.WindowsLookupEnv("OCEAN_TEST_UNC_SHARE");

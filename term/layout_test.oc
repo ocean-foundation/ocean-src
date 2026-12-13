@@ -6,13 +6,14 @@ func layoutOffset(field *void, base *void) int { return (field -> int) - (base -
 
 // The kernel and console API write these in place, so field order matters
 // as much as size.
+@test
 func TestSettingsLayout(t *testing.T) {
     state: settings;
-    target linux {
+    @target(linux) {
         if (sizeof(settings) != 36) t.Errorf("kernel termios size {}", sizeof(settings));
         if (layoutOffset(&state.lflag, &state) != 12 || layoutOffset(&state.cc, &state) != 17) t.Error("kernel termios offsets");
     }
-    target macos {
+    @target(macos) {
         if (sizeof(settings) != 72) t.Errorf("termios size {}", sizeof(settings));
         if (layoutOffset(&state.lflag, &state) != 24 || layoutOffset(&state.cc, &state) != 32) t.Error("termios offsets");
     }

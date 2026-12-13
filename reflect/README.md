@@ -11,13 +11,16 @@ struct Person { name string; age int; }
 fields := reflect.Fields(Person{"Ada", 36});
 // fields[0].Name == "name"
 // fields[0].Value.(string) == "Ada"
+// fields[0].Exported == true
 ```
 
 The public API is:
 
-- `struct Field { Name string; Value any; }`
+- `struct Field { Name string; Value any; Exported bool; }`
 - `Fields(value any) array<Field>` returns all fields in declaration order,
-  including struct value parameters. Other values return an empty array.
+  including struct value parameters and `@private` fields (which have
+  `Exported: false`; all other struct fields and enum payload fields have
+  `Exported: true`). Other values return an empty array.
 - `IsStruct(value any) bool` identifies struct values, including empty structs
   and instantiated generic or named struct types.
 

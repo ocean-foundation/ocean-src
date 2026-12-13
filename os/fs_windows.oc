@@ -5,7 +5,7 @@ import "sort";
 import "strings";
 
 // Windows-only file-system helpers, called from target windows blocks.
-target windows {
+@target(windows) {
     func openWindowsFile(path int, access int, security int, disposition int, flags int) (int, u32) {
         // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.
         return windowsCallArgs(windowsKernelSymbol("CreateFileW"), [7]int{path, access, 7, security, disposition, flags, 0});

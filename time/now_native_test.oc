@@ -1,9 +1,11 @@
+@target(native)
 package time_test;
 
 import "time";
 
 import "testing";
 
+@test
 func TestNow(t *testing.T) {
     first := time.Now();
     // 2024-01-01 and 2200-01-01 in nanoseconds bound any plausible clock.

@@ -137,6 +137,7 @@ struct displayTest {
     run func(*testing.T);
 }
 
+@test
 func TestDisplayScenarios(t *testing.T) {
     t.Parallel();
     // Each case owns its model; events within a scenario stay in order.

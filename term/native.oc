@@ -3,9 +3,9 @@ package term;
 // Terminal settings as the kernel or console API reads and writes them: the
 // Linux kernel termios (TCGETS, 36 bytes), Darwin termios (72 bytes), or a
 // Win32 console mode DWORD.
-target linux { type flag = u32; struct settings { iflag, oflag, cflag, lflag u32; line u8; cc buffer<u8, 19>; } }
-target macos { type flag = u64; struct settings { iflag, oflag, cflag, lflag u64; cc buffer<u8, 20>; ispeed, ospeed u64; } }
-target windows, js { type flag = u32; struct settings { mode u32; } }
+@target(linux) { type flag = u32; struct settings { iflag, oflag, cflag, lflag u32; line u8; cc buffer<u8, 19>; } }
+@target(macos) { type flag = u64; struct settings { iflag, oflag, cflag, lflag u64; cc buffer<u8, 20>; ispeed, ospeed u64; } }
+@target(windows, js) { type flag = u32; struct settings { mode u32; } }
 
 // struct winsize (TIOCGWINSZ) and CONSOLE_SCREEN_BUFFER_INFO.
 struct windowSize { rows, columns, xpixels, ypixels u16; }
@@ -15,8 +15,8 @@ struct consoleInfo {
 }
 
 // ioctl requests: TCGETS/TIOCGETA, TCSETS/TIOCSETA, TIOCGWINSZ.
-target linux { getRequest: const int = 21505; setRequest: const int = 21506; sizeRequest: const int = 21523; }
-target macos { getRequest: const int = 1078490131; setRequest: const int = 2152231956; sizeRequest: const int = 1074295912; }
+@target(linux) { getRequest: const int = 21505; setRequest: const int = 21506; sizeRequest: const int = 21523; }
+@target(macos) { getRequest: const int = 1078490131; setRequest: const int = 2152231956; sizeRequest: const int = 1074295912; }
 
 // Returns negative errno-style status; -4096 means unsupported target.
 func control(handle int, request int, data *void) int {

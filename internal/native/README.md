@@ -3,7 +3,7 @@
 Private to the standard library; its API can change at any time.
 
 `native.oc` declares the C library and Win32 functions the standard library
-calls, as `export extern` declarations inside target blocks: each declaration
+calls, as `@export extern` declarations inside `@target` blocks: each declaration
 exists on the applicable targets, with its C parameter and result types.
 For JS/Wasm, a declaration the Ocean runtime does not define, such as `read`,
 becomes a host import. The runtime defines `write` itself and forwards output to
@@ -12,7 +12,7 @@ import the finished module lists. Other standard packages call them under their 
 (`native.openat(...)`, `native.GetLastError()`) from matching target blocks;
 earlier capitalized integer-address wrappers (such as `Realpath` and `Readdir`)
 were removed in favor of these typed declarations.
-On x86-64 macOS, `asm("...")` labels bind the 64-bit inode symbols the SDK
+On x86-64 macOS, `@symbol("...")` attributes bind the 64-bit inode symbols the SDK
 headers select (such as `stat$INODE64`), so structures use the 64-bit inode
 layouts on every macOS target.
 

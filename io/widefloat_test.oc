@@ -3,11 +3,11 @@ package io_test;
 import "io";
 import "testing";
 
-target linux {
+@target(linux) {
     extern f32 strtof(buffer<const i8> text, *void end);
     extern f128 strtof128(buffer<const i8> text, *void end);
 }
-target x86_64/linux { extern f80 strtold(buffer<const i8> text, *void end); }
+@target(x86_64/linux) { extern f80 strtold(buffer<const i8> text, *void end); }
 
 func bits16(x f16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
 func bitsB16(x bf16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
@@ -42,6 +42,7 @@ func (r *random) decimal() string {
     return text + "e" + io.Sprint(exponent);
 }
 
+@test
 func TestFloat16RoundTrip(t *testing.T) {
     for (bits := 0; bits < 65536; bits++) {
         value := fromBits16(bits -> u16);
@@ -62,6 +63,7 @@ func TestFloat16RoundTrip(t *testing.T) {
     if (bits16(io.ParseFloat16("2.99e-08").unwrap()) != 1) t.Error("above half the smallest subnormal");
 }
 
+@test
 func TestBFloat16RoundTrip(t *testing.T) {
     for (bits := 0; bits < 65536; bits++) {
         exponent := (bits >> 7) & 255;
@@ -73,6 +75,7 @@ func TestBFloat16RoundTrip(t *testing.T) {
     }
 }
 
+@test
 func TestFloat32(t *testing.T) {
     r := random{7};
     for (i := 0; i < 20000; i++) {
@@ -81,7 +84,7 @@ func TestFloat32(t *testing.T) {
         text := io.FormatFloat32(fromBits32(bits));
         if (bits32(io.ParseFloat32(text).unwrap()) != bits) t.Fatalf("f32 bits {} formatted as {}", bits, text);
     }
-    target linux {
+    @target(linux) {
         for (i := 0; i < 20000; i++) {
             text := r.decimal();
             parsed := io.ParseFloat32(text);
@@ -96,6 +99,7 @@ func TestFloat32(t *testing.T) {
     }
 }
 
+@test
 func TestFloat128(t *testing.T) {
     r := random{11};
     for (i := 0; i < 300; i++) {
@@ -112,7 +116,7 @@ func TestFloat128(t *testing.T) {
     if (io.FormatFloat128(io.ParseFloat128("0.1").unwrap()) != "0.100000000000000000000000000000000005") t.Error("f128 0.1");
     if (io.FormatFloat128(io.ParseFloat128("123.25").unwrap()) != "123.25") t.Error("f128 123.25");
     if (!io.ParseFloat128("1.2e4933").hasError()) t.Error("f128 overflow");
-    target linux {
+    @target(linux) {
         for (i := 0; i < 1500; i++) {
             text := r.decimal();
             parsed := io.ParseFloat128(text);
@@ -127,17 +131,18 @@ func TestFloat128(t *testing.T) {
     }
 }
 
-target x86_64 {
+@target(x86_64) {
     func bits80(x f80) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))) & (((1 -> varuint(128)) << 80) - 1); }
 }
 
+@test
 func TestFloat80(t *testing.T) {
-    target !x86_64 { t.Skip("f80 is x86-64 only"); }
-    target x86_64 {
+    @target(!x86_64) { t.Skip("f80 is x86-64 only"); }
+    @target(x86_64) {
         if (io.FormatFloat80(io.ParseFloat80("0.1").unwrap()) != "0.100000000000000000001") t.Error("f80 0.1");
         if (io.Sprint(io.ParseFloat80("-2.5").unwrap()) != "-2.50") t.Error("f80 printing");
         r := random{13};
-        target linux {
+        @target(linux) {
             for (i := 0; i < 1500; i++) {
                 text := r.decimal();
                 parsed := io.ParseFloat80(text);
@@ -155,6 +160,7 @@ func TestFloat80(t *testing.T) {
     }
 }
 
+@test
 func TestPrintWideTypes(t *testing.T) {
     a: f16 = 1.5;
     b: bf16 = -2.25;
@@ -169,6 +175,7 @@ func TestPrintWideTypes(t *testing.T) {
 }
 
 // Digits past the significant limit only decide the rounding direction.
+@test
 func TestParseLongInput(t *testing.T) {
     // 1 + 2^-24 is the midpoint between 1 and the next f32: it rounds to even
     // (1) unless any later digit is nonzero.
@@ -192,6 +199,7 @@ func TestParseLongInput(t *testing.T) {
     if (bits16(io.ParseFloat16(halfZeros -> string).unwrap()) != 0x3c01) t.Error("f16 midpoint plus a distant digit");
 }
 
+@test
 func TestTinyTwoPlaceFormatting(t *testing.T) {
     tiny := fromBits128(1);
     if (io.Sprint(tiny) != "0.00" || io.Sprint(-tiny) != "-0.00") t.Error("tiny f128 signed zero");

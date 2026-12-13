@@ -43,6 +43,7 @@ func itoaTest(n int) string {
     return digits -> string;
 }
 
+@test
 func TestMarshaler(t *testing.T) {
     if (Marshal(celsius{21}).unwrap() != "{\"C\":21}") t.Fatal("MarshalJSON output is compacted");
     nested := Marshal(reading{"kitchen", celsius{-3}}).unwrap();
@@ -61,6 +62,7 @@ func TestMarshaler(t *testing.T) {
     if (!failed.hasError() || failed.error() != "failing: no value") t.Fatal("MarshalJSON error is returned");
 }
 
+@test
 func TestUnmarshaler(t *testing.T) {
     p: point;
     if (UnmarshalTo(" [3, -4] ", &p).hasError() || p.x != 3 || p.y != -4) t.Fatal("UnmarshalTo");
@@ -68,6 +70,7 @@ func TestUnmarshaler(t *testing.T) {
     if (!UnmarshalTo("{\"x\":1}", &p).hasError()) t.Fatal("UnmarshalJSON error is returned");
 }
 
+@test
 func TestCompact(t *testing.T) {
     if (Compact(" { \"a b\" : [ 1 , \" x \\\" y \" ] } ").unwrap() != "{\"a b\":[1,\" x \\\" y \"]}") t.Fatal("Compact keeps string spacing");
     if (!Compact("[1,]").hasError()) t.Fatal("Compact rejects invalid JSON");
@@ -75,6 +78,7 @@ func TestCompact(t *testing.T) {
 
 struct box { Name string; Tags []string; Empty mixed []any; Inner person; }
 
+@test
 func TestIndent(t *testing.T) {
     empty: mixed []any = {};
     expected := "{\n  \"Empty\": [],\n  \"Inner\": {\n    \"Age\": 3,\n    \"Name\": \"x\"\n  },\n  \"Name\": \"a, \\\"b\\\": [c]\",\n  \"Tags\": [\n    \"t1\",\n    \"t2\"\n  ]\n}";

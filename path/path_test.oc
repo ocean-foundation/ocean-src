@@ -5,6 +5,7 @@ import "testing";
 
 struct pair { input, want string; }
 
+@test
 func TestCleanPOSIX(t *testing.T) {
     cases := []pair{
         {"", "."}, {".", "."}, {"a/b/", "a/b"}, {"a//b", "a/b"}, {"./a/./b", "a/b"},
@@ -16,6 +17,7 @@ func TestCleanPOSIX(t *testing.T) {
     }
 }
 
+@test
 func TestCleanWindows(t *testing.T) {
     cases := []pair{
         {"C:\\a\\..\\b", "C:/b"}, {"c:/", "c:/"}, {"C:", "C:"}, {"C:a/../..", "C:.."},
@@ -28,6 +30,7 @@ func TestCleanWindows(t *testing.T) {
     if (!isAbs("/x", false) || isAbs("x", false) || isAbs("C:/x", false)) t.Error("isAbs posix");
 }
 
+@test
 func TestElements(t *testing.T) {
     if (Join("a", "b", "../c") != "a/c" || Join("", "") != "" || Join("/", "x") != "/x" || Join("a", "", "b") != "a/b") t.Error("Join");
     if (join([]string{"/", "logs/app"}, true) != "/logs/app" ||
@@ -45,6 +48,7 @@ func TestElements(t *testing.T) {
     if (d != "" || f != "plain") t.Error("Split plain");
 }
 
+@test
 func TestRel(t *testing.T) {
     if (rel("/a/b", "/a/b/c/d", false).unwrap() != "c/d") t.Error("rel down");
     if (rel("/a/b/c", "/a/x", false).unwrap() != "../../x") t.Error("rel up");
@@ -62,6 +66,7 @@ func TestRel(t *testing.T) {
     if (!rel("C:/a", "D:/a", true).hasError()) t.Error("rel windows volumes");
 }
 
+@test
 func TestAbs(t *testing.T) {
     cwd := os.Getwd().unwrap();
     if (Abs("x/../y").unwrap() != Join(cwd, "y")) t.Error("Abs relative");

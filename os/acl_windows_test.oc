@@ -4,7 +4,7 @@ import "internal/native";
 import "os";
 import "testing";
 
-target windows {
+@target(windows) {
     extern *void LoadLibraryExA(buffer<const i8> name, *void file, u32 flags);
     extern i32 FreeLibrary(*void module);
     extern *void GetProcAddress(*void module, buffer<const i8> name);
@@ -55,12 +55,13 @@ target windows {
     }
 }
 
+@test
 func TestWindowsTemporaryACL(t *testing.T) {
-    target !windows {
+    @target(!windows) {
         t.Skip("Windows ACLs");
         return;
     }
-    target windows {
+    @target(windows) {
         dir := os.MkdirTemp("ocean-os-acl-dir-").unwrap();
         t.Cleanup(func() { os.RemoveAll(dir).unwrap(); });
         file := os.CreateTemp("ocean-os-acl-file-").unwrap();

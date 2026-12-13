@@ -1,3 +1,4 @@
+@target(wasm)
 package time;
 
 // The host must return the wall-clock time as int64 nanoseconds since the

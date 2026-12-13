@@ -96,9 +96,11 @@ Nesting is limited to 128 levels. Unsupported types return errors.
 
 Differences from Go: input and output are strings; Unmarshal returns a dynamic
 value rather than assigning through a pointer. Numbers always use Number rather
-than float64. Struct encoding includes exported fields (names starting with an uppercase
-letter) under their exact names, in declaration order; unexported fields are
-omitted. Struct tags are not implemented; use Marshaler to rename fields.
+than float64. Struct encoding includes fields that are exported (not marked
+`@private`) and whose names start with an uppercase letter, under their exact
+names in declaration order; `@private` excludes an uppercase field, while
+`@export` on a lowercase field does not override the uppercase convention.
+Struct tags are not implemented; use Marshaler to rename fields.
 Fixed arrays, pointers, and concrete maps such as `map[string]int` are not
 encoded, and there is no automatic decoding into structs: implement
 `Unmarshaler` and use `UnmarshalTo` instead. These need reflection support

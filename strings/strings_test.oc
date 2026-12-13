@@ -9,6 +9,7 @@ func equalLists(a []string, b []string) bool {
     return true;
 }
 
+@test
 func TestSearch(t *testing.T) {
     if (!strings.Contains("seafloor", "floor")) t.Error("Contains");
     if (strings.Contains("sea", "seas")) t.Error("Contains longer needle");
@@ -25,6 +26,7 @@ func TestSearch(t *testing.T) {
     if (strings.Count("cheese", "e") != 3 || strings.Count("aaaa", "aa") != 2 || strings.Count("five", "") != 5) t.Error("Count");
 }
 
+@test
 func TestSplit(t *testing.T) {
     if (!equalLists(strings.Split("a,b,,c", ","), []string{"a", "b", "", "c"})) t.Error("Split");
     if (!equalLists(strings.Split("", ","), []string{""})) t.Error("Split empty text");
@@ -48,6 +50,7 @@ func TestSplit(t *testing.T) {
     if (strings.Join([]string{"a", "b", "c"}, ", ") != "a, b, c" || strings.Join([]string{}, ",") != "") t.Error("Join");
 }
 
+@test
 func TestTransform(t *testing.T) {
     if (strings.Repeat("ab", 3) != "ababab" || strings.Repeat("x", 0) != "") t.Error("Repeat");
     if (strings.Repeat("", 9223372036854775807) != "") t.Error("Repeat of empty text");
@@ -63,6 +66,7 @@ func TestTransform(t *testing.T) {
     if (strings.Compare("a", "b") != -1 || strings.Compare("b", "a") != 1 || strings.Compare("a", "a") != 0) t.Error("Compare");
 }
 
+@test
 func TestBuilder(t *testing.T) {
     builder: strings.Builder;
     builder.WriteString("x=");
@@ -79,6 +83,7 @@ func TestBuilder(t *testing.T) {
     if (builder.Len() != 0 || builder.String() != "") t.Error("Reset");
 }
 
+@test
 func TestRepeatOverflow(t *testing.T) {
     message := "";
     func() {
@@ -104,6 +109,7 @@ func naiveCount(text string, needle string) int {
     return count;
 }
 
+@test
 func TestSearchMatchesReference(t *testing.T) {
     seed := 7;
     for (round := 0; round < 400; round++) {
@@ -125,6 +131,7 @@ func TestSearchMatchesReference(t *testing.T) {
     }
 }
 
+@test
 func TestSearchRepetitiveInput(t *testing.T) {
     // Matching first and last bytes with a mismatch inside forces the rolling-hash path.
     half := strings.Repeat("a", 40);
@@ -139,6 +146,7 @@ func TestSearchRepetitiveInput(t *testing.T) {
     if (!equalLists(strings.SplitN("a,b", ",", 1), []string{"a,b"})) t.Error("SplitN limit one");
 }
 
+@test
 func TestReplaceMatchesReference(t *testing.T) {
     if (strings.Replace("abc", "x", "y", -1) != "abc") t.Error("Replace without a match");
     if (strings.Replace("abc", "b", "y", 0) != "abc") t.Error("Replace with zero limit");

@@ -1,6 +1,8 @@
 package json;
 import "io";
 import "reflect";
+import "unicode";
+import "unicode/utf8";
 
 
 // Numbers preserve their source spelling when decoded and re-encoded.
@@ -51,9 +53,13 @@ func UnmarshalTo(text string, target Unmarshaler) Result<bool> {
     return target.UnmarshalJSON(text);
 }
 
-// exported reports whether a struct field name starts with an uppercase
-// letter; only those fields are encoded.
-func exported(name string) bool { return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'; }
+// exported reports whether a struct field is exported and its name starts with
+// an uppercase letter; only those fields are encoded.
+func exported(field reflect.Field) bool {
+    if (!field.Exported || len(field.Name) == 0) return false;
+    code, width := utf8.Decode(field.Name, 0);
+    return width > 0 && unicode.IsUpper(code);
+}
 // encode marshals value at the given nesting depth.
 func encode(value any, depth int) Result<string> {
     if (depth > 128) return Result<string>.error("json: maximum nesting exceeded");
@@ -142,7 +148,7 @@ func encode(value any, depth int) Result<string> {
             }
             return Result<string>.value(out + "}");
         default:
-            target x86_64 {
+            @target(x86_64) {
                 if (x, ok := value.(f80); ok) {
                     text := io.FormatFloat80(x);
                     if (!Valid(text)) return Result<string>.error("json: non-finite float");
@@ -154,7 +160,7 @@ func encode(value any, depth int) Result<string> {
                 out := "{";
                 first := true;
                 for (_, field := range reflect.Fields(value)) {
-                    if (!exported(field.Name)) continue;
+                    if (!exported(field)) continue;
                     encoded := encode(field.Value, depth + 1);
                     if (encoded.hasError()) return encoded;
                     out += (first ? "" : ",") + quote(field.Name) + ":" + encoded.unwrap();
@@ -175,8 +181,8 @@ func (p *parser) take(c i8) bool {
     if (p.pos < len(p.text) && p.text[p.pos] == c) { p.pos++; return true; }
     return false;
 }
-// utf8 encodes the code point as UTF-8.
-func utf8(code int) string {
+// encodeUTF8 encodes the code point as UTF-8.
+func encodeUTF8(code int) string {
     b := []i8{};
     if (code < 128) b.append(code -> i8);
     else if (code < 2048) { b.append((192 | (code >> 6)) -> i8); b.append((128 | (code & 63)) -> i8); }
@@ -233,7 +239,7 @@ func (p *parser) stringValue() Result<string> {
                     if (n < 56320 || n > 57343) return Result<string>.error("json: invalid low surrogate");
                     code = 65536 + (code - 55296) * 1024 + n - 56320;
                 } else if (code >= 56320 && code <= 57343) return Result<string>.error("json: unexpected low surrogate");
-                out += utf8(code);
+                out += encodeUTF8(code);
             default: return Result<string>.error("json: invalid escape");
         }
     }

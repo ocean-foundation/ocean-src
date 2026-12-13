@@ -6,6 +6,7 @@ import "testing";
 
 func near(a complex128, b complex128) bool { return cmplx.Abs(a - b) <= 1e-12 * (1 + cmplx.Abs(b)); }
 
+@test
 func TestBasics(t *testing.T) {
     z := complex(3.0, 4.0);
     if (cmplx.Abs(z) != 5) t.Error("Abs");
@@ -16,6 +17,7 @@ func TestBasics(t *testing.T) {
     if (!cmplx.IsInf(cmplx.Inf()) || cmplx.IsNaN(cmplx.Inf()) || !cmplx.IsNaN(cmplx.NaN())) t.Error("classification");
 }
 
+@test
 func TestElementary(t *testing.T) {
     i := complex(0.0, 1.0);
     if (!near(cmplx.Exp(complex(0.0, math.Pi)), complex(-1.0, 0.0))) t.Error("Euler's identity");
@@ -37,6 +39,7 @@ func TestElementary(t *testing.T) {
 func close(a float, b float) bool { return math.IsFinite(a) && math.IsFinite(b) && math.Abs(a - b) <= 1e-12 * math.Abs(b); }
 
 // Results that fit in binary64 do not overflow in intermediate steps.
+@test
 func TestLargeArguments(t *testing.T) {
     root := cmplx.Sqrt(complex(1e308, 1.0));
     if (!close(real(root), 1e154) || !close(imag(root), 5e-155)) t.Error("Sqrt of a large value");
@@ -52,6 +55,7 @@ func TestLargeArguments(t *testing.T) {
 
 // Components that fit stay finite when another part or an intermediate
 // does not.
+@test
 func TestExtremeArguments(t *testing.T) {
     tiny := math.Float64frombits(1); // 2^-1074
     e := cmplx.Exp(complex(1430.0, tiny));
@@ -83,6 +87,7 @@ func TestExtremeArguments(t *testing.T) {
     if (!near(cmplx.Tan(complex(0.3, 25.0)), cmplx.Sin(complex(0.3, 25.0)) / cmplx.Cos(complex(0.3, 25.0)))) t.Error("Tan identity");
 }
 
+@test
 func TestLargeHyperbolicSigns(t *testing.T) {
     for (_, x := range []float{-2.0, 2.0, 4.0}) {
         for (_, y := range []float{-25.0, 25.0}) {
@@ -96,6 +101,7 @@ func TestLargeHyperbolicSigns(t *testing.T) {
     }
 }
 
+@test
 func TestEnormousExponents(t *testing.T) {
     high := cmplx.Exp(complex(1e300, -1.0));
     if (!math.IsInf(real(high), 1) || !math.IsInf(imag(high), -1)) t.Error("Exp overflow signs");
@@ -109,6 +115,7 @@ func TestEnormousExponents(t *testing.T) {
     if (!close(cmplx.Abs(p), 1.0)) t.Error("Pow overflowing imaginary phase");
 }
 
+@test
 func TestUnbalancedComponents(t *testing.T) {
     positive := cmplx.Sqrt(complex(1e308, 1e-100));
     if (!close(real(positive), 1e154) || !close(imag(positive), 5e-255)) t.Error("Sqrt preserves small imaginary component");
@@ -175,6 +182,7 @@ func TestUnbalancedComponents(t *testing.T) {
     if (tangent != complex(0.0, 1.0)) t.Error("Tan enormous real argument");
 }
 
+@test
 func TestInfiniteExponentZeroFactors(t *testing.T) {
     inf := math.Inf(1);
     s := cmplx.Sin(complex(0.0, inf));
@@ -194,6 +202,7 @@ func TestInfiniteExponentZeroFactors(t *testing.T) {
     if (!math.IsNaN(real(cNan)) || !math.IsNaN(imag(cNan))) t.Error("Cos(NaN + 2000i) preserves NaN");
 }
 
+@test
 func TestAxisPowerBranchSide(t *testing.T) {
     check := func(x complex128, n float, re float, im float, negativeZero bool, name string) {
         p := cmplx.Pow(x, complex(n, 0.0));
