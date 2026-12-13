@@ -41,7 +41,7 @@ identities `Pow(NaN(), 0) == 1` and `Pow(1, NaN()) == 1`.
 Integer powers use exponentiation by squaring. On x86-64, fractional powers use
 x87 `fyl2x`, `f2xm1`, and `fscale`, retaining extended precision until the result
 is stored. Other architectures use Ocean logarithm/exponential routines.
-`Sqrt` uses baseline native instructions on x86-64, AArch64, and RISC-V64;
+`Sqrt` uses baseline native instructions on x86-64, AArch64, ARMv7-A, and RISC-V64;
 other targets use a normalized Newton iteration. Remaining algorithms use
 portable Ocean arithmetic and IEEE bit decomposition. No optional x86 SIMD
 extensions are required.

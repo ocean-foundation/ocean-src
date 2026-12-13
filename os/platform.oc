@@ -1,18 +1,21 @@
 package os;
 
-// OS returns the target operating system: linux, macos, windows, or js.
+// OS returns the target operating system: linux, macos, windows, none, vexv5, or js.
 func OS() string {
     target linux { return "linux"; }
     target macos { return "macos"; }
     target windows { return "windows"; }
+    target none { return "none"; }
+    target vexv5 { return "vexv5"; }
     target js { return "js"; }
     return "unknown";
 }
 
-// Arch returns the target architecture: x86_64, aarch64, riscv64, or wasm.
+// Arch returns the target architecture: x86_64, aarch64, armv7a, riscv64, or wasm.
 func Arch() string {
     target x86_64 { return "x86_64"; }
     target aarch64 { return "aarch64"; }
+    target armv7a { return "armv7a"; }
     target riscv64 { return "riscv64"; }
     target wasm { return "wasm"; }
     return "unknown";
@@ -23,6 +26,7 @@ func Arch() string {
 func nativeWindows() bool { target windows { return true; } return false; }
 func nativeMacOS() bool { target macos { return true; } return false; }
 func nativeLinux() bool { target linux { return true; } return false; }
+func nativeBareMetal() bool { target none, vexv5 { return true; } return false; }
 func nativeWasm() bool { target js { return true; } return false; }
 
 // ExeSuffix is the file-name suffix of native executables: ".exe" on

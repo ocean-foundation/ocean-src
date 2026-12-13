@@ -5,7 +5,7 @@ package term;
 // Win32 console mode DWORD.
 target linux { type flag = u32; struct settings { iflag, oflag, cflag, lflag u32; line u8; cc buffer<u8, 19>; } }
 target macos { type flag = u64; struct settings { iflag, oflag, cflag, lflag u64; cc buffer<u8, 20>; ispeed, ospeed u64; } }
-target windows, js { type flag = u32; struct settings { mode u32; } }
+target !linux, !macos { type flag = u32; struct settings { mode u32; } }
 
 // struct winsize (TIOCGWINSZ) and CONSOLE_SCREEN_BUFFER_INFO.
 struct windowSize { rows, columns, xpixels, ypixels u16; }

@@ -7,9 +7,10 @@ package native;
 // C structures, laid out as the target's C headers declare them. Blank
 // fields are padding or members the standard library does not read.
 
-// struct timespec: the Windows C runtime's tv_nsec is a 32-bit long.
-target windows { struct Timespec { Sec int; Nsec i32; } }
-target !windows { struct Timespec { Sec int; Nsec int; } }
+// struct timespec: the Windows C runtime's and 32-bit ARM newlib's tv_nsec
+// is a 32-bit long.
+target windows, armv7a { struct Timespec { Sec int; Nsec i32; } }
+target !windows, !armv7a { struct Timespec { Sec int; Nsec int; } }
 
 // struct stat (struct stat64 layout on macOS).
 target x86_64/linux {
@@ -84,14 +85,14 @@ struct Win32FindData {
 
 // C library functions shared by several standard packages. POSIX read and
 // write take a size_t count and return ssize_t. The Windows C runtime's take
-// an unsigned int count and return int, as do wasm32's, where size_t is 32
-// bits: the Ocean runtime defines write, and read is a host import.
+// an unsigned int count and return int, as do 32-bit targets (wasm32 and
+// bare-metal armv7a), where size_t is 32 bits.
 target linux, macos {
     type IOCount = uint;
     export extern int read(i32 fd, buffer<i8> buf, IOCount count);
     export extern int write(i32 fd, buffer<const i8> buf, IOCount count);
 }
-target windows, js {
+target windows, js, none, vexv5 {
     type IOCount = u32;
     export extern i32 read(i32 fd, buffer<i8> buf, IOCount count);
     export extern i32 write(i32 fd, buffer<const i8> buf, IOCount count);
@@ -103,7 +104,7 @@ export extern void free(*void memory);
 target linux { export extern *i32 __errno_location(); }
 target macos { export extern *i32 __error(); }
 target windows { export extern *i32 _errno(); }
-target native { export extern buffer<i8> strerror(i32 code); }
+target linux, macos, windows { export extern buffer<i8> strerror(i32 code); }
 
 // POSIX: environment and process
 target linux, macos {

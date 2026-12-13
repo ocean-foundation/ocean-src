@@ -427,7 +427,7 @@ func StageRemoval(path string, stagingDir string) Result<string> {
     if (source.hasError()) return Result<string>.error(source.error());
     if (isRemovalRootOrDot(path, lastElement(path), windows))
         return Result<string>.error(operationError(operation, path, "cannot move a root or dot directory"));
-    if (nativeWasm()) return Result<string>.error(unsupported(operation));
+    if (nativeWasm() || nativeBareMetal()) return Result<string>.error(unsupported(operation));
 
     parent := Realpath(stagingDir);
     if (parent.hasError()) return Result<string>.error(parent.error());

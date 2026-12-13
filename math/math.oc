@@ -226,6 +226,13 @@ func Sqrt(x float) float {
         mov w0, #1
         strb w0, ${native}
     }
+    asm armv7a {
+        vldr d0, ${x}
+        vsqrt.f64 d0, d0
+        vstr d0, ${result}
+        mov r0, #1
+        strb r0, ${native}
+    }
     asm riscv64 {
         fld ft0, ${x}
         fsqrt.d ft0, ft0

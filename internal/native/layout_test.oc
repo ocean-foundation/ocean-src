@@ -11,8 +11,8 @@ func TestStructLayouts(t *testing.T) {
     if (sizeof(native.Timespec) != 16) t.Errorf("timespec size {}", sizeof(native.Timespec));
     stamp: native.Timespec;
     if (offset(&stamp.Nsec, &stamp) != 8) t.Error("timespec tv_nsec offset");
-    target windows { if (sizeof(stamp.Nsec) != 4) t.Error("Windows tv_nsec is a 32-bit long"); }
-    target !windows { if (sizeof(stamp.Nsec) != 8) t.Error("tv_nsec is a 64-bit long"); }
+    target windows, armv7a { if (sizeof(stamp.Nsec) != 4) t.Error("tv_nsec is a 32-bit long"); }
+    target !windows, !armv7a { if (sizeof(stamp.Nsec) != 8) t.Error("tv_nsec is a 64-bit long"); }
     if (sizeof(native.Stat64) != 56) t.Errorf("_stat64 size {}", sizeof(native.Stat64));
     s64: native.Stat64;
     if (offset(&s64.Mode, &s64) != 6 || offset(&s64.Size, &s64) != 24 || offset(&s64.Mtime, &s64) != 40)
@@ -60,8 +60,8 @@ func TestWindowsLayouts(t *testing.T) {
     entry: native.FileFullDirInfo;
     if (offset(&entry.NameLength, &entry) != 60 || offset(&entry.Name, &entry) != 68)
         t.Error("FILE_FULL_DIR_INFO field offsets");
-    // Pointer-bearing Win64 structures are 64-bit layouts (pointers are 4 bytes on Wasm).
-    target !wasm {
+    // Pointer-bearing Win64 structures are 64-bit layouts (pointers are 4 bytes on Wasm and ARMv7-A).
+    target !wasm, !armv7a {
         if (sizeof(native.UnicodeString) != 16) t.Error("UNICODE_STRING size");
         if (sizeof(native.ObjectAttributes) != 48) t.Error("OBJECT_ATTRIBUTES size");
         if (sizeof(native.IoStatusBlock) != 16) t.Error("IO_STATUS_BLOCK size");

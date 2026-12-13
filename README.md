@@ -56,8 +56,9 @@ contracts.
 ## Target platform and Windows paths
 
 `os.OS()` and `os.Arch()` report the program's target. OS names include `linux`,
-`macos`, and `windows`. Architecture names include `x86_64`, `aarch64`, and
-`riscv64`. A JavaScript-hosted WebAssembly build reports `js` and `wasm`.
+`macos`, `windows`, `none`, and `vexv5`. Architecture names include `x86_64`,
+`aarch64`, `armv7a`, and `riscv64`. A JavaScript-hosted WebAssembly build reports
+`js` and `wasm`.
 `os.ExeSuffix()`, `os.PathSeparator()` and `os.PathListSeparator()` give the
 target's executable suffix and separators. Other standard-library packages use
 `os.OS()` rather than their own detection code.
