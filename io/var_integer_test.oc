@@ -9,6 +9,7 @@ type Wide varuint(65);
 struct Record { number varint(65); }
 enum Wrapped { Number(Wide), }
 
+@test
 func TestVarIntegerPrinting(t *testing.T) {
     oneBit: varint(1) = -1;
     zeroValue: varuint(1) = 0;

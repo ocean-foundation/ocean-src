@@ -1,5 +1,7 @@
+@target(native)
 package http;
 import "testing";
+@test
 func TestHeader(t *testing.T) {
     h: Header; h.Set("Content-Type", "text/plain"); h.Add("CONTENT-TYPE", "application/json");
     if (h.Get("content-type") != "text/plain") t.Fatal("case insensitive first value");
@@ -8,12 +10,14 @@ func TestHeader(t *testing.T) {
     copy := h; copy.Del("content-type");
     if (copy.Get("Content-Type") != "" || h.Get("Content-Type") == "") t.Fatal("header value semantics");
 }
+@test
 func TestRequestValidation(t *testing.T) {
     if (NewRequest("", "http://localhost?x=1#fragment", "").unwrap().Method != "GET") t.Fatal("default method");
     cases := []string{"http://", "http://user@host", "http://host:0", "http://host:65536", "http://host/path with spaces", "http://host/\r\nX:yes"};
     for (_, url := range cases) { if (!NewRequest("GET", url, "").hasError()) t.Fatalf("accepted {}", url); }
     if (!NewRequest("GET\r\n", "http://localhost", "").hasError()) t.Fatal("method injection");
 }
+@test
 func TestResponseParsing(t *testing.T) {
     r := parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: yes\r\n\r\nhello", false).unwrap();
     if (r.StatusCode != 200 || r.Status != "200 OK" || r.Body != "hello" || r.Header.Get("x-test") != "yes") t.Fatal("response fields");
@@ -23,10 +27,12 @@ func TestResponseParsing(t *testing.T) {
     if (r.StatusCode != 404 || r.Body != "missing") t.Fatal("HTTP status is not a transport error");
     if (parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", true).unwrap().Body != "") t.Fatal("HEAD");
 }
+@test
 func TestMalformedResponses(t *testing.T) {
     cases := []string{"", "garbage\r\n\r\n", "HTTP/1.1 200 OK\r\nBad Header: yes\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nhi", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx"};
     for (_, wire := range cases) { if (!parseResponse(wire, false).hasError()) t.Fatalf("accepted malformed response {}", wire); }
 }
+@test
 func TestPreflightErrors(t *testing.T) {
     request := NewRequest("GET", "http://localhost", "").unwrap();
     request.Header.Set("X-Test", "bad\r\nInjected: yes"); client: Client;
@@ -39,6 +45,7 @@ func TestPreflightErrors(t *testing.T) {
     for (i := 0; i < 18; i++) wire = "HTTP/1.1 100 Continue\r\n\r\n" + wire;
     if (!parseResponse(wire, false).hasError()) t.Fatal("informational response limit");
 }
+@test
 func TestHTTPSAndCancellation(t *testing.T) {
     request := NewRequest("GET", "https://example.com/path", "").unwrap();
     parsed := parseURL(request.URL).unwrap();
@@ -56,6 +63,7 @@ func TestHTTPSAndCancellation(t *testing.T) {
     }();
     client.Do(request);
 }
+@test
 func TestIncrementalFraming(t *testing.T) {
     prefix := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
     if (responseComplete(prefix + "hell", false).unwrap()) t.Fatal("partial content-length response");
@@ -75,11 +83,13 @@ func (t testTransport) RoundTrip(request Request) Result<Response> {
     response: Response; response.StatusCode = 200; response.Body = "custom";
     return Result<Response>.value(response);
 }
+@test
 func TestCustomTransport(t *testing.T) {
     c: Client; c.Timeout = 1000000000; c.Transport = testTransport{};
     result := c.Get("https://example.com");
     if (result.hasError() || result.unwrap().Body != "custom") t.Fatal("RoundTripper dispatch");
 }
+@test
 func TestHeaderFramingValidation(t *testing.T) {
     cases := []string{
         "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n",
@@ -90,6 +100,7 @@ func TestHeaderFramingValidation(t *testing.T) {
         if (!parseResponse(text, true).hasError()) t.Fatal("invalid framing accepted on HEAD");
     }
 }
+@test
 func TestRequestDeadlineAndTransportLimit(t *testing.T) {
     client: Client; client.Timeout = 1000000000; client.Transport = testTransport{};
     request := NewRequest("GET", "https://example.com", "").unwrap();

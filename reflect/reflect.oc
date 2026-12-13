@@ -1,9 +1,12 @@
 package reflect;
 
 // A field snapshot. Values are independent copies; pointer values remain non-owning.
+// Exported is false for @private struct fields and true for all other struct
+// fields and enum payload fields.
 struct Field {
     Name string;
     Value any;
+    Exported bool;
 }
 
 // Fields returns every field in declaration order, including struct value parameters.

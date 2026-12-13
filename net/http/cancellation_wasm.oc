@@ -1,3 +1,4 @@
+@target(wasm)
 package http;
 // Keep Cancellation at a stable address. Never copy it after first use.
 // It is caller-owned and can cancel several requests; cancellation is permanent.

@@ -1,3 +1,4 @@
+@target(wasm)
 package http;
 
 // Ocean's API is synchronous; JavaScript Fetch is asynchronous. A host adapter

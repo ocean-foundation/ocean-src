@@ -2,6 +2,7 @@ package io_test;
 import "io";
 import "testing";
 import "math";
+@test
 func TestFormatFloat(t *testing.T) {
     values := []float{0.0, -0.125, 1.2345678901234567, 1e-300, 1e300};
     for (_, value := range values) {

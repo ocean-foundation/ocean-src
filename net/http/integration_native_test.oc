@@ -1,3 +1,4 @@
+@target(native)
 package http;
 
 import "testing";
@@ -27,6 +28,7 @@ func fixtureScale() int {
     value := io.ParseInt(text).unwrapOrElse(1);
     return value >= 1 && value <= 20 ? value : 1;
 }
+@test
 func TestTLSVerifiedPost(t *testing.T) {
     url := fixture(t, "TRUSTED");
     client: Client; client.Timeout = fixtureScale() * time.Second;
@@ -38,11 +40,13 @@ func TestTLSVerifiedPost(t *testing.T) {
     if (response.Header.Get("X-Request-Line") != "POST /items?x=1 HTTP/1.1") t.Fatal("request method or target changed");
     if (response.Header.Get("X-Content-Type") != "application/octet-stream") t.Fatal("request header changed");
 }
+@test
 func TestTLSRejectsUntrustedCertificate(t *testing.T) {
     url := fixture(t, "UNTRUSTED");
     client: Client; client.Timeout = 2 * fixtureScale() * time.Second;
     if (!client.Get(url).hasError()) t.Fatal("untrusted certificate accepted");
 }
+@test
 func TestTLSRejectsWrongHostname(t *testing.T) {
     url := fixture(t, "WRONG_HOST");
     client: Client; client.Timeout = 2 * fixtureScale() * time.Second;
@@ -56,8 +60,11 @@ func deadlineFixture(t *testing.T, name string) {
     if (!result.hasError() || result.error() != "http: timeout exceeded") t.Fatal("overall deadline did not fire");
     if (elapsed >= 600 * scale * time.Millisecond) t.Fatal("deadline returned late");
 }
+@test
 func TestTLSHandshakeTimeout(t *testing.T) { deadlineFixture(t, "HANDSHAKE_TIMEOUT"); }
+@test
 func TestHTTPHeaderTimeout(t *testing.T) { deadlineFixture(t, "HEADER_TIMEOUT"); }
+@test
 func TestHTTPBodyTimeout(t *testing.T) { deadlineFixture(t, "BODY_TIMEOUT"); }
 func awaitPending(worker int, awaited *bool) {
     if (!(*awaited)) { *awaited = true; threads.Await(worker); }
@@ -85,8 +92,11 @@ func cancellationFixture(t *testing.T, name string) {
     if (finishedAt - canceledAt >= 500 * scale * time.Millisecond)
         t.Fatalf("cancellation returned late: {}ms after cancellation", (finishedAt-canceledAt)/time.Millisecond);
 }
+@test
 func TestTLSHandshakeCancellation(t *testing.T) { cancellationFixture(t, "HANDSHAKE_CANCEL"); }
+@test
 func TestHTTPHeaderCancellation(t *testing.T) { cancellationFixture(t, "HEADER_CANCEL"); }
+@test
 func TestHTTPBodyCancellation(t *testing.T) { cancellationFixture(t, "BODY_CANCEL"); }
 func uploadFixture(t *testing.T, name string, canceled bool) {
     url := fixture(t, name); scale := fixtureScale();
@@ -112,6 +122,7 @@ func uploadFixture(t *testing.T, name string, canceled bool) {
     if (latency >= budget)
         t.Fatalf("upload interruption returned late: {}ms response latency, {}ms total, cancellation at {}ms, expected {}, body {} bytes, scale {}", latency/time.Millisecond, elapsed/time.Millisecond, canceled ? (canceledAt-start)/time.Millisecond : -1, expected, len(payload), scale);
 }
+@test
 func TestHTTPLargeUpload(t *testing.T) {
     url := fixture(t, "UPLOAD_ECHO");
     // 96 KiB crosses the 64 KiB send boundary without making this correctness
@@ -124,8 +135,11 @@ func TestHTTPLargeUpload(t *testing.T) {
         t.Fatalf("large upload failed: {}, {} bytes, {}ms elapsed, {}ms budget", result.error(), len(payload), (time.Monotonic()-start)/time.Millisecond, client.Timeout/time.Millisecond);
     if (result.unwrap().Body != payload) t.Fatal("multi-chunk upload did not preserve all binary bytes");
 }
+@test
 func TestHTTPUploadTimeout(t *testing.T) { uploadFixture(t, "UPLOAD_TIMEOUT", false); }
+@test
 func TestHTTPUploadCancellation(t *testing.T) { uploadFixture(t, "UPLOAD_CANCEL", true); }
+@test
 func TestHTTPChunkedKeepAlive(t *testing.T) {
     url := fixture(t, "CHUNKED");
     client: Client; client.Timeout = fixtureScale() * time.Second;
@@ -133,6 +147,7 @@ func TestHTTPChunkedKeepAlive(t *testing.T) {
     if (result.hasError()) t.Fatal(result.error());
     if (result.unwrap().Body != "hi!") t.Fatal("split chunks, extensions, or trailers decoded incorrectly");
 }
+@test
 func TestHTTPHeadKeepAlive(t *testing.T) {
     url := fixture(t, "HEAD");
     client: Client; client.Timeout = fixtureScale() * time.Second;
@@ -140,6 +155,7 @@ func TestHTTPHeadKeepAlive(t *testing.T) {
     if (result.hasError()) t.Fatal(result.error());
     if (result.unwrap().Body != "") t.Fatal("HEAD returned a body");
 }
+@test
 func TestHTTPCloseDelimited(t *testing.T) {
     url := fixture(t, "CLOSE");
     client: Client; client.Timeout = fixtureScale() * time.Second;
@@ -148,17 +164,20 @@ func TestHTTPCloseDelimited(t *testing.T) {
     response := result.unwrap();
     if (response.StatusCode != 404 || response.Body != "missing") t.Fatal("close-delimited response or HTTP error status mishandled");
 }
+@test
 func TestHTTPResponseLimit(t *testing.T) {
     url := fixture(t, "LARGE");
     client: Client; client.Timeout = fixtureScale() * time.Second; client.MaxResponseBytes = 4096;
     result := client.Get(url);
     if (!result.hasError() || result.error() != "http: response exceeds size limit") t.Fatal("response size limit ignored");
 }
+@test
 func TestHTTPTruncatedResponse(t *testing.T) {
     url := fixture(t, "TRUNCATED");
     client: Client; client.Timeout = fixtureScale() * time.Second;
     if (!client.Get(url).hasError()) t.Fatal("truncated response accepted");
 }
+@test
 func TestHTTPConcurrentRequests(t *testing.T) {
     url := fixture(t, "CONCURRENT"); scale := fixtureScale();
     results: [4]bool; workers := []int{};
@@ -176,6 +195,7 @@ func TestHTTPConcurrentRequests(t *testing.T) {
     awaitWorkers(&workers);
     for (_, ok := range results) { if (!ok) t.Fatal("concurrent independent request failed"); }
 }
+@test
 func TestHTTPConnectionRefused(t *testing.T) {
     url := fixture(t, "REFUSED");
     client: Client; client.Timeout = 200 * fixtureScale() * time.Millisecond;

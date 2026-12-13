@@ -4,9 +4,10 @@ import "internal/native";
 import "testing";
 import "os";
 
+@test
 func TestPosixExterns(t *testing.T) {
-    target windows { t.Skip("POSIX externs"); }
-    target linux, macos {
+    @target(windows) { t.Skip("POSIX externs"); }
+    @target(linux, macos) {
         key := "OCEAN_NATIVE_GETENV_TEST";
         name := native.CString(key);
         previous, present := os.LookupEnv(key);
@@ -30,6 +31,7 @@ func TestPosixExterns(t *testing.T) {
     }
 }
 
+@test
 func TestWide(t *testing.T) {
     wide := native.Wide("aé😀").unwrap();
     if (len(wide) != 10) t.Errorf("Wide length {}", len(wide));
@@ -38,6 +40,7 @@ func TestWide(t *testing.T) {
     if (!native.Wide("\xff").hasError()) t.Error("Wide invalid");
 }
 
+@test
 func TestValidWide(t *testing.T) {
     valid := native.Wide("�😀").unwrap();
     if (!native.ValidWide(native.Address(&valid), 3)) t.Error("literal replacement character and surrogate pair");

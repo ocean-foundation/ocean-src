@@ -19,8 +19,8 @@ func getSettings(file os.File) Result<settings> {
     if (!file.IsOpen()) return Result<settings>.error("file is closed");
     state: settings;
     status := -4096;
-    target windows { status = console(file.NativeHandle(), 0, &state); }
-    target linux, macos { status = control(file.NativeHandle(), getRequest, &state); }
+    @target(windows) { status = console(file.NativeHandle(), 0, &state); }
+    @target(linux, macos) { status = control(file.NativeHandle(), getRequest, &state); }
     if (status < 0) return Result<settings>.error(failure(status));
     return Result<settings>.value(state);
 }
@@ -28,8 +28,8 @@ func getSettings(file os.File) Result<settings> {
 func setSettings(file os.File, state settings) Result<bool> {
     if (!file.IsOpen()) return Result<bool>.error("file is closed");
     status := -4096;
-    target windows { status = console(file.NativeHandle(), 1, &state); }
-    target linux, macos { status = control(file.NativeHandle(), setRequest, &state); }
+    @target(windows) { status = console(file.NativeHandle(), 1, &state); }
+    @target(linux, macos) { status = control(file.NativeHandle(), setRequest, &state); }
     if (status < 0) return Result<bool>.error(failure(status));
     return Result<bool>.value(true);
 }
@@ -37,7 +37,7 @@ func setSettings(file os.File, state settings) Result<bool> {
 // Width and Height are character columns and rows, not pixels.
 func GetSize(file os.File) Result<Size> {
     if (!file.IsOpen()) return Result<Size>.error("file is closed");
-    target windows {
+    @target(windows) {
         info: consoleInfo;
         found := console(file.NativeHandle(), 2, &info);
         if (found < 0) return Result<Size>.error(failure(found));
@@ -46,7 +46,7 @@ func GetSize(file os.File) Result<Size> {
     }
     status := -4096;
     size: windowSize;
-    target linux, macos { status = control(file.NativeHandle(), sizeRequest, &size); }
+    @target(linux, macos) { status = control(file.NativeHandle(), sizeRequest, &size); }
     if (status < 0) return Result<Size>.error(failure(status));
     return Result<Size>.value(Size{size.columns -> int, size.rows -> int});
 }
@@ -56,11 +56,11 @@ func IsTerminal(file os.File) Result<bool> {
     if (!file.IsOpen()) return Result<bool>.error("file is closed");
     state: settings;
     status := -4096;
-    target windows {
+    @target(windows) {
         status = console(file.NativeHandle(), 0, &state);
         if (status == -9 && console(file.NativeHandle(), 3, &state) == 0) return Result<bool>.value(false);
     }
-    target linux, macos { status = control(file.NativeHandle(), getRequest, &state); }
+    @target(linux, macos) { status = control(file.NativeHandle(), getRequest, &state); }
     if (status == -25) return Result<bool>.value(false);
     if (status < 0) return Result<bool>.error(failure(status));
     return Result<bool>.value(true);
@@ -80,12 +80,12 @@ func MakeRaw(file os.File) Result<bool> {
     original := getSettings(file);
     if (original == Result<settings>.error) return Result<bool>.error(original.(Result<settings>.error));
     state := original.unwrap();
-    target windows {
+    @target(windows) {
         // Disable processed/line/echo input, mouse/window events, quick edit;
         // enable extended flags and virtual-terminal input.
         state.mode = (state.mode & ~(127 -> flag)) | 640;
     }
-    target linux {
+    @target(linux) {
         state.iflag &= ~(1515 -> flag); // IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON
         state.oflag &= ~(1 -> flag); // OPOST
         state.cflag = (state.cflag & ~(304 -> flag)) | 48; // CSIZE PARENB off, CS8
@@ -93,7 +93,7 @@ func MakeRaw(file os.File) Result<bool> {
         state.cc[6] = 1; // VMIN
         state.cc[5] = 0; // VTIME
     }
-    target macos {
+    @target(macos) {
         state.iflag &= ~(1003 -> flag);
         state.oflag &= ~(1 -> flag);
         state.cflag = (state.cflag & ~(4864 -> flag)) | 768;
@@ -133,7 +133,7 @@ func readLine(file os.File) Result<string> {
         if (read == Result<[]i8>.error) return Result<string>.error(read.(Result<[]i8>.error));
         chunk := read.unwrap();
         if (len(chunk) == 0 || chunk[0] == 10) break;
-        target windows { if (chunk[0] == 13) continue; }
+        @target(windows) { if (chunk[0] == 13) continue; }
         bytes.append(chunk[0]);
     }
     return Result<string>.value(bytes -> string);
@@ -147,12 +147,12 @@ func ReadPassword(file os.File) Result<string> {
     original := getSettings(file);
     if (original == Result<settings>.error) return Result<string>.error(original.(Result<settings>.error));
     state := original.unwrap();
-    target windows { state.mode = (state.mode & ~(5 -> flag)) | 2; }
-    target linux {
+    @target(windows) { state.mode = (state.mode & ~(5 -> flag)) | 2; }
+    @target(linux) {
         state.iflag = (state.iflag & ~(192 -> flag)) | 256; // CR -> LF
         state.lflag = (state.lflag & ~(73 -> flag)) | 2; // no echo, canonical
     }
-    target macos {
+    @target(macos) {
         state.iflag = (state.iflag & ~(192 -> flag)) | 256;
         state.lflag = (state.lflag & ~(152 -> flag)) | 256;
     }

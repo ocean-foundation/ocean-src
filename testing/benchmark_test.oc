@@ -8,6 +8,7 @@ func spin(n int) int {
     return total;
 }
 
+@test
 func TestBenchmarkGrowsToTarget(t *testing.T) {
     rounds := 0;
     sink := 0;
@@ -27,6 +28,7 @@ func TestBenchmarkGrowsToTarget(t *testing.T) {
     if (sink < 0) t.Fatal("unreachable");
 }
 
+@test
 func TestBenchmarkTimerControl(t *testing.T) {
     // Checks use b.Elapsed against spans measured around the timer calls, so
     // they hold however the scheduler delays any part of the callback.
@@ -52,6 +54,7 @@ func TestBenchmarkTimerControl(t *testing.T) {
     if (result.N != 1 || result.T < afterStop) t.Fatal("the final round lost measured time");
 }
 
+@test
 func TestBenchmarkBytesAndFormat(t *testing.T) {
     result := testing.BenchmarkFor(0, func(b *testing.B) {
         b.SetBytes(1000000);
@@ -70,6 +73,7 @@ func TestBenchmarkBytesAndFormat(t *testing.T) {
     if (empty.NsPerOp() != 0 || empty.MBPerSec() != 0.0) t.Fatal("empty result");
 }
 
+@test
 func TestTBenchmarkLogs(t *testing.T) {
     previous := testing.DefaultBenchmarkTime;
     testing.DefaultBenchmarkTime = 5 * time.Millisecond;

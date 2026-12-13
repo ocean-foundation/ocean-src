@@ -14,6 +14,7 @@ struct mathCase {
     run func(*testing.T);
 }
 
+@test
 func TestPowers(t *testing.T) {
     t.Parallel();
     z := math.Copysign(0.0, -1.0);
@@ -84,6 +85,7 @@ func TestPowers(t *testing.T) {
     }
 }
 
+@test
 func TestExpAndLog(t *testing.T) {
     t.Parallel();
     tiny := math.Float64frombits(1);
@@ -142,6 +144,7 @@ func TestExpAndLog(t *testing.T) {
     }
 }
 
+@test
 func TestTrigonometry(t *testing.T) {
     t.Parallel();
     z := math.Copysign(0.0, -1.0);
@@ -202,6 +205,7 @@ func TestTrigonometry(t *testing.T) {
     }
 }
 
+@test
 func TestRootsAndHelpers(t *testing.T) {
     t.Parallel();
     tiny := math.Float64frombits(1);
@@ -277,6 +281,7 @@ func TestRootsAndHelpers(t *testing.T) {
     }
 }
 
+@test
 func TestClamp(t *testing.T) {
     t.Parallel();
     tests := []mathCase{
@@ -307,6 +312,7 @@ func TestClamp(t *testing.T) {
     }
 }
 
+@test
 func TestClampInt(t *testing.T) {
     t.Parallel();
     tests := []mathCase{
@@ -335,6 +341,7 @@ func TestClampInt(t *testing.T) {
     }
 }
 
+@test
 func TestIsFinite(t *testing.T) {
     t.Parallel();
     tiny := math.Float64frombits(1);
@@ -358,6 +365,7 @@ func TestIsFinite(t *testing.T) {
     }
 }
 
+@test
 func TestReferenceValues(t *testing.T) {
     t.Parallel();
     tests := []mathCase{
@@ -476,6 +484,7 @@ func TestReferenceValues(t *testing.T) {
 }
 
 
+@test
 func TestWideFloatBits(t *testing.T) {
     if (math.Float32bits(1.0) != 0x3f800000 || math.Float32frombits(0x40490fdb) != (3.14159274 -> f32)) t.Error("f32 bits");
     half: f16 = 1.0;
@@ -485,7 +494,7 @@ func TestWideFloatBits(t *testing.T) {
     quad: f128 = 1.0;
     if (math.Float128bits(quad) != (0x3fff -> varuint(128)) << 112) t.Error("f128 bits");
     if (math.Float128frombits(math.Float128bits(quad)) != quad) t.Error("f128 round trip");
-    target x86_64 {
+    @target(x86_64) {
         extended: f80 = 1.0;
         expected := ((0x3fff -> varuint(80)) << 64) | ((1 -> varuint(80)) << 63);
         if (math.Float80bits(extended) != expected) t.Error("f80 bits");

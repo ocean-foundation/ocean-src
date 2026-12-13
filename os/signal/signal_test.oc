@@ -6,6 +6,7 @@ import "testing";
 
 // Delivering a real signal needs a single-threaded process; see
 // tests/test_signal.py. These checks need no signal.
+@test
 func TestWithoutSignals(t *testing.T) {
     if (os.OS() != "linux" && os.OS() != "macos") {
         if (!signal.Block().hasError()) t.Error("Block should be unsupported");
