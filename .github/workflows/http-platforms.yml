@@ -57,6 +57,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ needs.compiler.outputs.bootstrap_tag }}
+          path: ocean-src-bootstrap
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
           repository: ${{ env.OCEAN_REPO }}
           ref: ${{ needs.compiler.outputs.ref }}
           path: ocean
@@ -114,8 +119,9 @@ jobs:
           set -euo pipefail
           clang --version
           llvm-ar --version
+          OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src-bootstrap" make -C ocean all OCEAN=build/bootstrap/ocean
           export OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src"
-          make -C ocean selfhost OCEAN=build/bootstrap/ocean
+          make -C ocean all OCEAN=build/ocean OUT=build/ocean-stage2
           ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 120s
           python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
           python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2 --cache "$RUNNER_TEMP/http-cache"
@@ -135,11 +141,12 @@ jobs:
           set -euo pipefail
           clang --version
           llvm-ar --version
-          export OCEAN_SRC="$(cygpath -m "$PWD/ocean-src")"
           if [[ ! -f "$MINGW_PREFIX/bin/pkg-config.exe" ]]; then
             cp "$MINGW_PREFIX/bin/pkgconf.exe" "$MINGW_PREFIX/bin/pkg-config.exe"
           fi
-          make -C ocean selfhost OCEAN=build/bootstrap/ocean.exe
+          OCEAN_SRC="$(cygpath -m "$PWD/ocean-src-bootstrap")" make -C ocean all OCEAN=build/bootstrap/ocean.exe
+          export OCEAN_SRC="$(cygpath -m "$PWD/ocean-src")"
+          make -C ocean all OCEAN=build/ocean.exe OUT=build/ocean-stage2.exe
           ocean/build/ocean-stage2.exe check ocean-src/testing/internal/display
           ocean/build/ocean-stage2.exe test ocean-src/... --notty --timeout 120s
           python ocean-src/os/exec/tests/integration.py ocean/build/ocean-stage2.exe
@@ -155,6 +162,11 @@ jobs:
         with:
           persist-credentials: false
           path: ocean-src
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.compiler.outputs.bootstrap_tag }}
+          path: ocean-src-bootstrap
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -180,8 +192,9 @@ jobs:
           set -euo pipefail
           clang --version
           llvm-ar --version
+          OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src-bootstrap" make -C ocean all OCEAN=build/bootstrap/ocean
           export OCEAN_SRC="$GITHUB_WORKSPACE/ocean-src"
-          make -C ocean selfhost OCEAN=build/bootstrap/ocean
+          make -C ocean all OCEAN=build/ocean OUT=build/ocean-stage2
           python3 ocean-src/net/http/tests/wasm.py ocean/build/ocean-stage2
           python3 ocean-src/net/http/tests/assembly.py ocean/build/ocean-stage2 "$(command -v clang)"
   riscv64:
@@ -193,6 +206,11 @@ jobs:
         with:
           persist-credentials: false
           path: ocean-src
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.compiler.outputs.bootstrap_tag }}
+          path: ocean-src-bootstrap
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -224,8 +242,9 @@ jobs:
             export PATH="/tmp/ocean-tools:$PATH" PYTHONUTF8=1
             export OCEAN_HTTP_BUILD_TIMEOUT=900
             clang --version
+            OCEAN_SRC="$PWD/ocean-src-bootstrap" make -C ocean all OCEAN=build/bootstrap/ocean
             export OCEAN_SRC="$PWD/ocean-src"
-            make -C ocean selfhost OCEAN=build/bootstrap/ocean
+            make -C ocean all OCEAN=build/ocean OUT=build/ocean-stage2
             ocean/build/ocean-stage2 test ocean-src/... --notty --timeout 900s
             OCEAN_HTTP_TIMING_SCALE=5 python3 ocean-src/net/http/tests/integration.py ocean/build/ocean-stage2
             python3 ocean-src/net/http/tests/linking.py ocean/build/ocean-stage2
