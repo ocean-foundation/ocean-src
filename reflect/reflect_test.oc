@@ -1,0 +1,66 @@
+package reflect_test;
+
+import "reflect";
+import "testing";
+
+struct visibilitySample {
+    PublicUpper int;
+    publicLower string;
+    @export ExplicitUpper int;
+    @export explicitLower string;
+    @private PrivateUpper int;
+    @private privateLower string;
+}
+
+enum payloadSample {
+    Unit,
+    Fixed = 7,
+    Tuple(int, string),
+    Record { x int; y string; },
+}
+
+@test
+func TestFieldExported(t *testing.T) {
+    v := visibilitySample{
+        PublicUpper: 1,
+        publicLower: "two",
+        ExplicitUpper: 3,
+        explicitLower: "four",
+        PrivateUpper: 5,
+        privateLower: "six",
+    };
+    fields := reflect.Fields(v);
+    if (len(fields) != 6) t.Fatalf("expected 6 fields, got {}", len(fields));
+
+    wantNames := []string{"PublicUpper", "publicLower", "ExplicitUpper", "explicitLower", "PrivateUpper", "privateLower"};
+    wantExported := []bool{true, true, true, true, false, false};
+
+    for (i := 0; i < len(wantNames); i++) {
+        if (fields[i].Name != wantNames[i]) t.Fatalf("field {} name: got {}, want {}", i, fields[i].Name, wantNames[i]);
+        if (fields[i].Exported != wantExported[i]) t.Fatalf("field {} Exported: got {}, want {}", fields[i].Name, fields[i].Exported, wantExported[i]);
+    }
+    if (fields[0].Value.(int) != 1 || fields[1].Value.(string) != "two" ||
+        fields[2].Value.(int) != 3 || fields[3].Value.(string) != "four" ||
+        fields[4].Value.(int) != 5 || fields[5].Value.(string) != "six") {
+        t.Fatal("field values did not match");
+    }
+}
+
+@test
+func TestEnumFieldExported(t *testing.T) {
+    if (len(reflect.Fields(payloadSample.Unit)) != 0) t.Fatal("unit variant should have no fields");
+
+    fixed := reflect.Fields(payloadSample.Fixed);
+    if (len(fixed) != 1 || !fixed[0].Exported || fixed[0].Value.(int) != 7) t.Fatal("fixed payload Exported");
+
+    tuple := reflect.Fields(payloadSample.Tuple(10, "ok"));
+    if (len(tuple) != 2 || !tuple[0].Exported || !tuple[1].Exported || tuple[0].Value.(int) != 10 || tuple[1].Value.(string) != "ok") {
+        t.Fatal("tuple payload Exported");
+    }
+
+    rec := reflect.Fields(payloadSample.Record{x: 20, y: "hi"});
+    if (len(rec) != 2 || rec[0].Name != "x" || !rec[0].Exported || rec[0].Value.(int) != 20 ||
+        rec[1].Name != "y" || !rec[1].Exported || rec[1].Value.(string) != "hi") {
+        t.Fatal("record payload Exported");
+    }
+}
