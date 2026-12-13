@@ -5,6 +5,22 @@ import "math";
 struct person { Name string; Age int; }
 struct account { ID int; password string; Owner person; note string; }
 struct hidden { secret string; }
+struct privateOnly { @private Secret string; @export lower int; }
+struct visibilityRecord {
+    Public int;
+    @private HiddenUpper string;
+    @export ExportedUpper int;
+    @export exportedLower string;
+    plainLower int;
+    Ω int;
+    @private Δ int;
+    @export α int;
+}
+struct visibilityContainer {
+    Label string;
+    Inner visibilityRecord;
+    @private Internal visibilityRecord;
+}
 @test
 func TestMarshal(t *testing.T) {
     if (Marshal(person{"Ada", 36}).unwrap() != "{\"Name\":\"Ada\",\"Age\":36}") t.Fatal("struct encoding");
@@ -19,6 +35,31 @@ func TestUnexportedFields(t *testing.T) {
     encoded := Marshal(account{7, "hunter2", person{"Ada", 36}, "private"}).unwrap();
     if (encoded != "{\"ID\":7,\"Owner\":{\"Name\":\"Ada\",\"Age\":36}}") t.Fatalf("unexported fields leaked: {}", encoded);
     if (Marshal(hidden{"x"}).unwrap() != "{}") t.Fatal("struct with only unexported fields");
+}
+@test
+func TestVisibilityAttributes(t *testing.T) {
+    record := visibilityRecord{
+        Public: 1,
+        HiddenUpper: "secret",
+        ExportedUpper: 2,
+        exportedLower: "still-omitted",
+        plainLower: 3,
+        Ω: 4,
+        Δ: 5,
+        α: 6,
+    };
+    encoded := Marshal(record).unwrap();
+    want := "{\"Public\":1,\"ExportedUpper\":2,\"Ω\":4}";
+    if (encoded != want) t.Fatalf("visibility mismatch: got {}, want {}", encoded, want);
+
+    if (Marshal(privateOnly{Secret: "nope", lower: 9}).unwrap() != "{}") {
+        t.Fatal("struct with only @private uppercase and @export lowercase fields should encode as {}");
+    }
+
+    container := visibilityContainer{Label: "top", Inner: record, Internal: record};
+    nested := Marshal(container).unwrap();
+    wantNested := "{\"Label\":\"top\",\"Inner\":" + want + "}";
+    if (nested != wantNested) t.Fatalf("nested visibility mismatch: got {}, want {}", nested, wantNested);
 }
 @test
 func TestUnmarshal(t *testing.T) {
