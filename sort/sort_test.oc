@@ -113,3 +113,61 @@ func TestUnstable(t *testing.T) {
         seen[id] = true;
     }
 }
+
+@test
+func TestSpecializedEdgeCases(t *testing.T) {
+    // Large pseudo-random, reverse-sorted, and all-equal slices for Ints, Floats, Strings.
+    n := 2000;
+    ints := [n]int;
+    seed := 42;
+    for (i := 0; i < n; i++) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        ints[i] = seed % 500 - 250;
+    }
+    sort.Ints(&ints);
+    for (i := 1; i < n; i++) {
+        if (ints[i - 1] > ints[i]) t.Fatalf("Ints random not sorted at {}", i);
+    }
+
+    rev := [256]int;
+    for (i := 0; i < 256; i++) rev[i] = 256 - i;
+    sort.Ints(&rev);
+    for (i := 0; i < 256; i++) {
+        if (rev[i] != i + 1) t.Fatalf("Ints reverse mismatch at {}", i);
+    }
+
+    eq := [100]int;
+    for (i := 0; i < 100; i++) eq[i] = 7;
+    sort.Ints(&eq);
+    for (i := 0; i < 100; i++) {
+        if (eq[i] != 7) t.Fatalf("Ints all-equal mismatch at {}", i);
+    }
+
+    zero := 0.0;
+    nan := zero / zero;
+    floats := [200]float;
+    for (i := 0; i < 200; i++) {
+        if (i % 19 == 0) floats[i] = nan;
+        else floats[i] = ((100 - i) -> float) * 0.5;
+    }
+    sort.Floats(&floats);
+    nanCount := 0;
+    for (i := 0; i < 200; i++) {
+        if (floats[i] != floats[i]) {
+            if (i != nanCount) t.Fatalf("NaN out of prefix at {}", i);
+            nanCount++;
+        }
+    }
+    for (i := nanCount + 1; i < 200; i++) {
+        if (floats[i - 1] > floats[i]) t.Fatalf("Floats not sorted at {}", i);
+    }
+
+    words := []string{};
+    for (i := 0; i < 300; i++) {
+        words.append("w" + strconv.Itoa((i * 73 + 11) % 300));
+    }
+    sort.Strings(&words);
+    for (i := 1; i < len(words); i++) {
+        if (words[i] < words[i - 1]) t.Fatalf("Strings not sorted at {}", i);
+    }
+}
