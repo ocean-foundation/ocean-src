@@ -104,24 +104,30 @@ func introSortGeneric<T>(items *[]T, lo int, hi int, depth int, less func(T, T) 
             tmp := (*items)[mid]; (*items)[mid] = (*items)[last]; (*items)[last] = tmp;
         }
         pivot := (*items)[mid];
+        lt := lo;
         i := lo;
-        j := last;
-        for (;;) {
-            for (less((*items)[i], pivot)) i++;
-            for (less(pivot, (*items)[j])) j--;
-            if (i >= j) break;
-            tmp := (*items)[i]; (*items)[i] = (*items)[j]; (*items)[j] = tmp;
-            i++;
-            j--;
+        gt := last;
+        for (i <= gt) {
+            if (less((*items)[i], pivot)) {
+                if (i != lt) {
+                    tmp := (*items)[lt]; (*items)[lt] = (*items)[i]; (*items)[i] = tmp;
+                }
+                lt++;
+                i++;
+            } else if (less(pivot, (*items)[i])) {
+                tmp := (*items)[i]; (*items)[i] = (*items)[gt]; (*items)[gt] = tmp;
+                gt--;
+            } else {
+                i++;
+            }
         }
-        // Recurse on smaller partition to bound stack depth to O(log n).
-        split := j + 1;
-        if (split - lo < hi - split) {
-            introSortGeneric<T>(items, lo, split, depth, less);
-            lo = split;
+        // Elements in [lt, gt] equal pivot; recurse on smaller remaining side for O(log n) stack.
+        if (lt - lo < hi - (gt + 1)) {
+            if (lt - lo > 1) introSortGeneric<T>(items, lo, lt, depth, less);
+            lo = gt + 1;
         } else {
-            introSortGeneric<T>(items, split, hi, depth, less);
-            hi = split;
+            if (hi - (gt + 1) > 1) introSortGeneric<T>(items, gt + 1, hi, depth, less);
+            hi = lt;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -216,23 +222,29 @@ func introSortInts(buf buffer<int>, lo int, hi int, depth int) {
         if (buf[last] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[last]; buf[last] = tmp; }
         if (buf[last] < buf[mid]) { tmp := buf[mid]; buf[mid] = buf[last]; buf[last] = tmp; }
         pivot := buf[mid];
+        lt := lo;
         i := lo;
-        j := last;
-        for (;;) {
-            for (buf[i] < pivot) i++;
-            for (pivot < buf[j]) j--;
-            if (i >= j) break;
-            tmp := buf[i]; buf[i] = buf[j]; buf[j] = tmp;
-            i++;
-            j--;
+        gt := last;
+        for (i <= gt) {
+            v := buf[i];
+            if (v < pivot) {
+                if (i != lt) { buf[i] = buf[lt]; buf[lt] = v; }
+                lt++;
+                i++;
+            } else if (pivot < v) {
+                buf[i] = buf[gt];
+                buf[gt] = v;
+                gt--;
+            } else {
+                i++;
+            }
         }
-        split := j + 1;
-        if (split - lo < hi - split) {
-            introSortInts(buf, lo, split, depth);
-            lo = split;
+        if (lt - lo < hi - (gt + 1)) {
+            if (lt - lo > 1) introSortInts(buf, lo, lt, depth);
+            lo = gt + 1;
         } else {
-            introSortInts(buf, split, hi, depth);
-            hi = split;
+            if (hi - (gt + 1) > 1) introSortInts(buf, gt + 1, hi, depth);
+            hi = lt;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -291,23 +303,29 @@ func introSortFloats(buf buffer<float>, lo int, hi int, depth int) {
         if (buf[last] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[last]; buf[last] = tmp; }
         if (buf[last] < buf[mid]) { tmp := buf[mid]; buf[mid] = buf[last]; buf[last] = tmp; }
         pivot := buf[mid];
+        lt := lo;
         i := lo;
-        j := last;
-        for (;;) {
-            for (buf[i] < pivot) i++;
-            for (pivot < buf[j]) j--;
-            if (i >= j) break;
-            tmp := buf[i]; buf[i] = buf[j]; buf[j] = tmp;
-            i++;
-            j--;
+        gt := last;
+        for (i <= gt) {
+            v := buf[i];
+            if (v < pivot) {
+                if (i != lt) { buf[i] = buf[lt]; buf[lt] = v; }
+                lt++;
+                i++;
+            } else if (pivot < v) {
+                buf[i] = buf[gt];
+                buf[gt] = v;
+                gt--;
+            } else {
+                i++;
+            }
         }
-        split := j + 1;
-        if (split - lo < hi - split) {
-            introSortFloats(buf, lo, split, depth);
-            lo = split;
+        if (lt - lo < hi - (gt + 1)) {
+            if (lt - lo > 1) introSortFloats(buf, lo, lt, depth);
+            lo = gt + 1;
         } else {
-            introSortFloats(buf, split, hi, depth);
-            hi = split;
+            if (hi - (gt + 1) > 1) introSortFloats(buf, gt + 1, hi, depth);
+            hi = lt;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -378,23 +396,27 @@ func introSortStrings(items *[]string, lo int, hi int, depth int) {
         if ((*items)[last] < (*items)[lo]) { tmp := (*items)[lo]; (*items)[lo] = (*items)[last]; (*items)[last] = tmp; }
         if ((*items)[last] < (*items)[mid]) { tmp := (*items)[mid]; (*items)[mid] = (*items)[last]; (*items)[last] = tmp; }
         pivot := (*items)[mid];
+        lt := lo;
         i := lo;
-        j := last;
-        for (;;) {
-            for ((*items)[i] < pivot) i++;
-            for (pivot < (*items)[j]) j--;
-            if (i >= j) break;
-            tmp := (*items)[i]; (*items)[i] = (*items)[j]; (*items)[j] = tmp;
-            i++;
-            j--;
+        gt := last;
+        for (i <= gt) {
+            if ((*items)[i] < pivot) {
+                if (i != lt) { tmp := (*items)[lt]; (*items)[lt] = (*items)[i]; (*items)[i] = tmp; }
+                lt++;
+                i++;
+            } else if (pivot < (*items)[i]) {
+                tmp := (*items)[i]; (*items)[i] = (*items)[gt]; (*items)[gt] = tmp;
+                gt--;
+            } else {
+                i++;
+            }
         }
-        split := j + 1;
-        if (split - lo < hi - split) {
-            introSortStrings(items, lo, split, depth);
-            lo = split;
+        if (lt - lo < hi - (gt + 1)) {
+            if (lt - lo > 1) introSortStrings(items, lo, lt, depth);
+            lo = gt + 1;
         } else {
-            introSortStrings(items, split, hi, depth);
-            hi = split;
+            if (hi - (gt + 1) > 1) introSortStrings(items, gt + 1, hi, depth);
+            hi = lt;
         }
     }
     for (i := lo + 1; i < hi; i++) {
