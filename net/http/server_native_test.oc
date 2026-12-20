@@ -279,9 +279,14 @@ func TestHTTPServerEndToEnd(t *testing.T) {
     for (i := 0; i < len(workers); i++) threads.Await(workers[i]);
     for (_, ok := range results) { if (!ok) t.Fatal("concurrent server request failed"); }
 
-    // Graceful shutdown
+    // Graceful shutdown must release the listener before returning
     shut := srv.Shutdown(2 * time.Second);
     if (shut.hasError()) t.Fatal(shut.error());
+    rebound: Server;
+    rebound.Addr = addr;
+    reboundRes := rebound.Listen();
+    if (reboundRes.hasError()) t.Fatalf("listener still bound after Shutdown: {}", reboundRes.error());
+    rebound.Close();
     stopped = true;
     threads.Await(worker);
     if (serveErr != ErrServerClosed) t.Fatalf("expected ErrServerClosed, got {}", serveErr);

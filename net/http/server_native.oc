@@ -290,6 +290,7 @@ struct serverState {
     fd i64;
     boundAddr string;
     serving bool;
+    listenerClosing bool;
     closed bool;
     shuttingDown bool;
     activeConns int;
@@ -317,6 +318,11 @@ func (st *serverState) addConn(delta int) {
 func (st *serverState) activeCount() int {
     st.mutex.Lock(); defer st.mutex.Unlock();
     return st.activeConns;
+}
+
+func (st *serverState) hasOpenListener() bool {
+    st.mutex.Lock(); defer st.mutex.Unlock();
+    return st.fd >= 0 || st.listenerClosing;
 }
 
 func ensureServerState(s *Server) *serverState {
@@ -596,6 +602,15 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
     }
 }
 
+maxConcurrentConns: const int = 1024;
+
+func trySpawnWorker(job func()) (int, bool) {
+    defer func() {
+        _ := recover();
+    }();
+    return threads.Spawn(job), true;
+}
+
 func reapFinishedWorkers(workers *[]int) {
     i := 0;
     for (i < len(*workers)) {
@@ -657,9 +672,13 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         st.serving = false;
         fdToClose := st.fd;
         st.fd = -1;
-        st.tlsCtx = zero(*tlsServerContext);
+        st.listenerClosing = fdToClose >= 0;
         st.mutex.Unlock();
         if (fdToClose >= 0) sockClose(fdToClose);
+        st.mutex.Lock();
+        st.listenerClosing = false;
+        st.tlsCtx = zero(*tlsServerContext);
+        st.mutex.Unlock();
         awaitAllWorkers(workersPtr);
         if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
     }();
@@ -709,12 +728,22 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
             sockClose(clientFd);
             continue;
         }
+        reapFinishedWorkers(&workers);
+        if (len(workers) >= maxConcurrentConns) {
+            sockClose(clientFd);
+            continue;
+        }
         st.addConn(1);
         cfd := clientFd;
         paddr := peerAddr;
         ccfg := cfg;
         stp := st;
-        wid := threads.Spawn(func() { handleConnection(cfd, paddr, ccfg, stp); });
+        wid, ok := trySpawnWorker(func() { handleConnection(cfd, paddr, ccfg, stp); });
+        if (!ok) {
+            st.addConn(-1);
+            sockClose(cfd);
+            continue;
+        }
         workers.append(wid);
     }
 }
@@ -731,6 +760,9 @@ func serverClose(s *Server) Result<bool> {
     }
     st.mutex.Unlock();
     if (lfd >= 0) sockClose(lfd);
+    for (st.hasOpenListener()) {
+        time.Sleep(2 * time.Millisecond);
+    }
     return Result<bool>.value(true);
 }
 
@@ -746,14 +778,14 @@ func serverShutdown(s *Server, timeout int) Result<bool> {
     st.mutex.Unlock();
     if (lfd >= 0) sockClose(lfd);
     deadline := deadlineFor(timeout);
-    for (st.activeCount() > 0) {
+    for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
             st.mutex.Lock();
             st.closed = true;
             st.mutex.Unlock();
             return Result<bool>.error("http: shutdown timeout exceeded");
         }
-        time.Sleep(10 * time.Millisecond);
+        time.Sleep(5 * time.Millisecond);
     }
     st.mutex.Lock();
     st.closed = true;
