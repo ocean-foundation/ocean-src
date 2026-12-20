@@ -42,12 +42,47 @@ func (h Header) Values(key string) []string {
 }
 // Del removes every value of key.
 func (h *Header) Del(key string) { delete(h.values, lower(key)); }
-struct Request { Method string; URL string; Header Header; Body string; Cancel *Cancellation; Deadline int; ResponseLimit int; }
+// TLS protocol version constants for TLSConfig and ConnectionState.
+VersionTLS12: const u16 = 0x0303;
+VersionTLS13: const u16 = 0x0304;
+// ConnectionState records basic TLS details about a connection.
+struct ConnectionState {
+    HandshakeComplete bool;
+    Version u16;
+    ServerName string;
+    PeerCertificateVerified bool;
+}
+struct Request {
+    Method string;
+    URL string;
+    Header Header;
+    Body string;
+    Cancel *Cancellation;
+    Deadline int;
+    ResponseLimit int;
+    Proto string;
+    Host string;
+    RemoteAddr string;
+    Path string;
+    RawQuery string;
+    TLS *ConnectionState;
+}
 struct Response { Status string; StatusCode int; Header Header; Body string; }
 // Timeout is an overall nanosecond budget. Zero means no deadline.
 interface RoundTripper { func RoundTrip(request Request) Result<Response>; }
 struct Client { MaxResponseBytes int; Timeout int; TLSClientConfig TLSConfig; Transport RoundTripper; }
-struct TLSConfig { RootCAFile string; }
+// TLSConfig configures TLS behavior for HTTP clients and servers.
+struct TLSConfig {
+    RootCAFile string;
+    ClientCAFile string;
+    CertFile string;
+    KeyFile string;
+    ServerName string;
+    InsecureSkipVerify bool;
+    MinVersion u16;
+    MaxVersion u16;
+    RequireClientCert bool;
+}
 // token reports whether text is a valid HTTP token, such as a method or
 // header name.
 func token(text string) bool {

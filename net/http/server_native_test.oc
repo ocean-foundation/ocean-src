@@ -1,0 +1,385 @@
+@target(native)
+package http;
+
+import "io";
+import "os";
+import "os/exec";
+import "testing";
+import "threads";
+import "time";
+
+@test
+func TestStatusText(t *testing.T) {
+    if (StatusText(StatusOK) != "OK") t.Fatal("200 OK");
+    if (StatusText(StatusNotFound) != "Not Found") t.Fatal("404 Not Found");
+    if (StatusText(StatusMethodNotAllowed) != "Method Not Allowed") t.Fatal("405 Method Not Allowed");
+    if (StatusText(StatusInternalServerError) != "Internal Server Error") t.Fatal("500 Internal Server Error");
+    if (StatusText(999) != "") t.Fatal("unknown status should be empty");
+}
+
+@test
+func TestServeMuxRouting(t *testing.T) {
+    mux := NewServeMux();
+    mux.HandleFunc("/", func(w ResponseWriter, r *Request) {
+        w.Write("root:" + r.Path);
+    });
+    mux.HandleFunc("/exact", func(w ResponseWriter, r *Request) {
+        w.Header().Set("X-Match", "exact");
+        w.Write("exact");
+    });
+    mux.HandleFunc("/api/", func(w ResponseWriter, r *Request) {
+        w.Write("api:" + r.Path);
+    });
+    mux.HandleFunc("/api/v1/", func(w ResponseWriter, r *Request) {
+        w.Write("v1:" + r.Path);
+    });
+    mux.HandleFunc("GET /items", func(w ResponseWriter, r *Request) {
+        w.Write("get-items");
+    });
+    mux.HandleFunc("POST /items", func(w ResponseWriter, r *Request) {
+        w.WriteHeader(StatusCreated);
+        w.Write("post-items");
+    });
+    mux.Handle("/old", RedirectHandler("/new", StatusMovedPermanently));
+
+    // Exact match with query string
+    req: Request; req.Method = MethodGet; req.URL = "/exact?foo=bar"; req.Path = "/exact";
+    rw: bufferedResponseWriter;
+    mux.ServeHTTP(&rw, &req);
+    if (rw.statusCode != StatusOK || (rw.body -> string) != "exact" || rw.header.Get("X-Match") != "exact")
+        t.Fatal("exact route failed");
+
+    // Longest subtree prefix match
+    req2: Request; req2.Method = MethodGet; req2.Path = "/api/v1/users";
+    rw2: bufferedResponseWriter;
+    mux.ServeHTTP(&rw2, &req2);
+    if ((rw2.body -> string) != "v1:/api/v1/users") t.Fatal("longest prefix route failed");
+
+    // Parent subtree prefix match
+    req3: Request; req3.Method = MethodGet; req3.Path = "/api/v2/users";
+    rw3: bufferedResponseWriter;
+    mux.ServeHTTP(&rw3, &req3);
+    if ((rw3.body -> string) != "api:/api/v2/users") t.Fatal("parent prefix route failed");
+
+    // Method-specific GET /items
+    req4: Request; req4.Method = MethodGet; req4.Path = "/items";
+    rw4: bufferedResponseWriter;
+    mux.ServeHTTP(&rw4, &req4);
+    if (rw4.statusCode != StatusOK || (rw4.body -> string) != "get-items") t.Fatal("GET /items failed");
+
+    // Method-specific POST /items
+    req5: Request; req5.Method = MethodPost; req5.Path = "/items";
+    rw5: bufferedResponseWriter;
+    mux.ServeHTTP(&rw5, &req5);
+    if (rw5.statusCode != StatusCreated || (rw5.body -> string) != "post-items") t.Fatal("POST /items failed");
+
+    // RedirectHandler
+    req6: Request; req6.Method = MethodGet; req6.Path = "/old";
+    rw6: bufferedResponseWriter;
+    mux.ServeHTTP(&rw6, &req6);
+    if (rw6.statusCode != StatusMovedPermanently || rw6.header.Get("Location") != "/new") t.Fatal("redirect handler failed");
+
+    // Dedicated mux without catch-all "/" to verify 404 and 405
+    strict := NewServeMux();
+    strict.HandleFunc("GET /only", func(w ResponseWriter, r *Request) { w.Write("ok"); });
+    req404: Request; req404.Method = MethodGet; req404.Path = "/missing";
+    rw404: bufferedResponseWriter;
+    strict.ServeHTTP(&rw404, &req404);
+    if (rw404.statusCode != StatusNotFound) t.Fatal("expected 404");
+
+    req405: Request; req405.Method = MethodDelete; req405.Path = "/only";
+    rw405: bufferedResponseWriter;
+    strict.ServeHTTP(&rw405, &req405);
+    if (rw405.statusCode != StatusMethodNotAllowed || rw405.header.Get("Allow") != "GET") t.Fatal("expected 405 with Allow header");
+}
+
+@test
+func TestRequestFramingAndParsing(t *testing.T) {
+    getReq := "GET /hello?a=1 HTTP/1.1\r\nHost: example.com\r\nX-Test: val\r\n\r\n";
+    n := requestComplete(getReq, 65536, 16777216).unwrap();
+    if (n != len(getReq)) t.Fatal("GET requestComplete length");
+    parsed := parseRequest(getReq, 65536, 16777216).unwrap();
+    if (parsed.Method != "GET" || parsed.Path != "/hello" || parsed.RawQuery != "a=1" || parsed.Host != "example.com" || parsed.Header.Get("X-Test") != "val")
+        t.Fatal("GET parseRequest fields");
+
+    postPrefix := "POST /data HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+    if (requestComplete(postPrefix + "hel", 65536, 16777216).unwrap() != -1) t.Fatal("partial POST should return -1");
+    postFull := postPrefix + "hello";
+    if (requestComplete(postFull, 65536, 16777216).unwrap() != len(postFull)) t.Fatal("complete POST length");
+    if (parseRequest(postFull, 65536, 16777216).unwrap().Body != "hello") t.Fatal("POST body");
+
+    chunked := "POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\n\r\n";
+    if (requestComplete(chunked, 65536, 16777216).unwrap() != len(chunked)) t.Fatal("chunked requestComplete");
+    if (parseRequest(chunked, 65536, 16777216).unwrap().Body != "hi!") t.Fatal("chunked body");
+
+    if (!requestComplete(postFull, 65536, 3).hasError()) t.Fatal("maxBodyBytes not enforced");
+    if (!requestComplete(getReq, 10, 16777216).hasError()) t.Fatal("maxHeaderBytes not enforced");
+    if (!parseRequest("BAD\r\n\r\n", 65536, 16777216).hasError()) t.Fatal("malformed request accepted");
+}
+
+@test
+func TestTLSConfigValidation(t *testing.T) {
+    client: Client;
+    client.TLSClientConfig.KeyFile = "/tmp/key.pem";
+    if (!client.Get("https://127.0.0.1:1").hasError()) t.Fatal("key without cert accepted");
+
+    client2: Client;
+    client2.TLSClientConfig.MinVersion = VersionTLS13;
+    client2.TLSClientConfig.MaxVersion = VersionTLS12;
+    res := client2.Get("https://127.0.0.1:1");
+    if (!res.hasError() || res.error() != "http: TLS min version exceeds max version") t.Fatal("min > max version accepted");
+
+    client3: Client;
+    client3.TLSClientConfig.MinVersion = 0x0301;
+    res3 := client3.Get("https://127.0.0.1:1");
+    if (!res3.hasError() || res3.error() != "http: unsupported TLS min version") t.Fatal("TLS 1.0 accepted");
+}
+
+@test
+func TestHTTPServerEndToEnd(t *testing.T) {
+    mux := NewServeMux();
+    mux.HandleFunc("GET /hello", func(w ResponseWriter, r *Request) {
+        w.Header().Set("Content-Type", "text/plain");
+        w.Header().Set("X-Query", r.RawQuery);
+        w.Header().Set("X-Remote", r.RemoteAddr);
+        w.Write("hello world");
+    });
+    mux.HandleFunc("POST /echo", func(w ResponseWriter, r *Request) {
+        w.Header().Set("Content-Type", r.Header.Get("Content-Type"));
+        w.WriteHeader(StatusCreated);
+        w.Write(r.Body);
+    });
+    mux.HandleFunc("GET /empty", func(w ResponseWriter, r *Request) {
+        w.WriteHeader(StatusNoContent);
+    });
+    mux.HandleFunc("GET /panic", func(w ResponseWriter, r *Request) {
+        panic "handler boom";
+    });
+
+    srv: Server;
+    srv.Addr = "127.0.0.1:0";
+    srv.Handler = mux;
+    srv.ReadTimeout = 5 * time.Second;
+    srv.WriteTimeout = 5 * time.Second;
+    addr := srv.Listen().unwrap();
+    srvp := &srv;
+    serveErr := "";
+    serveErrp := &serveErr;
+    worker := threads.Spawn(func() {
+        r := srvp.Serve();
+        if (r.hasError()) *serveErrp = r.error();
+    });
+
+    base := "http://" + addr;
+    client: Client;
+    client.Timeout = 5 * time.Second;
+
+    // GET /hello?k=v
+    r1 := client.Get(base + "/hello?k=v").unwrap();
+    if (r1.StatusCode != StatusOK || r1.Body != "hello world" || r1.Header.Get("X-Query") != "k=v" || r1.Header.Get("X-Remote") == "")
+        t.Fatal("GET /hello failed");
+
+    // POST /echo with binary NUL byte
+    r2 := client.Post(base + "/echo", "application/octet-stream", "a\0b\0c").unwrap();
+    if (r2.StatusCode != StatusCreated || r2.Body != "a\0b\0c" || r2.Header.Get("Content-Type") != "application/octet-stream")
+        t.Fatal("POST /echo binary body failed");
+
+    // 204 No Content
+    r3 := client.Get(base + "/empty").unwrap();
+    if (r3.StatusCode != StatusNoContent || r3.Body != "") t.Fatal("204 No Content failed");
+
+    // HEAD /hello
+    headReq := NewRequest(MethodHead, base + "/hello", "").unwrap();
+    r4 := client.Do(headReq).unwrap();
+    if (r4.StatusCode != StatusOK || r4.Body != "") t.Fatal("HEAD /hello failed");
+
+    // 404 Not Found
+    r5 := client.Get(base + "/does-not-exist").unwrap();
+    if (r5.StatusCode != StatusNotFound) t.Fatal("404 failed");
+
+    // 405 Method Not Allowed
+    r6 := client.Post(base + "/hello", "text/plain", "x").unwrap();
+    if (r6.StatusCode != StatusMethodNotAllowed || r6.Header.Get("Allow") != "GET") t.Fatal("405 failed");
+
+    // Panic recovery returns 500 and keeps server alive
+    r7 := client.Get(base + "/panic").unwrap();
+    if (r7.StatusCode != StatusInternalServerError) t.Fatal("panic recovery did not return 500");
+    r8 := client.Get(base + "/hello").unwrap();
+    if (r8.StatusCode != StatusOK || r8.Body != "hello world") t.Fatal("server did not survive handler panic");
+
+    // Concurrent requests
+    results: [4]bool;
+    resultsp := &results;
+    workers := []int{};
+    for (i := 0; i < 4; i++) {
+        slot := i;
+        url := base + "/hello?n=" + io.Sprint(i);
+        w := threads.Spawn(func() {
+            c: Client; c.Timeout = 5 * time.Second;
+            res := c.Get(url);
+            (*resultsp)[slot] = !res.hasError() && res.unwrap().Body == "hello world";
+        });
+        workers.append(w);
+    }
+    for (i := 0; i < len(workers); i++) threads.Await(workers[i]);
+    for (_, ok := range results) { if (!ok) t.Fatal("concurrent server request failed"); }
+
+    // Graceful shutdown
+    shut := srv.Shutdown(2 * time.Second);
+    if (shut.hasError()) t.Fatal(shut.error());
+    threads.Await(worker);
+    if (serveErr != ErrServerClosed) t.Fatalf("expected ErrServerClosed, got {}", serveErr);
+}
+
+func runOpenSSL(t *testing.T, args ...string) {
+    cmd := exec.Command("openssl", args...);
+    res := cmd.CombinedOutput();
+    if (res.hasError()) t.Fatalf("openssl failed: {}", res.error());
+}
+
+func generateTestCerts(t *testing.T, dir string) (string, string, string, string, string) {
+    if (exec.LookPath("openssl").hasError()) t.Skip("openssl executable not found on PATH");
+    caKey := dir + "/ca.key";
+    caPem := dir + "/ca.pem";
+    srvKey := dir + "/server.key";
+    srvCsr := dir + "/server.csr";
+    srvPem := dir + "/server.pem";
+    srvExt := dir + "/server.ext";
+    cliKey := dir + "/client.key";
+    cliCsr := dir + "/client.csr";
+    cliPem := dir + "/client.pem";
+    cliExt := dir + "/client.ext";
+
+    os.WriteFile(srvExt, "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n").unwrap();
+    os.WriteFile(cliExt, "extendedKeyUsage=clientAuth\n").unwrap();
+
+    runOpenSSL(t, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caPem, "-subj", "/CN=Ocean HTTP Test CA", "-days", "1");
+    runOpenSSL(t, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=localhost");
+    runOpenSSL(t, "x509", "-req", "-in", srvCsr, "-CA", caPem, "-CAkey", caKey, "-CAcreateserial", "-out", srvPem, "-days", "1", "-extfile", srvExt);
+    runOpenSSL(t, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliKey, "-out", cliCsr, "-subj", "/CN=Ocean HTTP Test Client");
+    runOpenSSL(t, "x509", "-req", "-in", cliCsr, "-CA", caPem, "-CAkey", caKey, "-CAcreateserial", "-out", cliPem, "-days", "1", "-extfile", cliExt);
+    return caPem, srvPem, srvKey, cliPem, cliKey;
+}
+
+@test
+func TestHTTPSServerAndClientTLS(t *testing.T) {
+    dir := os.MkdirTemp("ocean-https-test-").unwrap();
+    defer os.RemoveAll(dir);
+    caPem, srvPem, srvKey, _, _ := generateTestCerts(t, dir);
+
+    mux := NewServeMux();
+    mux.HandleFunc("GET /tls", func(w ResponseWriter, r *Request) {
+        if (r.TLS == zero(*ConnectionState) || !r.TLS.HandshakeComplete) {
+            Error(w, "missing TLS state", StatusInternalServerError);
+            return;
+        }
+        w.Header().Set("X-TLS-Version", io.Sprint(r.TLS.Version -> int));
+        w.Header().Set("X-TLS-SNI", r.TLS.ServerName);
+        w.Write("secure-ok");
+    });
+    mux.HandleFunc("POST /tls-echo", func(w ResponseWriter, r *Request) {
+        w.Write(r.Body);
+    });
+
+    srv: Server;
+    srv.Addr = "127.0.0.1:0";
+    srv.Handler = mux;
+    srv.ReadTimeout = 5 * time.Second;
+    srv.WriteTimeout = 5 * time.Second;
+    addr := srv.Listen().unwrap();
+    port := addr[index(addr, ":") + 1:];
+
+    srvp := &srv;
+    sp := srvPem; sk := srvKey;
+    worker := threads.Spawn(func() { srvp.ServeTLS(sp, sk); });
+    defer func() { srvp.Shutdown(2 * time.Second); threads.Await(worker); }();
+
+    // 1. Verified HTTPS GET with RootCAFile
+    c1: Client; c1.Timeout = 5 * time.Second;
+    c1.TLSClientConfig.RootCAFile = caPem;
+    r1 := c1.Get("https://localhost:" + port + "/tls").unwrap();
+    if (r1.StatusCode != StatusOK || r1.Body != "secure-ok" || r1.Header.Get("X-TLS-SNI") != "localhost")
+        t.Fatal("verified HTTPS GET failed");
+
+    // 2. Verified HTTPS POST with binary body
+    r2 := c1.Post("https://localhost:" + port + "/tls-echo", "application/octet-stream", "tls\0data").unwrap();
+    if (r2.StatusCode != StatusOK || r2.Body != "tls\0data") t.Fatal("verified HTTPS POST failed");
+
+    // 3. Untrusted server rejected by default
+    c2: Client; c2.Timeout = 5 * time.Second;
+    if (!c2.Get("https://localhost:" + port + "/tls").hasError()) t.Fatal("untrusted HTTPS server was accepted");
+
+    // 4. InsecureSkipVerify accepts self-signed server
+    c3: Client; c3.Timeout = 5 * time.Second;
+    c3.TLSClientConfig.InsecureSkipVerify = true;
+    r3 := c3.Get("https://127.0.0.1:" + port + "/tls").unwrap();
+    if (r3.StatusCode != StatusOK || r3.Body != "secure-ok") t.Fatal("InsecureSkipVerify failed");
+
+    // 5. ServerName SNI override when connecting to IP address
+    c4: Client; c4.Timeout = 5 * time.Second;
+    c4.TLSClientConfig.RootCAFile = caPem;
+    c4.TLSClientConfig.ServerName = "localhost";
+    r4 := c4.Get("https://127.0.0.1:" + port + "/tls").unwrap();
+    if (r4.StatusCode != StatusOK || r4.Header.Get("X-TLS-SNI") != "localhost") t.Fatal("ServerName SNI override failed");
+
+    // 6. Explicit TLS 1.2 version pinning
+    c5: Client; c5.Timeout = 5 * time.Second;
+    c5.TLSClientConfig.RootCAFile = caPem;
+    c5.TLSClientConfig.MinVersion = VersionTLS12;
+    c5.TLSClientConfig.MaxVersion = VersionTLS12;
+    r5 := c5.Get("https://localhost:" + port + "/tls").unwrap();
+    if (r5.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS12 -> int)) t.Fatal("TLS 1.2 version pin failed");
+
+    // 7. Explicit TLS 1.3 version pinning
+    c6: Client; c6.Timeout = 5 * time.Second;
+    c6.TLSClientConfig.RootCAFile = caPem;
+    c6.TLSClientConfig.MinVersion = VersionTLS13;
+    c6.TLSClientConfig.MaxVersion = VersionTLS13;
+    r6 := c6.Get("https://localhost:" + port + "/tls").unwrap();
+    if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin failed");
+}
+
+@test
+func TestMutualTLS(t *testing.T) {
+    dir := os.MkdirTemp("ocean-mtls-test-").unwrap();
+    defer os.RemoveAll(dir);
+    caPem, srvPem, srvKey, cliPem, cliKey := generateTestCerts(t, dir);
+
+    mux := NewServeMux();
+    mux.HandleFunc("GET /mtls", func(w ResponseWriter, r *Request) {
+        if (r.TLS == zero(*ConnectionState) || !r.TLS.PeerCertificateVerified) {
+            Error(w, "client cert not verified", StatusUnauthorized);
+            return;
+        }
+        w.Write("mtls-ok");
+    });
+
+    srv: Server;
+    srv.Addr = "127.0.0.1:0";
+    srv.Handler = mux;
+    srv.TLSConfig.CertFile = srvPem;
+    srv.TLSConfig.KeyFile = srvKey;
+    srv.TLSConfig.ClientCAFile = caPem;
+    srv.TLSConfig.RequireClientCert = true;
+    addr := srv.Listen().unwrap();
+    port := addr[index(addr, ":") + 1:];
+
+    srvp := &srv;
+    worker := threads.Spawn(func() { srvp.ServeTLS("", ""); });
+    defer func() { srvp.Shutdown(2 * time.Second); threads.Await(worker); }();
+
+    // Client without client cert must be rejected
+    noCert: Client; noCert.Timeout = 5 * time.Second;
+    noCert.TLSClientConfig.RootCAFile = caPem;
+    if (!noCert.Get("https://localhost:" + port + "/mtls").hasError()) t.Fatal("mTLS server accepted client without certificate");
+
+    // Client with valid client cert succeeds
+    withCert: Client; withCert.Timeout = 5 * time.Second;
+    withCert.TLSClientConfig.RootCAFile = caPem;
+    withCert.TLSClientConfig.CertFile = cliPem;
+    withCert.TLSClientConfig.KeyFile = cliKey;
+    res := withCert.Get("https://localhost:" + port + "/mtls");
+    if (res.hasError()) t.Fatalf("mTLS client failed: {}", res.error());
+    resp := res.unwrap();
+    if (resp.StatusCode != StatusOK || resp.Body != "mtls-ok") t.Fatal("mTLS response mismatch");
+}

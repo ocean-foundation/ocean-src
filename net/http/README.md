@@ -1,21 +1,27 @@
 # net/http
 
-Go-inspired HTTP/1.1 and HTTPS clients with verified TLS, deadlines, and
-cancellation. Bodies are owned strings; errors use Ocean `Result<T>`.
+Go-inspired HTTP/1.1 and HTTPS clients and servers with full TLS 1.2/1.3
+support, mutual TLS, deadlines, and cancellation. Bodies are owned strings;
+errors use Ocean `Result<T>`.
 
 ```ocean
 import "net/http";
 import "time";
 
+// Client
 client: http.Client;
 client.Timeout = 5 * time.Second;
 response := client.Get("https://example.com/status").unwrap();
 
-cancel: http.Cancellation;
-request := http.NewRequestWithCancel(&cancel, "POST", "https://example.com/items", "hello").unwrap();
-request.Header.Set("Content-Type", "text/plain");
-response = client.Do(request).unwrap();
-// Another native thread can call cancel.Cancel() while Do is running.
+// Server (Go-style API)
+mux := http.NewServeMux();
+mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
+    w.Header().Set("Content-Type", "text/plain");
+    w.Write("hello world");
+});
+http.ListenAndServe(":8080", mux);
+// Or HTTPS:
+http.ListenAndServeTLS(":8443", "server.pem", "server.key", mux);
 ```
 
 ## API
@@ -43,13 +49,61 @@ response = client.Do(request).unwrap();
   insensitive. Get returns the first value or an empty string. Values returns
   an independent array; missing names return an empty array.
 
+## Server API
+
+The server API follows Go's `net/http` design:
+
+- `ResponseWriter` interface provides `Header() *Header`, `Write(data string) Result<int>`,
+  and `WriteHeader(statusCode int)`. Calling `Write` without `WriteHeader` implicitly
+  writes `StatusOK` (200).
+- `Handler` interface provides `ServeHTTP(w ResponseWriter, r *Request)`.
+- `HandlerFunc` (`type HandlerFunc func(ResponseWriter, *Request)`) adapts ordinary
+  functions into `Handler` values (`fn -> http.HandlerFunc`).
+- `ServeMux` (`NewServeMux()`) provides thread-safe longest-prefix routing with
+  optional HTTP method prefixes (such as `"GET /items"` and `"POST /items"`, with
+  `"GET"` also matching `"HEAD"`). Non-matching methods receive `405 Method Not Allowed`
+  with an `Allow` header; unknown paths receive `404 Not Found`.
+- `DefaultServeMux` is used when `Server.Handler` is `null`, with package-level
+  `Handle(pattern, handler)` and `HandleFunc(pattern, fn)` helpers.
+- Helper functions: `StatusText(code)`, `Error(w, message, code)`, `NotFound(w, r)`,
+  `NotFoundHandler()`, `Redirect(w, r, url, code)`, and `RedirectHandler(url, code)`.
+- Standard `Method*` and `Status*` constants (e.g. `MethodGet`, `StatusOK`,
+  `StatusNotFound`, `StatusMethodNotAllowed`, `StatusInternalServerError`).
+- `Server` struct configures `Addr`, `Handler`, `TLSConfig`, `ReadTimeout`,
+  `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes` (default 64 KiB), and
+  `MaxBodyBytes` (default 16 MiB).
+  - `Listen() Result<string>` binds and returns the resolved address (useful with `:0`).
+  - `Serve() Result<bool>` and `ServeTLS(certFile, keyFile) Result<bool>` accept and
+    serve HTTP/1.1 (including keep-alive and chunked request bodies) concurrently,
+    recovering handler panics with `500 Internal Server Error`.
+  - `ListenAndServe()` / `ListenAndServeTLS(certFile, keyFile)` and top-level
+    `ListenAndServe(addr, handler)` / `ListenAndServeTLS(addr, certFile, keyFile, handler)`.
+  - `Close()` immediately stops accepting and signals active connections to stop.
+  - `Shutdown(timeout int)` stops accepting and waits up to `timeout` nanoseconds
+    for active requests to finish. Closed servers return `ErrServerClosed`.
+- Incoming server `Request` values populate `Method`, `URL`, `Path`, `RawQuery`,
+  `Proto`, `Host`, `Header`, `Body`, `RemoteAddr`, and (on HTTPS) `TLS *ConnectionState`.
+
 ## TLS, timeouts, and limits
 
-The built-in native transport verifies both the certificate chain and hostname,
-uses the libcurl backend's default trust store, and requires TLS 1.2 or newer.
-`client.TLSClientConfig.RootCAFile` optionally selects a PEM trust bundle for a
-private CA. Windows uses the OS trust store with libcurl 7.71+ when no private CA file is selected, so relocated executables do not depend on a build-machine PEM path. There is no option to disable certificate verification. TLS settings
-apply to the built-in native transport; custom transports configure their own.
+`TLSConfig` configures both clients (`Client.TLSClientConfig`) and servers
+(`Server.TLSConfig`):
+
+- `RootCAFile`: PEM CA trust bundle for client verification.
+- `ClientCAFile`: PEM CA bundle for server-side client certificate verification (mTLS).
+- `CertFile` / `KeyFile`: PEM certificate and private key (client identity for mTLS,
+  or server certificate/key when not passed directly to `ListenAndServeTLS`/`ServeTLS`).
+- `ServerName`: overrides TLS SNI and hostname verification on client connections.
+- `InsecureSkipVerify`: disables client certificate chain and hostname verification
+  when explicitly set to `true` (default `false`).
+- `MinVersion` / `MaxVersion`: optional `VersionTLS12` (`0x0303`) or `VersionTLS13`
+  (`0x0304`); defaults to TLS 1.2 or newer.
+- `RequireClientCert`: requires and verifies a client certificate on TLS servers (mTLS).
+
+Native clients use libcurl's TLS backend (with the Windows OS trust store on
+libcurl 7.71+ when no `RootCAFile` is set). Native TLS servers dynamically load
+OpenSSL (`libssl`) at runtime so no extra link flags are required. TLS settings
+apply to the built-in native transport/server; custom transports configure their own.
 
 Timeout is a nonnegative nanosecond budget; use `time.Second` and
 `time.Millisecond`. Zero means no deadline. A negative Timeout panics.
@@ -77,7 +131,7 @@ to 16 informational responses. Host, Connection, Content-Length, and
 Transfer-Encoding request headers are client-controlled; overrides are errors.
 Paths must already be percent escaped; URL fragments are removed. Proxies from
 ambient environment variables are explicitly disabled. Redirects, IPv6 URL
-literals, cookies, compression, connection pooling, and server APIs are not
+literals, cookies, compression, and client connection pooling are not
 implemented.
 
 ## Platforms and dependencies

@@ -1,0 +1,526 @@
+package http;
+import "io";
+
+// Standard HTTP methods.
+MethodGet: const string = "GET";
+MethodHead: const string = "HEAD";
+MethodPost: const string = "POST";
+MethodPut: const string = "PUT";
+MethodPatch: const string = "PATCH";
+MethodDelete: const string = "DELETE";
+MethodOptions: const string = "OPTIONS";
+
+// Standard HTTP status codes.
+StatusContinue: const int = 100;
+StatusSwitchingProtocols: const int = 101;
+StatusOK: const int = 200;
+StatusCreated: const int = 201;
+StatusAccepted: const int = 202;
+StatusNoContent: const int = 204;
+StatusPartialContent: const int = 206;
+StatusMovedPermanently: const int = 301;
+StatusFound: const int = 302;
+StatusSeeOther: const int = 303;
+StatusNotModified: const int = 304;
+StatusTemporaryRedirect: const int = 307;
+StatusPermanentRedirect: const int = 308;
+StatusBadRequest: const int = 400;
+StatusUnauthorized: const int = 401;
+StatusForbidden: const int = 403;
+StatusNotFound: const int = 404;
+StatusMethodNotAllowed: const int = 405;
+StatusRequestTimeout: const int = 408;
+StatusConflict: const int = 409;
+StatusGone: const int = 410;
+StatusLengthRequired: const int = 411;
+StatusRequestEntityTooLarge: const int = 413;
+StatusUnsupportedMediaType: const int = 415;
+StatusTeapot: const int = 418;
+StatusUnprocessableEntity: const int = 422;
+StatusTooManyRequests: const int = 429;
+StatusInternalServerError: const int = 500;
+StatusNotImplemented: const int = 501;
+StatusBadGateway: const int = 502;
+StatusServiceUnavailable: const int = 503;
+StatusGatewayTimeout: const int = 504;
+
+// ErrServerClosed is returned by Server's Serve and ListenAndServe methods
+// after a call to Close or Shutdown.
+ErrServerClosed: const string = "http: Server closed";
+
+// StatusText returns the standard reason phrase for an HTTP status code,
+// or an empty string if the code is unknown.
+func StatusText(code int) string {
+    switch (code) {
+        case 100: return "Continue";
+        case 101: return "Switching Protocols";
+        case 200: return "OK";
+        case 201: return "Created";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 410: return "Gone";
+        case 411: return "Length Required";
+        case 413: return "Payload Too Large";
+        case 415: return "Unsupported Media Type";
+        case 418: return "I'm a teapot";
+        case 422: return "Unprocessable Entity";
+        case 429: return "Too Many Requests";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: return "";
+    }
+}
+
+// ResponseWriter is used by an HTTP handler to construct an HTTP response.
+interface ResponseWriter {
+    func Header() *Header;
+    func Write(data string) Result<int>;
+    func WriteHeader(statusCode int);
+}
+
+// Handler responds to an HTTP request.
+interface Handler {
+    func ServeHTTP(w ResponseWriter, r *Request);
+}
+
+// HandlerFunc adapts an ordinary function into an HTTP Handler.
+type HandlerFunc func(ResponseWriter, *Request);
+
+// ServeHTTP calls f(w, r).
+func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) { f(w, r); }
+
+// Error replies to the request with the specified error message and HTTP code.
+func Error(w ResponseWriter, message string, code int) {
+    h := w.Header();
+    h.Set("Content-Type", "text/plain; charset=utf-8");
+    h.Set("X-Content-Type-Options", "nosniff");
+    w.WriteHeader(code);
+    w.Write(message + "\n");
+}
+
+// NotFound replies to the request with an HTTP 404 not found error.
+func NotFound(w ResponseWriter, r *Request) {
+    Error(w, "404 page not found", StatusNotFound);
+}
+
+// NotFoundHandler returns a simple request handler that replies to each
+// request with a 404 page not found reply.
+func NotFoundHandler() Handler {
+    fn := func(w ResponseWriter, r *Request) { NotFound(w, r); };
+    return fn -> HandlerFunc;
+}
+
+// Redirect replies to the request with a redirect to url.
+func Redirect(w ResponseWriter, r *Request, url string, code int) {
+    w.Header().Set("Location", url);
+    w.WriteHeader(code);
+}
+
+// RedirectHandler returns a request handler that redirects each request it
+// receives to the given url using the given status code.
+func RedirectHandler(url string, code int) Handler {
+    target := url; status := code;
+    fn := func(w ResponseWriter, r *Request) { Redirect(w, r, target, status); };
+    return fn -> HandlerFunc;
+}
+
+struct muxEntry {
+    method string;
+    pattern string;
+    handler Handler;
+}
+
+// ServeMux is an HTTP request multiplexer that matches incoming request URLs
+// against registered patterns using Go-style longest-prefix routing, with
+// optional method prefixes such as "GET /items".
+struct ServeMux {
+    @private lock muxLock;
+    @private entries []muxEntry;
+}
+
+// NewServeMux allocates and returns a new ServeMux.
+func NewServeMux() *ServeMux { return new(ServeMux); }
+
+func splitPattern(pattern string) (string, string) {
+    sp := index(pattern, " ");
+    if (sp > 0) {
+        method := pattern[:sp];
+        rest := trim(pattern[sp + 1:]);
+        if (token(method) && len(rest) > 0) return method, rest;
+    }
+    return "", pattern;
+}
+
+// Handle registers the handler for the given pattern.
+// Patterns may optionally begin with an HTTP method followed by a space
+// (for example, "GET /items"). Patterns ending in "/" match subtrees.
+func (m *ServeMux) Handle(pattern string, handler Handler) {
+    if (pattern == "") panic "http: invalid pattern";
+    if (handler == null) panic "http: nil handler";
+    method, path := splitPattern(pattern);
+    if (len(path) == 0 || path[0] != '/') panic "http: pattern path must begin with /";
+    m.lock.lock(); defer m.lock.unlock();
+    for (i := 0; i < len(m.entries); i++) {
+        if (m.entries[i].method == method && m.entries[i].pattern == path) {
+            m.entries[i].handler = handler;
+            return;
+        }
+    }
+    m.entries.append(muxEntry{method: method, pattern: path, handler: handler});
+}
+
+// HandleFunc registers the handler function for the given pattern.
+func (m *ServeMux) HandleFunc(pattern string, handler func(ResponseWriter, *Request)) {
+    m.Handle(pattern, handler -> HandlerFunc);
+}
+
+func pathMatches(pattern string, path string) bool {
+    if (len(pattern) == 0) return false;
+    if (pattern[len(pattern) - 1] != '/') return pattern == path;
+    if (len(path) < len(pattern)) return false;
+    return path[:len(pattern)] == pattern;
+}
+
+func requestPath(r *Request) string {
+    if (r.Path != "") return r.Path;
+    raw := r.URL;
+    if (raw == "") return "/";
+    q := index(raw, "?");
+    if (q >= 0) raw = raw[:q];
+    if (raw == "") return "/";
+    return raw;
+}
+
+// Handler returns the handler to use for the given request, along with the
+// pattern that matched (or "" if no route matched).
+func (m *ServeMux) Handler(r *Request) (Handler, string) {
+    path := requestPath(r);
+    method := r.Method;
+    m.lock.lock();
+    bestIdx := -1;
+    bestLen := -1;
+    bestMethodMatch := false;
+    allowed := []string{};
+    for (i := 0; i < len(m.entries); i++) {
+        e := m.entries[i];
+        if (!pathMatches(e.pattern, path)) continue;
+        if (e.method != "" && e.method != method && !(e.method == MethodGet && method == MethodHead)) {
+            seen := false;
+            for (_, a := range allowed) { if (a == e.method) { seen = true; break; } }
+            if (!seen) allowed.append(e.method);
+            continue;
+        }
+        exactMethod := e.method != "";
+        patLen := len(e.pattern);
+        if (bestIdx < 0 || patLen > bestLen || (patLen == bestLen && exactMethod && !bestMethodMatch)) {
+            bestIdx = i;
+            bestLen = patLen;
+            bestMethodMatch = exactMethod;
+        }
+    }
+    if (bestIdx >= 0) {
+        h := m.entries[bestIdx].handler;
+        pat := m.entries[bestIdx].pattern;
+        m.lock.unlock();
+        return h, pat;
+    }
+    m.lock.unlock();
+    if (len(allowed) > 0) {
+        allowHeader := "";
+        for (i, a := range allowed) {
+            if (i > 0) allowHeader += ", ";
+            allowHeader += a;
+        }
+        allowVal := allowHeader;
+        fn := func(w ResponseWriter, req *Request) {
+            w.Header().Set("Allow", allowVal);
+            Error(w, "405 method not allowed", StatusMethodNotAllowed);
+        };
+        return fn -> HandlerFunc, "";
+    }
+    return NotFoundHandler(), "";
+}
+
+// ServeHTTP dispatches the request to the handler whose pattern most closely
+// matches the request URL.
+func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
+    h, _ := m.Handler(r);
+    h.ServeHTTP(w, r);
+}
+
+// DefaultServeMux is the default ServeMux used by Serve, Handle, and HandleFunc.
+DefaultServeMux: ServeMux;
+
+// Handle registers the handler for the given pattern in DefaultServeMux.
+func Handle(pattern string, handler Handler) { DefaultServeMux.Handle(pattern, handler); }
+
+// HandleFunc registers the handler function for the given pattern in DefaultServeMux.
+func HandleFunc(pattern string, handler func(ResponseWriter, *Request)) { DefaultServeMux.HandleFunc(pattern, handler); }
+
+// Server defines parameters for running an HTTP or HTTPS server.
+struct Server {
+    Addr string;
+    Handler Handler;
+    TLSConfig TLSConfig;
+    ReadTimeout int;
+    WriteTimeout int;
+    IdleTimeout int;
+    MaxHeaderBytes int;
+    MaxBodyBytes int;
+    @private state *serverState;
+}
+
+// Listen binds and listens on s.Addr (default ":80") and returns the resolved
+// listening address (for example "127.0.0.1:41234" when binding to ":0").
+func (s *Server) Listen() Result<string> { return serverListen(s); }
+
+// Serve accepts incoming HTTP connections on the listener bound by Listen
+// (calling Listen automatically if not yet bound).
+func (s *Server) Serve() Result<bool> { return serverServe(s, false, "", ""); }
+
+// ServeTLS accepts incoming HTTPS connections on the listener bound by Listen,
+// using certFile and keyFile (falling back to s.TLSConfig.CertFile/KeyFile).
+func (s *Server) ServeTLS(certFile string, keyFile string) Result<bool> { return serverServe(s, true, certFile, keyFile); }
+
+// ListenAndServe listens on s.Addr and serves HTTP requests until closed.
+func (s *Server) ListenAndServe() Result<bool> {
+    if (s.Addr == "") s.Addr = ":80";
+    return serverServe(s, false, "", "");
+}
+
+// ListenAndServeTLS listens on s.Addr and serves HTTPS requests until closed.
+func (s *Server) ListenAndServeTLS(certFile string, keyFile string) Result<bool> {
+    if (s.Addr == "") s.Addr = ":443";
+    return serverServe(s, true, certFile, keyFile);
+}
+
+// Close immediately stops accepting new connections and signals active
+// connections to close.
+func (s *Server) Close() Result<bool> { return serverClose(s); }
+
+// Shutdown gracefully shuts down the server without interrupting active
+// connections, waiting up to timeout nanoseconds (or indefinitely if <= 0).
+func (s *Server) Shutdown(timeout int) Result<bool> { return serverShutdown(s, timeout); }
+
+// ListenAndServe listens on addr and serves HTTP requests using handler
+// (or DefaultServeMux if handler is null).
+func ListenAndServe(addr string, handler Handler) Result<bool> {
+    s: Server;
+    s.Addr = addr;
+    s.Handler = handler;
+    return s.ListenAndServe();
+}
+
+// ListenAndServeTLS listens on addr and serves HTTPS requests using certFile,
+// keyFile, and handler (or DefaultServeMux if handler is null).
+func ListenAndServeTLS(addr string, certFile string, keyFile string, handler Handler) Result<bool> {
+    s: Server;
+    s.Addr = addr;
+    s.Handler = handler;
+    return s.ListenAndServeTLS(certFile, keyFile);
+}
+
+// bufferedResponseWriter buffers an HTTP/1.1 response for a single request.
+struct bufferedResponseWriter {
+    header Header;
+    statusCode int;
+    wroteHeader bool;
+    isHead bool;
+    body []i8;
+}
+
+func (w *bufferedResponseWriter) Header() *Header { return &w.header; }
+
+func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+    if (w.wroteHeader) return;
+    if (statusCode < 100 || statusCode > 999) statusCode = StatusInternalServerError;
+    w.statusCode = statusCode;
+    w.wroteHeader = true;
+}
+
+func (w *bufferedResponseWriter) Write(data string) Result<int> {
+    if (!w.wroteHeader) w.WriteHeader(StatusOK);
+    if (w.statusCode == StatusNoContent || w.statusCode == StatusNotModified) {
+        return Result<int>.value(len(data));
+    }
+    bytes := data -> []i8;
+    w.body.append(bytes...);
+    return Result<int>.value(len(data));
+}
+
+func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
+    if (!w.wroteHeader) w.WriteHeader(StatusOK);
+    code := w.statusCode;
+    reason := StatusText(code);
+    if (reason == "") reason = "Status";
+    wire := "HTTP/1.1 " + io.Sprint(code) + " " + reason + "\r\n";
+    noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
+    bodyLen := noBody ? 0 : len(w.body);
+    hasContentLength := false;
+    hasConnection := false;
+    for (key, values := range w.header.values) {
+        if (!token(key)) continue;
+        if (key == "content-length") hasContentLength = true;
+        if (key == "connection") hasConnection = true;
+        if (key == "transfer-encoding") continue;
+        for (_, value := range values) {
+            if (!safeValue(value)) continue;
+            wire += key + ": " + value + "\r\n";
+        }
+    }
+    if (!hasContentLength && !noBody) {
+        wire += "Content-Length: " + io.Sprint(bodyLen) + "\r\n";
+    }
+    if (!hasConnection) {
+        wire += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    }
+    wire += "\r\n";
+    if (!noBody && !w.isHead && len(w.body) > 0) {
+        wire += w.body -> string;
+    }
+    return wire;
+}
+
+// requestComplete returns the byte length of a complete HTTP/1.x request at
+// the start of text, or -1 if more bytes are needed.
+func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<int> {
+    if (maxHeaderBytes <= 0) maxHeaderBytes = 65536;
+    if (maxBodyBytes <= 0) maxBodyBytes = 16777216;
+    end := index(text, "\r\n\r\n");
+    if (end < 0) {
+        if (len(text) > maxHeaderBytes + 4) return Result<int>.error("http: request headers exceed size limit");
+        return Result<int>.value(-1);
+    }
+    if (end > maxHeaderBytes) return Result<int>.error("http: request headers exceed size limit");
+    parsed := parseRequestHeaders(text[:end + 4]);
+    if (parsed.hasError()) return Result<int>.error(parsed.error());
+    req := parsed.unwrap();
+    offset := end + 4;
+    transfer := lower(req.Header.Get("Transfer-Encoding"));
+    length := req.Header.Get("Content-Length");
+    if (transfer != "") {
+        if (transfer != "chunked" || length != "") return Result<int>.error("http: unsupported or conflicting transfer encoding");
+        chunks := chunkEnd(text[offset:]);
+        if (chunks.hasError()) return Result<int>.error(chunks.error());
+        n := chunks.unwrap();
+        if (n < 0) {
+            if (len(text) - offset > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
+            return Result<int>.value(-1);
+        }
+        if (n > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
+        return Result<int>.value(offset + n);
+    }
+    if (length == "") return Result<int>.value(offset);
+    count := decimal(length);
+    if (count.hasError()) return Result<int>.error(count.error());
+    n := count.unwrap();
+    if (n > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
+    if (n > len(text) - offset) return Result<int>.value(-1);
+    return Result<int>.value(offset + n);
+}
+
+func parseRequestHeaders(headerBlock string) Result<Request> {
+    end := index(headerBlock, "\r\n\r\n");
+    if (end < 0) return Result<Request>.error("http: invalid request headers");
+    lineEnd := index(headerBlock, "\r\n");
+    if (lineEnd < 0) return Result<Request>.error("http: invalid request line");
+    line := headerBlock[:lineEnd];
+    sp1 := index(line, " ");
+    if (sp1 <= 0) return Result<Request>.error("http: invalid request line");
+    method := line[:sp1];
+    if (!token(method)) return Result<Request>.error("http: invalid method");
+    rest := line[sp1 + 1:];
+    sp2 := index(rest, " ");
+    if (sp2 <= 0) return Result<Request>.error("http: invalid request line");
+    rawTarget := rest[:sp2];
+    proto := rest[sp2 + 1:];
+    if (proto != "HTTP/1.1" && proto != "HTTP/1.0") return Result<Request>.error("http: unsupported protocol version");
+    if (len(rawTarget) == 0) return Result<Request>.error("http: empty request target");
+    for (_, c := range rawTarget) {
+        if ((c -> u8) <= 32 || (c -> u8) == 127) return Result<Request>.error("http: invalid request target");
+    }
+    h: Header;
+    pos := lineEnd + 2;
+    for (pos < end) {
+        next := index(headerBlock[pos:], "\r\n");
+        if (next < 0) return Result<Request>.error("http: invalid request header");
+        entry := headerBlock[pos:pos + next];
+        pos += next + 2;
+        colon := index(entry, ":");
+        if (colon <= 0 || !token(entry[:colon]) || !safeValue(entry[colon + 1:]))
+            return Result<Request>.error("http: invalid request header");
+        key := lower(entry[:colon]);
+        value := trim(entry[colon + 1:]);
+        if (key == "content-length") {
+            length := decimal(value);
+            if (length.hasError()) return Result<Request>.error(length.error());
+            previous := h.Values(key);
+            if (len(previous) > 0 && previous[0] != value) return Result<Request>.error("http: conflicting lengths");
+        }
+        if (key == "transfer-encoding" && (len(h.Values(key)) > 0 || lower(value) != "chunked"))
+            return Result<Request>.error("http: unsupported or duplicate transfer encoding");
+        h.Add(key, value);
+    }
+    if (h.Get("Transfer-Encoding") != "" && h.Get("Content-Length") != "")
+        return Result<Request>.error("http: conflicting transfer encoding and length");
+    req: Request;
+    req.Method = method;
+    req.URL = rawTarget;
+    req.Proto = proto;
+    req.Header = h;
+    req.Host = h.Get("Host");
+    q := index(rawTarget, "?");
+    if (q >= 0) {
+        req.Path = rawTarget[:q];
+        req.RawQuery = rawTarget[q + 1:];
+    } else {
+        req.Path = rawTarget;
+    }
+    return Result<Request>.value(req);
+}
+
+// parseRequest parses a complete HTTP/1.x request message.
+func parseRequest(text string, maxHeaderBytes int, maxBodyBytes int) Result<Request> {
+    if (maxHeaderBytes <= 0) maxHeaderBytes = 65536;
+    if (maxBodyBytes <= 0) maxBodyBytes = 16777216;
+    end := index(text, "\r\n\r\n");
+    if (end < 0 || end > maxHeaderBytes) return Result<Request>.error("http: invalid request headers");
+    parsed := parseRequestHeaders(text[:end + 4]);
+    if (parsed.hasError()) return parsed;
+    req := parsed.unwrap();
+    body := text[end + 4:];
+    transfer := lower(req.Header.Get("Transfer-Encoding"));
+    length := req.Header.Get("Content-Length");
+    if (transfer != "") {
+        decoded := unchunk(body);
+        if (decoded.hasError()) return Result<Request>.error(decoded.error());
+        req.Body = decoded.unwrap();
+        if (len(req.Body) > maxBodyBytes) return Result<Request>.error("http: request body exceeds size limit");
+    } else if (length != "") {
+        n := decimal(length);
+        if (n.hasError()) return Result<Request>.error(n.error());
+        if (n.unwrap() != len(body)) return Result<Request>.error("http: body length mismatch");
+        if (len(body) > maxBodyBytes) return Result<Request>.error("http: request body exceeds size limit");
+        req.Body = body;
+    } else if (len(body) > 0) {
+        return Result<Request>.error("http: unexpected request body");
+    }
+    return Result<Request>.value(req);
+}
