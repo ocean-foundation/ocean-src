@@ -396,15 +396,21 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
     r5 := res5.unwrap();
     if (r5.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS12 -> int)) t.Fatal("TLS 1.2 version pin mismatch");
 
-    // 7. Explicit TLS 1.3 version pinning
-    c6: Client; c6.Timeout = 5 * time.Second;
-    c6.TLSClientConfig.RootCAFile = caPem;
-    c6.TLSClientConfig.MinVersion = VersionTLS13;
-    c6.TLSClientConfig.MaxVersion = VersionTLS13;
-    res6 := c6.Get("https://localhost:" + port + "/tls");
-    if (res6.hasError()) t.Fatalf("step 7 TLS 1.3 pin failed: {}", res6.error());
-    r6 := res6.unwrap();
-    if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin mismatch");
+    // 7. Explicit TLS 1.3 version pinning (skip on LibreSSL < 3.4 where libcurl
+    // does not support CURL_SSLVERSION_TLSv1_3, such as Apple's system libcurl).
+    sslBackend := curlActiveSSLBackend();
+    if (index(sslBackend, "libressl/3.3") < 0 && index(sslBackend, "libressl/3.2") < 0 &&
+        index(sslBackend, "libressl/3.1") < 0 && index(sslBackend, "libressl/3.0") < 0 &&
+        index(sslBackend, "libressl/2.") < 0) {
+        c6: Client; c6.Timeout = 5 * time.Second;
+        c6.TLSClientConfig.RootCAFile = caPem;
+        c6.TLSClientConfig.MinVersion = VersionTLS13;
+        c6.TLSClientConfig.MaxVersion = VersionTLS13;
+        res6 := c6.Get("https://localhost:" + port + "/tls");
+        if (res6.hasError()) t.Fatalf("step 7 TLS 1.3 pin failed (backend {}): {}", sslBackend, res6.error());
+        r6 := res6.unwrap();
+        if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin mismatch");
+    }
 }
 
 @test

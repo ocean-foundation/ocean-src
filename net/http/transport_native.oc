@@ -69,6 +69,23 @@ func pollBudget(deadline int) i32 {
     if (remaining >= 10000000) return 10;
     return ((remaining + 999999) / 1000000) -> i32;
 }
+func curlActiveSSLBackend() string {
+    if (!initialize()) return "";
+    info := extern.curl_version_info(0);
+    if ((info -> int) == 0 || (info.sslVersion -> int) == 0) return "";
+    raw := lower(cStringToOcean(info.sslVersion));
+    // MultiSSL builds list inactive backends in parentheses, e.g.
+    // "OpenSSL/3.4.0 (Schannel)". Only inspect the active backend.
+    activeBytes := []i8{};
+    depth := 0;
+    for (_, c := range raw) {
+        if (c == '(') { depth++; continue; }
+        if (c == ')') { if (depth > 0) depth--; continue; }
+        if (depth == 0) activeBytes.append(c);
+    }
+    return trim(activeBytes -> string);
+}
+
 // exchange sends the request through libcurl and reads the response,
 // stopping at the deadline or on cancellation.
 func exchange(client Client, request Request, wire string, deadline int) Result<Response> {
@@ -136,22 +153,9 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     if (cfg.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
         return Result<Response>.error("http: root CA setup failed");
     if (cfg.CertFile != "" && cfg.KeyFile != "") {
-        info := extern.curl_version_info(0);
-        if ((info -> int) != 0 && (info.sslVersion -> int) != 0) {
-            raw := lower(cStringToOcean(info.sslVersion));
-            // MultiSSL builds list inactive backends in parentheses, e.g.
-            // "OpenSSL/3.4.0 (Schannel)". Only inspect the active backend.
-            activeBytes := []i8{};
-            depth := 0;
-            for (_, c := range raw) {
-                if (c == '(') { depth++; continue; }
-                if (c == ')') { if (depth > 0) depth--; continue; }
-                if (depth == 0) activeBytes.append(c);
-            }
-            backend := activeBytes -> string;
-            if (index(backend, "schannel") >= 0 || index(backend, "securetransport") >= 0)
-                return Result<Response>.error("http: separate PEM client certificate/key requires an OpenSSL-compatible libcurl TLS backend");
-        }
+        backend := curlActiveSSLBackend();
+        if (index(backend, "schannel") >= 0 || index(backend, "securetransport") >= 0)
+            return Result<Response>.error("http: separate PEM client certificate/key requires an OpenSSL-compatible libcurl TLS backend");
     }
     if (cfg.CertFile != "" && extern.curl_easy_setopt(easy, optSSLCert, cert.data) != 0)
         return Result<Response>.error("http: TLS client certificate setup failed");
