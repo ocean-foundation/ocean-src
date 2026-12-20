@@ -224,8 +224,8 @@ func pollWaitMs(deadline int, maxMs i32) i32 {
     if (deadline == 0) return maxMs;
     remaining := deadline - time.Monotonic();
     if (remaining <= 0) return 0;
-    ms := ((remaining + 999999) / 1000000) -> i32;
-    return ms < maxMs ? ms : maxMs;
+    if (remaining >= (maxMs -> int) * 1000000) return maxMs;
+    return ((remaining + 999999) / 1000000) -> i32;
 }
 
 func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
@@ -621,10 +621,26 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     listenRes := serverListen(s);
     if (listenRes.hasError()) return Result<bool>.error(listenRes.error());
 
+    st.mutex.Lock();
+    if (st.serving) {
+        st.mutex.Unlock();
+        return Result<bool>.error("http: server already serving");
+    }
+    if (st.shuttingDown || st.closed || st.fd < 0) {
+        st.mutex.Unlock();
+        return Result<bool>.error(ErrServerClosed);
+    }
+    st.serving = true;
+    lfd := st.fd;
+    st.mutex.Unlock();
+
     tlsCtx := zero(*tlsServerContext);
     if (useTLS) {
         ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
         if (ctxRes.hasError()) {
+            st.mutex.Lock();
+            st.serving = false;
+            st.mutex.Unlock();
             serverClose(s);
             return Result<bool>.error(ctxRes.error());
         }
@@ -634,21 +650,6 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         st.mutex.Unlock();
     }
 
-    st.mutex.Lock();
-    if (st.serving) {
-        st.mutex.Unlock();
-        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
-        return Result<bool>.error("http: server already serving");
-    }
-    if (st.shuttingDown || st.closed || st.fd < 0) {
-        st.mutex.Unlock();
-        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
-        return Result<bool>.error(ErrServerClosed);
-    }
-    st.serving = true;
-    lfd := st.fd;
-    st.mutex.Unlock();
-
     workers := []int{};
     workersPtr := &workers;
     defer func() {
@@ -656,6 +657,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         st.serving = false;
         fdToClose := st.fd;
         st.fd = -1;
+        st.tlsCtx = zero(*tlsServerContext);
         st.mutex.Unlock();
         if (fdToClose >= 0) sockClose(fdToClose);
         awaitAllWorkers(workersPtr);
