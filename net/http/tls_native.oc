@@ -48,6 +48,7 @@ struct opensslAPI {
     sslGetServername extern func(*void, i32) buffer<const i8>;
     sslGetVerifyResult extern func(*void) cLong;
     sslGetPeerCert extern func(*void) *void;
+    peerCertOwned bool;
     x509Free extern func(*void) void;
 }
 
@@ -79,11 +80,11 @@ func sslLibCandidates() []string {
     }
     @target(macos) {
         return []string{
-            "",
-            "libssl.4.dylib",
-            "libssl.3.dylib",
             "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
             "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+            "libssl.4.dylib",
+            "libssl.3.dylib",
+            "",
             "libssl.1.1.dylib",
             "libssl.dylib"
         };
@@ -100,6 +101,47 @@ func sslLibCandidates() []string {
             "libssl.dll"
         };
     }
+}
+
+func cryptoLibCandidates() []string {
+    @target(linux) {
+        return []string{"", "libcrypto.so.4", "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"};
+    }
+    @target(macos) {
+        return []string{
+            "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+            "libcrypto.4.dylib",
+            "libcrypto.3.dylib",
+            "",
+            "libcrypto.1.1.dylib",
+            "libcrypto.dylib"
+        };
+    }
+    @target(windows) {
+        return []string{
+            "libcrypto-4-x64.dll",
+            "libcrypto-4-arm64.dll",
+            "libcrypto-3-x64.dll",
+            "libcrypto-3-arm64.dll",
+            "libcrypto-3.dll",
+            "libcrypto-1_1-x64.dll",
+            "libcrypto-1_1.dll",
+            "libcrypto.dll"
+        };
+    }
+}
+
+func lookupX509Free(sslHandle *void) *void {
+    p := lookupSym(sslHandle, "X509_free");
+    if ((p -> int) != 0) return p;
+    for (_, name := range cryptoLibCandidates()) {
+        h := openDynamicLib(name);
+        if ((h -> int) == 0) continue;
+        p = lookupSym(h, "X509_free");
+        if ((p -> int) != 0) return p;
+    }
+    return zero(*void);
 }
 
 func loadOpenSSL() bool {
@@ -138,9 +180,14 @@ func loadOpenSSL() bool {
             (pSni -> int) == 0 || (pVerRes -> int) == 0) {
             continue;
         }
-        pPeer := lookupSym(handle, "SSL_get1_peer_certificate");
-        if ((pPeer -> int) == 0) pPeer = lookupSym(handle, "SSL_get_peer_certificate");
-        pX509Free := lookupSym(handle, "X509_free");
+        pPeer := lookupSym(handle, "SSL_get0_peer_certificate");
+        peerOwned := false;
+        if ((pPeer -> int) == 0) {
+            pPeer = lookupSym(handle, "SSL_get1_peer_certificate");
+            if ((pPeer -> int) == 0) pPeer = lookupSym(handle, "SSL_get_peer_certificate");
+            peerOwned = (pPeer -> int) != 0;
+        }
+        pX509Free := peerOwned ? lookupX509Free(handle) : zero(*void);
         sslProcs.tlsServerMethod = pMethod -> (extern func() *void);
         sslProcs.ctxNew = pCtxNew -> (extern func(*void) *void);
         sslProcs.ctxFree = pCtxFree -> (extern func(*void) void);
@@ -162,6 +209,7 @@ func loadOpenSSL() bool {
         sslProcs.sslGetServername = pSni -> (extern func(*void, i32) buffer<const i8>);
         sslProcs.sslGetVerifyResult = pVerRes -> (extern func(*void) cLong);
         if ((pPeer -> int) != 0) sslProcs.sslGetPeerCert = pPeer -> (extern func(*void) *void);
+        sslProcs.peerCertOwned = peerOwned;
         if ((pX509Free -> int) != 0) sslProcs.x509Free = pX509Free -> (extern func(*void) void);
         sslProcs.loaded = true;
         return true;
@@ -283,6 +331,7 @@ func tlsAcceptConn(ctx *tlsServerContext, fd i64, deadline int, state *serverSta
             wantWrite := err == sslErrorWantWrite;
             ready := sockPoll(fd, !wantWrite, wantWrite, waitMs);
             if (ready < 0) {
+                if (isRetryableSockError(lastSockError())) continue;
                 sslProcs.sslFree(ssl);
                 return Result<*tlsConn>.error("http: TLS handshake poll failed");
             }
@@ -302,15 +351,15 @@ func tlsAcceptConn(ctx *tlsServerContext, fd i64, deadline int, state *serverSta
         if ((peer -> int) != 0) {
             ver := sslProcs.sslGetVerifyResult(ssl);
             conn.state.PeerCertificateVerified = ver == 0;
-            if ((sslProcs.x509Free -> int) != 0) sslProcs.x509Free(peer);
+            if (sslProcs.peerCertOwned && (sslProcs.x509Free -> int) != 0) sslProcs.x509Free(peer);
         }
     }
     return Result<*tlsConn>.value(conn);
 }
 
-func (c *tlsConn) read(buf buffer<i8>, size int, deadline int, state *serverState) int {
+func (c *tlsConn) read(buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
     for (;;) {
-        if (state.isClosed()) return -1;
+        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
         if (deadline > 0 && time.Monotonic() >= deadline) return -2;
         n := sslProcs.sslRead(c.ssl, buf, size -> i32);
         if (n > 0) return n -> int;
@@ -319,7 +368,7 @@ func (c *tlsConn) read(buf buffer<i8>, size int, deadline int, state *serverStat
             waitMs := pollWaitMs(deadline, 20);
             wantWrite := err == sslErrorWantWrite;
             ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
-            if (ready < 0) return -1;
+            if (ready < 0 && !isRetryableSockError(lastSockError())) return -1;
             continue;
         }
         if (n == 0) return 0;
@@ -342,7 +391,7 @@ func (c *tlsConn) writeAll(data []i8, deadline int, state *serverState) bool {
             waitMs := pollWaitMs(deadline, 20);
             wantWrite := err == sslErrorWantWrite;
             ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
-            if (ready < 0) return false;
+            if (ready < 0 && !isRetryableSockError(lastSockError())) return false;
             continue;
         }
         return false;

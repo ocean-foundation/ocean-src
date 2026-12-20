@@ -38,7 +38,7 @@ optProtocols: const i32 = 181;
 optHTTPVersion: const i32 = 84;
 curlAgain: const i32 = 81;
 struct message { kind i32; easy *void; result i32; }
-struct versionInfo { age i32; version *void; number u32; host *void; features i32; }
+struct versionInfo { age i32; version *void; number u32; host *void; features i32; sslVersion buffer<const i8>; }
 
 initializationMutex: sync.Mutex;
 initialized: bool;
@@ -135,6 +135,14 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     }
     if (cfg.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
         return Result<Response>.error("http: root CA setup failed");
+    if (cfg.CertFile != "" && cfg.KeyFile != "") {
+        info := extern.curl_version_info(0);
+        if ((info -> int) != 0 && (info.sslVersion -> int) != 0) {
+            backend := lower(cStringToOcean(info.sslVersion));
+            if (index(backend, "schannel") >= 0 || index(backend, "securetransport") >= 0)
+                return Result<Response>.error("http: separate PEM client certificate/key requires an OpenSSL-compatible libcurl TLS backend");
+        }
+    }
     if (cfg.CertFile != "" && extern.curl_easy_setopt(easy, optSSLCert, cert.data) != 0)
         return Result<Response>.error("http: TLS client certificate setup failed");
     if (cfg.KeyFile != "" && extern.curl_easy_setopt(easy, optSSLKey, key.data) != 0)

@@ -91,8 +91,11 @@ The server API follows Go's `net/http` design:
 
 - `RootCAFile`: PEM CA trust bundle for client verification.
 - `ClientCAFile`: PEM CA bundle for server-side client certificate verification (mTLS).
-- `CertFile` / `KeyFile`: PEM certificate and private key (client identity for mTLS,
-  or server certificate/key when not passed directly to `ListenAndServeTLS`/`ServeTLS`).
+- `CertFile` / `KeyFile`: PEM certificate and private key (client identity for mTLS
+  on OpenSSL-compatible libcurl TLS backends, or server certificate/key when not
+  passed directly to `ListenAndServeTLS`/`ServeTLS`). Separate PEM client identities
+  are not supported by Schannel or SecureTransport libcurl builds and return an
+  explicit error before connecting.
 - `ServerName`: overrides TLS SNI and hostname verification on client connections.
 - `InsecureSkipVerify`: disables client certificate chain and hostname verification
   when explicitly set to `true` (default `false`).

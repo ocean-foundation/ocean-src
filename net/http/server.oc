@@ -208,6 +208,30 @@ func requestPath(r *Request) string {
     return raw;
 }
 
+// headerHasToken reports whether any value of header key contains token
+// (case-insensitive) in a comma-separated token list.
+func headerHasToken(h Header, key string, tok string) bool {
+    want := lower(tok);
+    for (_, val := range h.Values(key)) {
+        pos := 0;
+        for (pos <= len(val)) {
+            comma := index(val[pos:], ",");
+            part := comma >= 0 ? val[pos:pos + comma] : val[pos:];
+            if (lower(trim(part)) == want) return true;
+            if (comma < 0) break;
+            pos += comma + 1;
+        }
+    }
+    return false;
+}
+
+func appendUnique(list *[]string, item string) {
+    for (_, existing := range *list) {
+        if (existing == item) return;
+    }
+    (*list).append(item);
+}
+
 // Handler returns the handler to use for the given request, along with the
 // pattern that matched (or "" if no route matched).
 func (m *ServeMux) Handler(r *Request) (Handler, string) {
@@ -216,23 +240,28 @@ func (m *ServeMux) Handler(r *Request) (Handler, string) {
     m.lock.lock();
     bestIdx := -1;
     bestLen := -1;
-    bestMethodMatch := false;
+    bestRank := -1;
     allowed := []string{};
     for (i := 0; i < len(m.entries); i++) {
         e := m.entries[i];
         if (!pathMatches(e.pattern, path)) continue;
-        if (e.method != "" && e.method != method && !(e.method == MethodGet && method == MethodHead)) {
-            seen := false;
-            for (_, a := range allowed) { if (a == e.method) { seen = true; break; } }
-            if (!seen) allowed.append(e.method);
-            continue;
+        rank := 0;
+        if (e.method != "") {
+            if (e.method == method) {
+                rank = 2;
+            } else if (e.method == MethodGet && method == MethodHead) {
+                rank = 1;
+            } else {
+                appendUnique(&allowed, e.method);
+                if (e.method == MethodGet) appendUnique(&allowed, MethodHead);
+                continue;
+            }
         }
-        exactMethod := e.method != "";
         patLen := len(e.pattern);
-        if (bestIdx < 0 || patLen > bestLen || (patLen == bestLen && exactMethod && !bestMethodMatch)) {
+        if (bestIdx < 0 || patLen > bestLen || (patLen == bestLen && rank > bestRank)) {
             bestIdx = i;
             bestLen = patLen;
-            bestMethodMatch = exactMethod;
+            bestRank = rank;
         }
     }
     if (bestIdx >= 0) {
@@ -350,6 +379,8 @@ func (w *bufferedResponseWriter) Header() *Header { return &w.header; }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
     if (w.wroteHeader) return;
+    // Informational 1xx statuses (other than 101) do not commit the final response.
+    if (statusCode >= 100 && statusCode < 200 && statusCode != StatusSwitchingProtocols) return;
     if (statusCode < 100 || statusCode > 999) statusCode = StatusInternalServerError;
     w.statusCode = statusCode;
     w.wroteHeader = true;
@@ -372,14 +403,24 @@ func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
     if (reason == "") reason = "Status";
     wire := "HTTP/1.1 " + io.Sprint(code) + " " + reason + "\r\n";
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
+    forbidContentLength := code == StatusNoContent || (code >= 100 && code < 200);
+    sendingBody := !noBody && !w.isHead;
     bodyLen := noBody ? 0 : len(w.body);
     hasContentLength := false;
     hasConnection := false;
     for (key, values := range w.header.values) {
         if (!token(key)) continue;
-        if (key == "content-length") hasContentLength = true;
-        if (key == "connection") hasConnection = true;
         if (key == "transfer-encoding") continue;
+        if (key == "content-length") {
+            // Never emit Content-Length on 1xx/204, and always use the actual
+            // buffered body length when sending a body.
+            if (forbidContentLength || sendingBody) continue;
+            hasContentLength = true;
+        }
+        if (key == "connection") {
+            if (!keepAlive) continue;
+            hasConnection = true;
+        }
         for (_, value := range values) {
             if (!safeValue(value)) continue;
             wire += key + ": " + value + "\r\n";
@@ -392,7 +433,7 @@ func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
         wire += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     }
     wire += "\r\n";
-    if (!noBody && !w.isHead && len(w.body) > 0) {
+    if (sendingBody && len(w.body) > 0) {
         wire += w.body -> string;
     }
     return wire;
@@ -480,6 +521,11 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     }
     if (h.Get("Transfer-Encoding") != "" && h.Get("Content-Length") != "")
         return Result<Request>.error("http: conflicting transfer encoding and length");
+    hosts := h.Values("host");
+    if (proto == "HTTP/1.1" && len(hosts) != 1)
+        return Result<Request>.error("http: HTTP/1.1 requires exactly one Host header");
+    if (proto == "HTTP/1.0" && len(hosts) > 1)
+        return Result<Request>.error("http: duplicate Host header");
     req: Request;
     req.Method = method;
     req.URL = rawTarget;

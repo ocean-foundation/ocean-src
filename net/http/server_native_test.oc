@@ -90,7 +90,50 @@ func TestServeMuxRouting(t *testing.T) {
     req405: Request; req405.Method = MethodDelete; req405.Path = "/only";
     rw405: bufferedResponseWriter;
     strict.ServeHTTP(&rw405, &req405);
-    if (rw405.statusCode != StatusMethodNotAllowed || rw405.header.Get("Allow") != "GET") t.Fatal("expected 405 with Allow header");
+    if (rw405.statusCode != StatusMethodNotAllowed || rw405.header.Get("Allow") != "GET, HEAD") t.Fatal("expected 405 with Allow: GET, HEAD");
+
+    // Explicit HEAD route takes precedence over GET fallback even when registered second
+    strict.HandleFunc("HEAD /only", func(w ResponseWriter, r *Request) {
+        w.Header().Set("X-Head", "explicit");
+        w.WriteHeader(StatusNoContent);
+    });
+    reqHead: Request; reqHead.Method = MethodHead; reqHead.Path = "/only";
+    rwHead: bufferedResponseWriter;
+    strict.ServeHTTP(&rwHead, &reqHead);
+    if (rwHead.statusCode != StatusNoContent || rwHead.header.Get("X-Head") != "explicit") t.Fatal("explicit HEAD route did not beat GET");
+}
+
+@test
+func TestResponseWriterSerialization(t *testing.T) {
+    // 1xx informational status must not commit the final response
+    rw: bufferedResponseWriter;
+    rw.WriteHeader(StatusContinue);
+    rw.WriteHeader(StatusOK);
+    rw.Write("ok");
+    wire := rw.serialize(true);
+    if (index(wire, "HTTP/1.1 200 OK\r\n") != 0 || index(wire, "Content-Length: 2\r\n") < 0 || index(wire, "\r\n\r\nok") < 0)
+        t.Fatal("1xx WriteHeader corrupted final response");
+
+    // Handler-supplied wrong Content-Length is replaced with actual body length
+    rw2: bufferedResponseWriter;
+    rw2.Header().Set("Content-Length", "1");
+    rw2.Write("hello");
+    wire2 := rw2.serialize(false);
+    if (index(wire2, "Content-Length: 5\r\n") < 0 || index(wire2, "content-length: 1\r\n") >= 0)
+        t.Fatal("wrong handler Content-Length was not replaced");
+
+    // 204 No Content must not emit Content-Length
+    rw3: bufferedResponseWriter;
+    rw3.Header().Set("Content-Length", "10");
+    rw3.WriteHeader(StatusNoContent);
+    wire3 := rw3.serialize(false);
+    if (index(lower(wire3), "content-length:") >= 0) t.Fatal("204 emitted Content-Length");
+
+    // Connection token list parsing
+    h: Header;
+    h.Add("Connection", "keep-alive, close");
+    if (!headerHasToken(h, "connection", "close") || !headerHasToken(h, "connection", "keep-alive"))
+        t.Fatal("headerHasToken failed on comma-separated list");
 }
 
 @test
@@ -115,6 +158,7 @@ func TestRequestFramingAndParsing(t *testing.T) {
     if (!requestComplete(postFull, 65536, 3).hasError()) t.Fatal("maxBodyBytes not enforced");
     if (!requestComplete(getReq, 10, 16777216).hasError()) t.Fatal("maxHeaderBytes not enforced");
     if (!parseRequest("BAD\r\n\r\n", 65536, 16777216).hasError()) t.Fatal("malformed request accepted");
+    if (!parseRequest("GET / HTTP/1.1\r\n\r\n", 65536, 16777216).hasError()) t.Fatal("HTTP/1.1 missing Host accepted");
 }
 
 @test
@@ -153,6 +197,7 @@ func TestHTTPServerEndToEnd(t *testing.T) {
         w.WriteHeader(StatusNoContent);
     });
     mux.HandleFunc("GET /panic", func(w ResponseWriter, r *Request) {
+        w.Write("partial-before-panic");
         panic "handler boom";
     });
 
@@ -169,6 +214,15 @@ func TestHTTPServerEndToEnd(t *testing.T) {
         r := srvp.Serve();
         if (r.hasError()) *serveErrp = r.error();
     });
+    stopped := false;
+    stoppedp := &stopped;
+    defer func() {
+        if (!(*stoppedp)) {
+            *stoppedp = true;
+            srvp.Close();
+            threads.Await(worker);
+        }
+    }();
 
     base := "http://" + addr;
     client: Client;
@@ -199,11 +253,12 @@ func TestHTTPServerEndToEnd(t *testing.T) {
 
     // 405 Method Not Allowed
     r6 := client.Post(base + "/hello", "text/plain", "x").unwrap();
-    if (r6.StatusCode != StatusMethodNotAllowed || r6.Header.Get("Allow") != "GET") t.Fatal("405 failed");
+    if (r6.StatusCode != StatusMethodNotAllowed || r6.Header.Get("Allow") != "GET, HEAD") t.Fatal("405 failed");
 
-    // Panic recovery returns 500 and keeps server alive
+    // Panic recovery after partial write resets response to 500 and keeps server alive
     r7 := client.Get(base + "/panic").unwrap();
-    if (r7.StatusCode != StatusInternalServerError) t.Fatal("panic recovery did not return 500");
+    if (r7.StatusCode != StatusInternalServerError || index(r7.Body, "partial-before-panic") >= 0)
+        t.Fatal("panic recovery did not reset partial response to 500");
     r8 := client.Get(base + "/hello").unwrap();
     if (r8.StatusCode != StatusOK || r8.Body != "hello world") t.Fatal("server did not survive handler panic");
 
@@ -227,6 +282,7 @@ func TestHTTPServerEndToEnd(t *testing.T) {
     // Graceful shutdown
     shut := srv.Shutdown(2 * time.Second);
     if (shut.hasError()) t.Fatal(shut.error());
+    stopped = true;
     threads.Await(worker);
     if (serveErr != ErrServerClosed) t.Fatalf("expected ErrServerClosed, got {}", serveErr);
 }
@@ -297,13 +353,17 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
     // 1. Verified HTTPS GET with RootCAFile
     c1: Client; c1.Timeout = 5 * time.Second;
     c1.TLSClientConfig.RootCAFile = caPem;
-    r1 := c1.Get("https://localhost:" + port + "/tls").unwrap();
+    res1 := c1.Get("https://localhost:" + port + "/tls");
+    if (res1.hasError()) t.Fatalf("step 1 verified HTTPS GET failed: {}", res1.error());
+    r1 := res1.unwrap();
     if (r1.StatusCode != StatusOK || r1.Body != "secure-ok" || r1.Header.Get("X-TLS-SNI") != "localhost")
-        t.Fatal("verified HTTPS GET failed");
+        t.Fatal("verified HTTPS GET mismatch");
 
     // 2. Verified HTTPS POST with binary body
-    r2 := c1.Post("https://localhost:" + port + "/tls-echo", "application/octet-stream", "tls\0data").unwrap();
-    if (r2.StatusCode != StatusOK || r2.Body != "tls\0data") t.Fatal("verified HTTPS POST failed");
+    res2 := c1.Post("https://localhost:" + port + "/tls-echo", "application/octet-stream", "tls\0data");
+    if (res2.hasError()) t.Fatalf("step 2 verified HTTPS POST failed: {}", res2.error());
+    r2 := res2.unwrap();
+    if (r2.StatusCode != StatusOK || r2.Body != "tls\0data") t.Fatal("verified HTTPS POST mismatch");
 
     // 3. Untrusted server rejected by default
     c2: Client; c2.Timeout = 5 * time.Second;
@@ -312,31 +372,39 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
     // 4. InsecureSkipVerify accepts self-signed server
     c3: Client; c3.Timeout = 5 * time.Second;
     c3.TLSClientConfig.InsecureSkipVerify = true;
-    r3 := c3.Get("https://127.0.0.1:" + port + "/tls").unwrap();
-    if (r3.StatusCode != StatusOK || r3.Body != "secure-ok") t.Fatal("InsecureSkipVerify failed");
+    res3 := c3.Get("https://127.0.0.1:" + port + "/tls");
+    if (res3.hasError()) t.Fatalf("step 4 InsecureSkipVerify failed: {}", res3.error());
+    r3 := res3.unwrap();
+    if (r3.StatusCode != StatusOK || r3.Body != "secure-ok") t.Fatal("InsecureSkipVerify mismatch");
 
     // 5. ServerName SNI override when connecting to IP address
     c4: Client; c4.Timeout = 5 * time.Second;
     c4.TLSClientConfig.RootCAFile = caPem;
     c4.TLSClientConfig.ServerName = "localhost";
-    r4 := c4.Get("https://127.0.0.1:" + port + "/tls").unwrap();
-    if (r4.StatusCode != StatusOK || r4.Header.Get("X-TLS-SNI") != "localhost") t.Fatal("ServerName SNI override failed");
+    res4 := c4.Get("https://127.0.0.1:" + port + "/tls");
+    if (res4.hasError()) t.Fatalf("step 5 ServerName SNI override failed: {}", res4.error());
+    r4 := res4.unwrap();
+    if (r4.StatusCode != StatusOK || r4.Header.Get("X-TLS-SNI") != "localhost") t.Fatal("ServerName SNI override mismatch");
 
     // 6. Explicit TLS 1.2 version pinning
     c5: Client; c5.Timeout = 5 * time.Second;
     c5.TLSClientConfig.RootCAFile = caPem;
     c5.TLSClientConfig.MinVersion = VersionTLS12;
     c5.TLSClientConfig.MaxVersion = VersionTLS12;
-    r5 := c5.Get("https://localhost:" + port + "/tls").unwrap();
-    if (r5.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS12 -> int)) t.Fatal("TLS 1.2 version pin failed");
+    res5 := c5.Get("https://localhost:" + port + "/tls");
+    if (res5.hasError()) t.Fatalf("step 6 TLS 1.2 pin failed: {}", res5.error());
+    r5 := res5.unwrap();
+    if (r5.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS12 -> int)) t.Fatal("TLS 1.2 version pin mismatch");
 
     // 7. Explicit TLS 1.3 version pinning
     c6: Client; c6.Timeout = 5 * time.Second;
     c6.TLSClientConfig.RootCAFile = caPem;
     c6.TLSClientConfig.MinVersion = VersionTLS13;
     c6.TLSClientConfig.MaxVersion = VersionTLS13;
-    r6 := c6.Get("https://localhost:" + port + "/tls").unwrap();
-    if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin failed");
+    res6 := c6.Get("https://localhost:" + port + "/tls");
+    if (res6.hasError()) t.Fatalf("step 7 TLS 1.3 pin failed: {}", res6.error());
+    r6 := res6.unwrap();
+    if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin mismatch");
 }
 
 @test
