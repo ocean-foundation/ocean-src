@@ -519,8 +519,8 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
                         } else {
                             expectedLen = hdrEnd + 4;
                         }
-                        // Only send 100 Continue after header and body-limit validation succeeds.
-                        if (lower(hreq.Header.Get("Expect")) == "100-continue") {
+                        // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
+                        if (hreq.Proto == "HTTP/1.1" && lower(hreq.Header.Get("Expect")) == "100-continue") {
                             contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
                             if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return;
                         }
@@ -635,6 +635,11 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     }
 
     st.mutex.Lock();
+    if (st.serving) {
+        st.mutex.Unlock();
+        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+        return Result<bool>.error("http: server already serving");
+    }
     if (st.shuttingDown || st.closed || st.fd < 0) {
         st.mutex.Unlock();
         if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();

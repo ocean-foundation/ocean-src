@@ -138,7 +138,17 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     if (cfg.CertFile != "" && cfg.KeyFile != "") {
         info := extern.curl_version_info(0);
         if ((info -> int) != 0 && (info.sslVersion -> int) != 0) {
-            backend := lower(cStringToOcean(info.sslVersion));
+            raw := lower(cStringToOcean(info.sslVersion));
+            // MultiSSL builds list inactive backends in parentheses, e.g.
+            // "OpenSSL/3.4.0 (Schannel)". Only inspect the active backend.
+            activeBytes := []i8{};
+            depth := 0;
+            for (_, c := range raw) {
+                if (c == '(') { depth++; continue; }
+                if (c == ')') { if (depth > 0) depth--; continue; }
+                if (depth == 0) activeBytes.append(c);
+            }
+            backend := activeBytes -> string;
             if (index(backend, "schannel") >= 0 || index(backend, "securetransport") >= 0)
                 return Result<Response>.error("http: separate PEM client certificate/key requires an OpenSSL-compatible libcurl TLS backend");
         }
