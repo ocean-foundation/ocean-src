@@ -754,12 +754,18 @@ func serverClose(s *Server) Result<bool> {
     st.closed = true;
     st.shuttingDown = true;
     lfd: i64 = -1;
-    if (!st.serving) {
+    if (!st.serving && st.fd >= 0) {
         lfd = st.fd;
         st.fd = -1;
+        st.listenerClosing = true;
     }
     st.mutex.Unlock();
-    if (lfd >= 0) sockClose(lfd);
+    if (lfd >= 0) {
+        sockClose(lfd);
+        st.mutex.Lock();
+        st.listenerClosing = false;
+        st.mutex.Unlock();
+    }
     for (st.hasOpenListener()) {
         time.Sleep(2 * time.Millisecond);
     }
@@ -771,12 +777,18 @@ func serverShutdown(s *Server, timeout int) Result<bool> {
     st.mutex.Lock();
     st.shuttingDown = true;
     lfd: i64 = -1;
-    if (!st.serving) {
+    if (!st.serving && st.fd >= 0) {
         lfd = st.fd;
         st.fd = -1;
+        st.listenerClosing = true;
     }
     st.mutex.Unlock();
-    if (lfd >= 0) sockClose(lfd);
+    if (lfd >= 0) {
+        sockClose(lfd);
+        st.mutex.Lock();
+        st.listenerClosing = false;
+        st.mutex.Unlock();
+    }
     deadline := deadlineFor(timeout);
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
