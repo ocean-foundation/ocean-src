@@ -147,18 +147,21 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
                 ? (mustBeDir ? (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch) : (fsONoFollow | fsOCloexec | fsONonBlock))
                 : (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
             fd := native.openat(curDir, segC.data, flags);
-            if (fd < 0 && isLast && !mustBeDir && native.Errno() == fsEacces) {
-                // Execute-only (search-only) directory without trailing slash:
-                // open with O_DIRECTORY | O_PATH/O_SEARCH so fstat can trigger the
-                // trailing-slash redirect without requiring directory read permission.
-                fd = native.openat(curDir, segC.data, fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+            err := 0;
+            if (fd < 0) {
+                err = native.Errno();
+                if (isLast && !mustBeDir && err == fsEacces) {
+                    // Execute-only (search-only) directory without trailing slash:
+                    // open with O_DIRECTORY | O_PATH/O_SEARCH so fstat can trigger the
+                    // trailing-slash redirect without requiring directory read permission.
+                    fd = native.openat(curDir, segC.data, fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+                }
             }
             if (fd >= 0) {
                 if (isLast) return fd, 0;
                 (*sp).append(fd);
                 continue;
             }
-            err := native.Errno();
             if (err == fsEloop || ((!isLast || mustBeDir) && err == fsEnotdir)) {
                 linkBuf := native.Zeroed(4096);
                 n := extern.readlinkat(curDir, segC.data, linkBuf.data, 4095);
@@ -360,7 +363,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         rootInfo: native.ByHandleFileInformation;
         rootInfoOk := extern.GetFileInformationByHandle(rootH, &rootInfo) != 0;
         native.CloseHandle(rootH);
-        if (rootFinalRes.hasError() || !rootInfoOk) { NotFound(w, r); return; }
+        if (rootFinalRes.hasError() || !rootInfoOk || (rootInfo.Attributes & 0x10) == 0) { NotFound(w, r); return; }
         rootFinal := rootFinalRes.unwrap();
 
         full := windowsJoinRootRel(rootForRes, rel);
