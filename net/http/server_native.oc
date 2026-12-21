@@ -10,6 +10,8 @@ struct muxLock { m sync.Mutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
 
+func nowUnixSeconds() int { return time.Now() / time.Second; }
+
 @target(linux, macos) {
     struct pollFd { fd i32; events i16; revents i16; }
     pollIn: const i16 = 1;
@@ -752,6 +754,7 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
 
         rw: bufferedResponseWriter;
         rw.isHead = req.Method == MethodHead;
+        rw.isHTTP10 = req.Proto == "HTTP/1.0";
         rw.streamKeepAlive = keepAlive;
         writeTimeout := cfg.writeTimeout;
         tlsLocal := tls;
@@ -770,6 +773,7 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
             keepAlive = false;
         }
         if (rw.streamed) {
+            if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
             if (!ok || !rw.finishStream()) return;
         } else {
             respWire := rw.serialize(keepAlive);

@@ -103,21 +103,28 @@ func StripPrefix(prefix string, h Handler) Handler {
         }
         stripped := p[len(pfx):];
         if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
+        rawQuery := r.RawQuery;
+        if (rawQuery == "") {
+            q := index(r.URL, "?");
+            if (q >= 0) rawQuery = r.URL[q + 1:];
+        }
         r2 := *r;
+        if (r2.origPath == "") r2.origPath = p;
         r2.Path = stripped;
-        r2.URL = r.RawQuery != "" ? stripped + "?" + r.RawQuery : stripped;
+        r2.RawQuery = rawQuery;
+        r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
         next.ServeHTTP(w, &r2);
     };
     return fn -> HandlerFunc;
 }
 
 // MaxBytesHandler returns a Handler that rejects requests whose body exceeds
-// maxBytes with 413 Payload Too Large before invoking h.
+// maxBytes with 413 Payload Too Large before invoking h. Negative values disable the limit.
 func MaxBytesHandler(h Handler, maxBytes int) Handler {
     limit := maxBytes;
     next := h;
     fn := func(w ResponseWriter, r *Request) {
-        if (limit > 0 && len(r.Body) > limit) {
+        if (limit >= 0 && len(r.Body) > limit) {
             Error(w, "413 payload too large", StatusRequestEntityTooLarge);
             return;
         }
@@ -180,6 +187,23 @@ func parseSingleByteRange(header string, total int) Optional<byteRange> {
     return .value(byteRange{start: start, end: end});
 }
 
+func weakETagMatches(ifNoneMatch string, etag string) bool {
+    raw := trim(ifNoneMatch);
+    if (raw == "") return false;
+    if (raw == "*") return true;
+    pos := 0;
+    for (pos <= len(raw)) {
+        comma := index(raw[pos:], ",");
+        part := trim(comma >= 0 ? raw[pos:pos + comma] : raw[pos:]);
+        if (part == "*") return true;
+        if (len(part) >= 2 && (part[:2] == "W/" || part[:2] == "w/")) part = trim(part[2:]);
+        if (part == etag) return true;
+        if (comma < 0) break;
+        pos += comma + 1;
+    }
+    return false;
+}
+
 // ServeContent writes static bytes with MIME type, ETag/If-None-Match (304),
 // and single byte-range (206 Partial Content) support.
 func ServeContent(w ResponseWriter, r *Request, name string, data string) {
@@ -197,13 +221,14 @@ func ServeContent(w ResponseWriter, r *Request, name string, data string) {
     etag := "\"" + fnv1aHex(data) + "\"";
     w.Header().Set("ETag", etag);
     w.Header().Set("Accept-Ranges", "bytes");
-    ifNoneMatch := trim(r.Header.Get("If-None-Match"));
-    if (ifNoneMatch == etag || ifNoneMatch == "*") {
-        w.WriteHeader(StatusNotModified);
-        return;
+    for (_, inm := range r.Header.Values("If-None-Match")) {
+        if (weakETagMatches(inm, etag)) {
+            w.WriteHeader(StatusNotModified);
+            return;
+        }
     }
     rangeHdr := r.Header.Get("Range");
-    if (rangeHdr != "") {
+    if (r.Method == MethodGet && rangeHdr != "") {
         rng := parseSingleByteRange(rangeHdr, len(data));
         if (!rng.hasValue()) {
             w.Header().Set("Content-Range", "bytes */" + io.Sprint(len(data)));
@@ -215,7 +240,7 @@ func ServeContent(w ResponseWriter, r *Request, name string, data string) {
         w.Header().Set("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)));
         w.Header().Set("Content-Length", io.Sprint(len(slice)));
         w.WriteHeader(StatusPartialContent);
-        if (r.Method != MethodHead) w.Write(slice);
+        w.Write(slice);
         return;
     }
     w.Header().Set("Content-Length", io.Sprint(len(data)));

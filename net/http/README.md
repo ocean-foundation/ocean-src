@@ -95,7 +95,8 @@ The server API follows Go's `net/http` design:
   - `Close()` stops accepting, releases the listener before returning, and signals
     active connections to stop.
   - `Shutdown(timeout int)` stops accepting, releases the listener, and waits up to
-    `timeout` nanoseconds for active requests to finish. Closed servers return `ErrServerClosed`.
+    `timeout` nanoseconds for active requests to finish (nonpositive `timeout <= 0`
+    waits indefinitely). Closed servers return `ErrServerClosed`.
 - Incoming server `Request` values populate `Method`, `URL`, `Path`, `RawQuery`,
   `Proto`, `Host`, `Header`, `Body`, `RemoteAddr`, `Cancel`, and (on HTTPS)
   `TLS Optional<ConnectionState>`.

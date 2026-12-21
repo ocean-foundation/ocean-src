@@ -25,8 +25,8 @@ tlsExtNameTypeHostName: const i32 = 0;
 tls12ProtoVersion: const int = 0x0303;
 tls13ProtoVersion: const int = 0x0304;
 
-@target(!windows) { type cLong = int; }
-@target(windows) { type cLong = i32; }
+@target(!windows) { type cLong = int; type cULong = uint; }
+@target(windows) { type cLong = i32; type cULong = u32; }
 
 struct opensslAPI {
     loaded bool;
@@ -65,6 +65,8 @@ struct opensslAPI {
     pemReadBioPrivateKey extern func(*void, *void, *void, *void) *void;
     evpPkeyFree extern func(*void) void;
     x509StoreAddCert extern func(*void, *void) i32;
+    errPeekLastError extern func() cULong;
+    errClearError extern func() void;
 }
 
 sslInitMutex: sync.Mutex;
@@ -147,16 +149,33 @@ func cryptoLibCandidates() []string {
     }
 }
 
-func lookupCryptoSym(sslHandle *void, name string) *void {
-    p := lookupSym(sslHandle, name);
-    if ((p -> int) != 0) return p;
+func replaceSSLWithCrypto(name string) string {
+    at := index(name, "libssl");
+    if (at < 0) return "";
+    return name[:at] + "libcrypto" + name[at + 6:];
+}
+
+func openPairedCryptoLib(sslLibName string) *void {
+    if (sslLibName != "") {
+        paired := replaceSSLWithCrypto(sslLibName);
+        if (paired != "") {
+            h := openDynamicLib(paired);
+            if ((h -> int) != 0) return h;
+        }
+    }
     for (_, lib := range cryptoLibCandidates()) {
         h := openDynamicLib(lib);
-        if ((h -> int) == 0) continue;
-        p = lookupSym(h, name);
-        if ((p -> int) != 0) return p;
+        if ((h -> int) != 0) return h;
     }
     return zero(*void);
+}
+
+func lookupCryptoSym(sslHandle *void, cryptoHandle *void, name string) *void {
+    if ((cryptoHandle -> int) != 0) {
+        p := lookupSym(cryptoHandle, name);
+        if ((p -> int) != 0) return p;
+    }
+    return lookupSym(sslHandle, name);
 }
 
 func loadOpenSSL() bool {
@@ -238,20 +257,25 @@ func loadOpenSSL() bool {
         pAlpn := lookupSym(handle, "SSL_get0_alpn_selected");
         if ((pAlpn -> int) != 0) sslProcs.sslGetAlpnSelected = pAlpn -> (extern func(*void, *buffer<const i8>, *u32) void);
 
-        pX509Free := lookupCryptoSym(handle, "X509_free");
+        cryptoHandle := openPairedCryptoLib(name);
+        pX509Free := lookupCryptoSym(handle, cryptoHandle, "X509_free");
         if ((pX509Free -> int) != 0) sslProcs.x509Free = pX509Free -> (extern func(*void) void);
-        pBioNew := lookupCryptoSym(handle, "BIO_new_mem_buf");
+        pBioNew := lookupCryptoSym(handle, cryptoHandle, "BIO_new_mem_buf");
         if ((pBioNew -> int) != 0) sslProcs.bioNewMemBuf = pBioNew -> (extern func(buffer<const i8>, i32) *void);
-        pBioFree := lookupCryptoSym(handle, "BIO_free");
+        pBioFree := lookupCryptoSym(handle, cryptoHandle, "BIO_free");
         if ((pBioFree -> int) != 0) sslProcs.bioFree = pBioFree -> (extern func(*void) i32);
-        pPemX509 := lookupCryptoSym(handle, "PEM_read_bio_X509");
+        pPemX509 := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_X509");
         if ((pPemX509 -> int) != 0) sslProcs.pemReadBioX509 = pPemX509 -> (extern func(*void, *void, *void, *void) *void);
-        pPemKey := lookupCryptoSym(handle, "PEM_read_bio_PrivateKey");
+        pPemKey := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_PrivateKey");
         if ((pPemKey -> int) != 0) sslProcs.pemReadBioPrivateKey = pPemKey -> (extern func(*void, *void, *void, *void) *void);
-        pPkeyFree := lookupCryptoSym(handle, "EVP_PKEY_free");
+        pPkeyFree := lookupCryptoSym(handle, cryptoHandle, "EVP_PKEY_free");
         if ((pPkeyFree -> int) != 0) sslProcs.evpPkeyFree = pPkeyFree -> (extern func(*void) void);
-        pStoreAdd := lookupCryptoSym(handle, "X509_STORE_add_cert");
+        pStoreAdd := lookupCryptoSym(handle, cryptoHandle, "X509_STORE_add_cert");
         if ((pStoreAdd -> int) != 0) sslProcs.x509StoreAddCert = pStoreAdd -> (extern func(*void, *void) i32);
+        pErrPeek := lookupCryptoSym(handle, cryptoHandle, "ERR_peek_last_error");
+        if ((pErrPeek -> int) != 0) sslProcs.errPeekLastError = pErrPeek -> (extern func() cULong);
+        pErrClear := lookupCryptoSym(handle, cryptoHandle, "ERR_clear_error");
+        if ((pErrClear -> int) != 0) sslProcs.errClearError = pErrClear -> (extern func() void);
 
         sslProcs.loaded = true;
         return true;
@@ -278,6 +302,22 @@ func tlsVersionFromWire(code i32) TLSVersion {
     return TLSVersion.Default;
 }
 
+func clearSSLErrors() {
+    if ((sslProcs.errClearError -> int) != 0) sslProcs.errClearError();
+}
+
+// isPEMCleanEOF checks whether the last OpenSSL error is PEM_R_NO_START_LINE (reason 108)
+// or no error, clearing the thread-local error queue afterward.
+func isPEMCleanEOF() bool {
+    clean := true;
+    if ((sslProcs.errPeekLastError -> int) != 0) {
+        err := sslProcs.errPeekLastError() -> uint;
+        if (err != 0 && (err & 0xfff) != 108) clean = false;
+    }
+    clearSSLErrors();
+    return clean;
+}
+
 func loadCertChainPEM(ctx *void, pem string) bool {
     if ((sslProcs.bioNewMemBuf -> int) == 0 || (sslProcs.bioFree -> int) == 0 ||
         (sslProcs.pemReadBioX509 -> int) == 0 || (sslProcs.ctxUseCert -> int) == 0 ||
@@ -286,20 +326,24 @@ func loadCertChainPEM(ctx *void, pem string) bool {
     bio := sslProcs.bioNewMemBuf(bytes.data, len(bytes) -> i32);
     if ((bio -> int) == 0) return false;
     defer func() { sslProcs.bioFree(bio); }();
+    clearSSLErrors();
     leaf := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
-    if ((leaf -> int) == 0) return false;
+    if ((leaf -> int) == 0) { clearSSLErrors(); return false; }
     ok := sslProcs.ctxUseCert(ctx, leaf) == 1;
     sslProcs.x509Free(leaf);
-    if (!ok) return false;
+    if (!ok) { clearSSLErrors(); return false; }
     for (;;) {
+        clearSSLErrors();
         ca := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
-        if ((ca -> int) == 0) break;
+        if ((ca -> int) == 0) {
+            return isPEMCleanEOF();
+        }
         if (!sslCtxCtrl(ctx, sslCtrlExtraChainCert, 0, ca)) {
             sslProcs.x509Free(ca);
+            clearSSLErrors();
             return false;
         }
     }
-    return true;
 }
 
 func loadPrivateKeyPEM(ctx *void, pem string) bool {
@@ -310,10 +354,12 @@ func loadPrivateKeyPEM(ctx *void, pem string) bool {
     bio := sslProcs.bioNewMemBuf(bytes.data, len(bytes) -> i32);
     if ((bio -> int) == 0) return false;
     defer func() { sslProcs.bioFree(bio); }();
+    clearSSLErrors();
     pkey := sslProcs.pemReadBioPrivateKey(bio, zero(*void), zero(*void), zero(*void));
-    if ((pkey -> int) == 0) return false;
+    if ((pkey -> int) == 0) { clearSSLErrors(); return false; }
     ok := sslProcs.ctxUsePrivateKey(ctx, pkey) == 1;
     sslProcs.evpPkeyFree(pkey);
+    clearSSLErrors();
     return ok;
 }
 
@@ -329,10 +375,15 @@ func loadClientCAPEM(ctx *void, pem string) bool {
     defer func() { sslProcs.bioFree(bio); }();
     added := 0;
     for (;;) {
+        clearSSLErrors();
         cert := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
-        if ((cert -> int) == 0) break;
-        sslProcs.x509StoreAddCert(store, cert);
+        if ((cert -> int) == 0) {
+            if (!isPEMCleanEOF()) return false;
+            break;
+        }
+        addOk := sslProcs.x509StoreAddCert(store, cert) == 1;
         sslProcs.x509Free(cert);
+        if (!addOk) { clearSSLErrors(); return false; }
         added++;
     }
     return added > 0;

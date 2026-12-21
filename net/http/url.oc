@@ -161,28 +161,149 @@ func Base64Decode(s string) Result<string> {
     return Result<string>.value(out -> string);
 }
 
-// resolveRedirectURL resolves a Location header value against baseURL.
+// isValidIPv6 reports whether host is a syntactically valid IPv6 literal.
+func isValidIPv6(host string) bool {
+    if (host == "") return false;
+    if (host == "::") return true;
+    dbl := index(host, "::");
+    if (dbl >= 0 && index(host[dbl + 2:], "::") >= 0) return false;
+    leftStr := dbl >= 0 ? host[:dbl] : host;
+    rightStr := dbl >= 0 ? host[dbl + 2:] : "";
+    leftCount := 0;
+    rightCount := 0;
+    if (leftStr != "") {
+        pos := 0;
+        for (pos <= len(leftStr)) {
+            colon := index(leftStr[pos:], ":");
+            seg := colon >= 0 ? leftStr[pos:pos + colon] : leftStr[pos:];
+            if (len(seg) == 0 || len(seg) > 4) return false;
+            for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+            leftCount++;
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    if (rightStr != "") {
+        pos := 0;
+        for (pos <= len(rightStr)) {
+            colon := index(rightStr[pos:], ":");
+            seg := colon >= 0 ? rightStr[pos:pos + colon] : rightStr[pos:];
+            if (len(seg) == 0 || len(seg) > 4) return false;
+            for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+            rightCount++;
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    total := leftCount + rightCount;
+    if (dbl < 0) return total == 8;
+    return total <= 7;
+}
+
+// removeDotSegments normalizes "." and ".." segments per RFC 3986 §5.2.4
+// without decoding percent-encoded characters.
+func removeDotSegments(p string) string {
+    if (p == "") return "/";
+    segs := []string{};
+    trailingSlash := len(p) > 0 && p[len(p) - 1] == '/';
+    pos := 0;
+    for (pos < len(p)) {
+        for (pos < len(p) && p[pos] == '/') pos++;
+        if (pos >= len(p)) break;
+        slash := index(p[pos:], "/");
+        seg := slash >= 0 ? p[pos:pos + slash] : p[pos:];
+        pos = slash >= 0 ? pos + slash + 1 : len(p);
+        if (seg == ".") {
+            if (pos >= len(p)) trailingSlash = true;
+            continue;
+        }
+        if (seg == "..") {
+            if (len(segs) > 0) segs.pop();
+            if (pos >= len(p)) trailingSlash = true;
+            continue;
+        }
+        segs.append(seg);
+    }
+    if (len(segs) == 0) return "/";
+    out := "";
+    for (_, s := range segs) out += "/" + s;
+    if (trailingSlash) out += "/";
+    return out;
+}
+
+func uriSchemePrefix(raw string) string {
+    if (len(raw) == 0) return "";
+    c0 := raw[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))) return "";
+    for (i := 1; i < len(raw); i++) {
+        c := raw[i];
+        if (c == ':') return lower(raw[:i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+            return "";
+    }
+    return "";
+}
+
+// resolveRedirectURL resolves a Location header value against baseURL per RFC 3986.
 func resolveRedirectURL(baseURL string, location string) Result<string> {
     if (location == "") return Result<string>.error("http: empty redirect location");
-    if ((len(location) >= 7 && location[:7] == "http://") || (len(location) >= 8 && location[:8] == "https://")) {
-        return Result<string>.value(location);
+    locScheme := uriSchemePrefix(location);
+    if (locScheme != "") {
+        if (locScheme != "http" && locScheme != "https")
+            return Result<string>.error("http: unsupported redirect scheme");
+        if (len(location) < len(locScheme) + 3 || location[len(locScheme):len(locScheme) + 3] != "://")
+            return Result<string>.error("http: invalid redirect URL");
+        normalized := locScheme + location[len(locScheme):];
+        parsedLoc := parseURL(normalized);
+        if (parsedLoc.hasError()) return Result<string>.error(parsedLoc.error());
+        lt := parsedLoc.unwrap();
+        q := index(lt.path, "?");
+        p := q >= 0 ? removeDotSegments(lt.path[:q]) + lt.path[q:] : removeDotSegments(lt.path);
+        return Result<string>.value(lt.scheme + "://" + lt.authority + p);
     }
     parsed := parseURL(baseURL);
     if (parsed.hasError()) return Result<string>.error(parsed.error());
     t := parsed.unwrap();
     scheme := t.scheme;
     if (len(location) >= 2 && location[:2] == "//") {
-        return Result<string>.value(scheme + ":" + location);
+        normalized := scheme + ":" + location;
+        parsedLoc := parseURL(normalized);
+        if (parsedLoc.hasError()) return Result<string>.error(parsedLoc.error());
+        lt := parsedLoc.unwrap();
+        q := index(lt.path, "?");
+        p := q >= 0 ? removeDotSegments(lt.path[:q]) + lt.path[q:] : removeDotSegments(lt.path);
+        return Result<string>.value(lt.scheme + "://" + lt.authority + p);
     }
-    if (location[0] == '/') {
-        return Result<string>.value(scheme + "://" + t.authority + location);
+    // Strip fragment from location before resolving.
+    loc := location;
+    frag := index(loc, "#");
+    if (frag >= 0) loc = loc[:frag];
+    if (loc == "") {
+        // Fragment-only reference keeps base path and base query intact.
+        return Result<string>.value(scheme + "://" + t.authority + t.path);
     }
-    // Relative path: resolve against directory of base path.
     basePath := t.path;
-    q := index(basePath, "?");
-    if (q >= 0) basePath = basePath[:q];
-    lastSlash := -1;
-    for (i := 0; i < len(basePath); i++) { if (basePath[i] == '/') lastSlash = i; }
-    dir := lastSlash >= 0 ? basePath[:lastSlash + 1] : "/";
-    return Result<string>.value(scheme + "://" + t.authority + dir + location);
+    bq := index(basePath, "?");
+    if (bq >= 0) basePath = basePath[:bq];
+    if (loc[0] == '?') {
+        // Query-only reference keeps base path and replaces query.
+        return Result<string>.value(scheme + "://" + t.authority + removeDotSegments(basePath) + loc);
+    }
+    locPath := loc;
+    locQuery := "";
+    lq := index(loc, "?");
+    if (lq >= 0) {
+        locPath = loc[:lq];
+        locQuery = loc[lq:];
+    }
+    merged := "";
+    if (locPath[0] == '/') {
+        merged = removeDotSegments(locPath);
+    } else {
+        lastSlash := -1;
+        for (i := 0; i < len(basePath); i++) { if (basePath[i] == '/') lastSlash = i; }
+        dir := lastSlash >= 0 ? basePath[:lastSlash + 1] : "/";
+        merged = removeDotSegments(dir + locPath);
+    }
+    return Result<string>.value(scheme + "://" + t.authority + merged + locQuery);
 }

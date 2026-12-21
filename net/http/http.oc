@@ -116,6 +116,7 @@ struct Request {
     RawQuery string;
     TLS Optional<ConnectionState>;
     @private pathValues map[string]string;
+    @private origPath string;
 }
 
 // PathValue returns the value for a named wildcard segment matched by ServeMux.
@@ -145,10 +146,12 @@ func (r Request) QueryValue(key string) Optional<string> {
 
 // FormValue returns the first value for key from URL-encoded form body or query parameters.
 func (r Request) FormValue(key string) Optional<string> {
-    ct := lower(r.Header.Get("Content-Type"));
-    if (index(ct, "application/x-www-form-urlencoded") >= 0 && r.Body != "") {
+    ct := r.Header.Get("Content-Type");
+    semi := index(ct, ";");
+    mediaType := lower(trim(semi >= 0 ? ct[:semi] : ct));
+    if (mediaType == "application/x-www-form-urlencoded" && r.Body != "") {
         vals, ok := QueryParse(r.Body)[key];
-        if (ok && len(vals) > 0) return Optional<string>.value(vals[0]);
+        if (ok && len(vals) > 0) return .value(vals[0]);
     }
     return r.QueryValue(key);
 }
@@ -271,11 +274,7 @@ func parseURL(url string) Result<target> {
         if (closeBracket <= 1) return Result<target>.error("http: invalid IPv6 host");
         host = authority[1:closeBracket];
         isIPv6 = true;
-        if (index(host, ":") < 0) return Result<target>.error("http: invalid IPv6 host");
-        for (_, c := range host) {
-            if (!((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9') || c == ':' || c == '.'))
-                return Result<target>.error("http: invalid IPv6 host");
-        }
+        if (!isValidIPv6(host)) return Result<target>.error("http: invalid IPv6 host");
         after := authority[closeBracket + 1:];
         if (len(after) > 0) {
             if (after[0] != ':') return Result<target>.error("http: invalid IPv6 authority");
@@ -360,7 +359,14 @@ func (c Client) doOnce(request Request, deadline int) Result<Response> {
             request.Header.Set("Cookie", cookieLine);
         }
     }
-    wire := request.Method + " " + t.path + " HTTP/1.1\r\nHost: " + t.authority + "\r\nConnection: close\r\nContent-Length: " + io.Sprint(len(request.Body)) + "\r\n";
+    reqTarget := t.path;
+    if (c.ProxyURL != "" && t.scheme == "http") {
+        lp := lower(c.ProxyURL);
+        if (!(len(lp) >= 5 && lp[:5] == "socks")) {
+            reqTarget = t.scheme + "://" + t.authority + t.path;
+        }
+    }
+    wire := request.Method + " " + reqTarget + " HTTP/1.1\r\nHost: " + t.authority + "\r\nConnection: close\r\nContent-Length: " + io.Sprint(len(request.Body)) + "\r\n";
     for (key, values := range request.Header.values) {
         if (!token(key)) return Result<Response>.error("http: invalid header name");
         if (key == "host" || key == "connection" || key == "content-length" || key == "transfer-encoding") return Result<Response>.error("http: reserved framing header");
@@ -388,6 +394,8 @@ func (c Client) doOnce(request Request, deadline int) Result<Response> {
         resp := result.unwrap();
         setCookies := resp.Cookies();
         if (len(setCookies) > 0) c.Jar.SetCookies(request.URL, setCookies);
+        reason = interruption(request.Cancel, deadline);
+        if (reason != "") return Result<Response>.error(reason);
     }
     return result;
 }
@@ -419,7 +427,7 @@ func (c Client) Do(request Request) Result<Response> {
         if (nextParsed.hasError()) return Result<Response>.error(nextParsed.error());
         nextReq := current;
         nextReq.URL = nextURL;
-        if (resp.StatusCode == 303 || ((resp.StatusCode == 301 || resp.StatusCode == 302) && current.Method == "POST")) {
+        if ((resp.StatusCode == 303 && current.Method != "HEAD") || ((resp.StatusCode == 301 || resp.StatusCode == 302) && current.Method == "POST")) {
             nextReq.Method = "GET";
             nextReq.Body = "";
             nextReq.Header.Del("Content-Type");
@@ -436,6 +444,8 @@ func (c Client) Do(request Request) Result<Response> {
         via.append(resp);
         if (checkFn := c.CheckRedirect.value()) {
             allow := checkFn(nextReq, via);
+            reason := interruption(request.Cancel, deadline);
+            if (reason != "") return Result<Response>.error(reason);
             if (allow.hasError()) return Result<Response>.error(allow.error());
             if (!allow.unwrap()) return Result<Response>.value(resp);
         }

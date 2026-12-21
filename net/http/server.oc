@@ -228,8 +228,8 @@ func splitSegments(p string) []string {
 }
 
 // matchWildcardPattern matches pattern containing {name} or trailing {name...}
-// against path, returning (matched, literalSegmentCount, extractedParams).
-func matchWildcardPattern(pattern string, path string) (bool, int, map[string]string) {
+// against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
+func matchWildcardPattern(pattern string, path string) (bool, int, int, bool, map[string]string) {
     params := make(map[string]string);
     pSegs := splitSegments(pattern);
     rSegs := splitSegments(path);
@@ -240,24 +240,24 @@ func matchWildcardPattern(pattern string, path string) (bool, int, map[string]st
             inner := ps[1:len(ps) - 1];
             if (len(inner) > 3 && inner[len(inner) - 3:] == "...") {
                 name := inner[:len(inner) - 3];
-                if (i != len(pSegs) - 1) return false, 0, params;
+                if (i != len(pSegs) - 1) return false, 0, 0, false, params;
                 rest := "";
                 for (j := i; j < len(rSegs); j++) {
                     if (j > i) rest += "/";
                     rest += rSegs[j];
                 }
                 params[name] = rest;
-                return true, literals, params;
+                return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, params;
+            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, params;
             params[inner] = rSegs[i];
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, params;
+        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, params;
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, params;
-    return true, literals, params;
+    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, params;
+    return true, literals, len(pSegs), false, params;
 }
 
 func pathMatches(pattern string, path string) bool {
@@ -271,8 +271,11 @@ func hostMatches(patternHost string, reqHost string) bool {
     if (patternHost == "") return true;
     rh := lower(reqHost);
     if (rh == patternHost) return true;
-    // Strip port from reqHost when patternHost omits a port.
-    if (index(patternHost, ":") < 0) {
+    // Strip port from reqHost when patternHost omits a port (bracket-aware for IPv6).
+    patternHasPort := len(patternHost) > 0 && patternHost[0] == '['
+        ? index(patternHost, "]:") >= 0
+        : index(patternHost, ":") >= 0;
+    if (!patternHasPort) {
         if (len(rh) > 0 && rh[0] == '[') {
             cb := index(rh, "]");
             if (cb > 0) rh = rh[:cb + 1];
@@ -326,7 +329,9 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     bestIdx := -1;
     bestHostMatch := false;
     bestExactPath := false;
-    bestScore := -1;
+    bestLiterals := -1;
+    bestNonCatchAll := false;
+    bestSegs := -1;
     bestRank := -1;
     bestParams := make(map[string]string);
     allowed := []string{};
@@ -335,20 +340,28 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
         if (!hostMatches(e.host, reqHost)) continue;
         matched := false;
         exactPath := false;
-        score := 0;
+        literals := 0;
+        nonCatchAll := false;
+        totalSegs := 0;
         params := make(map[string]string);
         if (e.hasWildcard) {
-            ok, lits, p := matchWildcardPattern(e.pattern, path);
+            ok, lits, segs, catchAll, p := matchWildcardPattern(e.pattern, path);
             if (!ok) continue;
             matched = true;
             exactPath = false;
-            score = lits * 1000 + len(e.pattern);
+            literals = lits;
+            nonCatchAll = !catchAll;
+            totalSegs = segs;
             params = p;
         } else {
             if (!pathMatches(e.pattern, path)) continue;
             matched = true;
             exactPath = e.pattern[len(e.pattern) - 1] != '/';
-            score = len(e.pattern);
+            segs := splitSegments(e.pattern);
+            literals = len(segs);
+            // Subtree "/" matches behave like a catch-all below their literal prefix.
+            nonCatchAll = exactPath;
+            totalSegs = len(segs);
         }
         if (!matched) continue;
         rank := 0;
@@ -368,13 +381,17 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
         if (bestIdx < 0) better = true;
         else if (hasHost != bestHostMatch) better = hasHost;
         else if (exactPath != bestExactPath) better = exactPath;
-        else if (score != bestScore) better = score > bestScore;
+        else if (literals != bestLiterals) better = literals > bestLiterals;
+        else if (nonCatchAll != bestNonCatchAll) better = nonCatchAll;
+        else if (totalSegs != bestSegs) better = totalSegs > bestSegs;
         else if (rank > bestRank) better = true;
         if (better) {
             bestIdx = i;
             bestHostMatch = hasHost;
             bestExactPath = exactPath;
-            bestScore = score;
+            bestLiterals = literals;
+            bestNonCatchAll = nonCatchAll;
+            bestSegs = totalSegs;
             bestRank = rank;
             bestParams = params;
         }
@@ -498,8 +515,10 @@ struct bufferedResponseWriter {
     statusCode int;
     wroteHeader bool;
     isHead bool;
+    isHTTP10 bool;
     body []i8;
     streamed bool;
+    streamFailed bool;
     streamKeepAlive bool;
     streamWriter Optional<func(string) bool>;
 }
@@ -542,11 +561,14 @@ func formatHex(n int) string {
 // Flush immediately sends buffered headers and data to the client using
 // chunked transfer encoding (for streaming responses such as SSE).
 func (w *bufferedResponseWriter) Flush() Result<bool> {
+    if (w.streamFailed) return Result<bool>.error("http: flush write failed");
     if (!w.streamWriter.hasValue()) return Result<bool>.value(true);
     writeChunk := w.streamWriter.unwrap();
     if (!w.wroteHeader) w.WriteHeader(StatusOK);
     code := w.statusCode;
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
+    useChunked := !w.isHTTP10 && !noBody && !w.isHead;
+    if (w.isHTTP10) w.streamKeepAlive = false;
     if (!w.streamed) {
         w.streamed = true;
         reason := StatusText(code);
@@ -565,29 +587,44 @@ func (w *bufferedResponseWriter) Flush() Result<bool> {
                 wire += key + ": " + value + "\r\n";
             }
         }
-        if (!noBody && !w.isHead) wire += "Transfer-Encoding: chunked\r\n";
+        if (useChunked) wire += "Transfer-Encoding: chunked\r\n";
         if (!hasConnection) {
             wire += w.streamKeepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
         }
         wire += "\r\n";
-        if (!writeChunk(wire)) return Result<bool>.error("http: flush write failed");
+        if (!writeChunk(wire)) {
+            w.streamFailed = true;
+            return Result<bool>.error("http: flush write failed");
+        }
     }
-    if (!noBody && !w.isHead && len(w.body) > 0) {
-        chunk := formatHex(len(w.body)) + "\r\n" + (w.body -> string) + "\r\n";
+    if (noBody || w.isHead) {
+        // Discard any buffered body bytes so HEAD streams never grow unboundedly.
         w.body = []i8{};
-        if (!writeChunk(chunk)) return Result<bool>.error("http: flush write failed");
+        return Result<bool>.value(true);
+    }
+    if (len(w.body) > 0) {
+        payload := useChunked ? formatHex(len(w.body)) + "\r\n" + (w.body -> string) + "\r\n" : (w.body -> string);
+        w.body = []i8{};
+        if (!writeChunk(payload)) {
+            w.streamFailed = true;
+            return Result<bool>.error("http: flush write failed");
+        }
     }
     return Result<bool>.value(true);
 }
 
 func (w *bufferedResponseWriter) finishStream() bool {
+    if (w.streamFailed) return false;
     if (!w.streamed || !w.streamWriter.hasValue()) return true;
     res := w.Flush();
     if (res.hasError()) return false;
     code := w.statusCode;
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
-    if (!noBody && !w.isHead) {
-        return w.streamWriter.unwrap()("0\r\n\r\n");
+    if (!w.isHTTP10 && !noBody && !w.isHead) {
+        if (!w.streamWriter.unwrap()("0\r\n\r\n")) {
+            w.streamFailed = true;
+            return false;
+        }
     }
     return true;
 }

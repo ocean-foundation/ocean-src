@@ -9,6 +9,7 @@ extern i32 curl_global_init(int flags);
 extern *void curl_easy_init();
 extern void curl_easy_cleanup(*void handle);
 extern i32 curl_easy_setopt(*void handle, i32 option, ...);
+extern i32 curl_easy_getinfo(*void handle, i32 info, ...);
 extern i32 curl_easy_send(*void handle, buffer<const i8> data, uint size, *uint sent);
 extern i32 curl_easy_recv(*void handle, buffer<i8> data, uint size, *uint received);
 extern *void curl_multi_init();
@@ -36,9 +37,11 @@ optSSLVersion: const i32 = 32;
 optSSLOptions: const i32 = 216;
 optProtocols: const i32 = 181;
 optHTTPVersion: const i32 = 84;
+infoTLSSslPtr: const i32 = 4194349; // CURLINFO_TLS_SSL_PTR (0x400000 + 45)
 curlAgain: const i32 = 81;
 struct message { kind i32; easy *void; result i32; }
 struct versionInfo { age i32; version *void; number u32; host *void; features i32; sslVersion buffer<const i8>; }
+struct curlTLSSessionInfo { backend i32; internals *void; }
 
 initializationMutex: sync.Mutex;
 initialized: bool;
@@ -84,6 +87,24 @@ func curlActiveSSLBackend() string {
         if (depth == 0) activeBytes.append(c);
     }
     return trim(activeBytes -> string);
+}
+
+func clientConnectionState(easy *void, cfg TLSConfig, sniHost string) ConnectionState {
+    cs: ConnectionState;
+    cs.HandshakeComplete = true;
+    cs.ServerName = sniHost;
+    cs.PeerCertificateVerified = !cfg.InsecureSkipVerify;
+    tlsPtr := zero(*curlTLSSessionInfo);
+    if (extern.curl_easy_getinfo(easy, infoTLSSslPtr, &tlsPtr) == 0 && (tlsPtr -> int) != 0) {
+        if (tlsPtr.backend == 1 && (tlsPtr.internals -> int) != 0 && loadOpenSSL()) {
+            cs.Version = tlsVersionFromWire(sslProcs.sslVersion(tlsPtr.internals));
+            if ((sslProcs.sslGetCurrentCipher -> int) != 0 && (sslProcs.sslCipherGetName -> int) != 0) {
+                cipher := sslProcs.sslGetCurrentCipher(tlsPtr.internals);
+                if ((cipher -> int) != 0) cs.CipherSuite = cStringToOcean(sslProcs.sslCipherGetName(cipher));
+            }
+        }
+    }
+    return cs;
 }
 
 // exchange sends the request through libcurl and reads the response,
@@ -230,11 +251,7 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
             parsed := parseResponse(text, request.Method == "HEAD");
             if (!parsed.hasError() && isHTTPS) {
                 resp := parsed.unwrap();
-                cs: ConnectionState;
-                cs.HandshakeComplete = true;
-                cs.ServerName = sniHost;
-                cs.Version = cfg.MinVersion == TLSVersion.TLS13 ? TLSVersion.TLS13 : (cfg.MaxVersion == TLSVersion.TLS12 ? TLSVersion.TLS12 : TLSVersion.Default);
-                resp.TLS = Optional<ConnectionState>.value(cs);
+                resp.TLS = Optional<ConnectionState>.value(clientConnectionState(easy, cfg, sniHost));
                 return Result<Response>.value(resp);
             }
             return parsed;
@@ -243,11 +260,7 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     finalParsed := parseResponse(output -> string, request.Method == "HEAD");
     if (!finalParsed.hasError() && isHTTPS) {
         resp := finalParsed.unwrap();
-        cs: ConnectionState;
-        cs.HandshakeComplete = true;
-        cs.ServerName = sniHost;
-        cs.Version = cfg.MinVersion == TLSVersion.TLS13 ? TLSVersion.TLS13 : (cfg.MaxVersion == TLSVersion.TLS12 ? TLSVersion.TLS12 : TLSVersion.Default);
-        resp.TLS = Optional<ConnectionState>.value(cs);
+        resp.TLS = Optional<ConnectionState>.value(clientConnectionState(easy, cfg, sniHost));
         return Result<Response>.value(resp);
     }
     return finalParsed;

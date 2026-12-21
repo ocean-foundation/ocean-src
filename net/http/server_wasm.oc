@@ -6,6 +6,8 @@ struct muxLock {}
 func (l *muxLock) lock() {}
 func (l *muxLock) unlock() {}
 
+func nowUnixSeconds() int { return 0; }
+
 struct serverState {}
 
 func serverListen(s *Server) Result<string> {

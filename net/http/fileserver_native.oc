@@ -3,7 +3,7 @@ package http;
 import "os";
 
 func isSafeRelativeSubpath(p string) bool {
-    if (index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
+    if (len(p) == 0 || p[0] != '/' || index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
     pos := 0;
     for (pos <= len(p)) {
         slash := index(p[pos:], "/");
@@ -15,21 +15,63 @@ func isSafeRelativeSubpath(p string) bool {
     return true;
 }
 
-// ServeFile replies to the request with the contents of the named file.
-func ServeFile(w ResponseWriter, r *Request, filePath string) {
+func isWithinRoot(resolvedPath string, resolvedRoot string) bool {
+    if (resolvedPath == resolvedRoot) return true;
+    rootPrefix := resolvedRoot;
+    if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/' && rootPrefix[len(rootPrefix) - 1] != '\\') {
+        @target(windows) { rootPrefix += "\\"; }
+        @target(!windows) { rootPrefix += "/"; }
+    }
+    if (len(resolvedPath) < len(rootPrefix)) return false;
+    @target(windows) { return lower(resolvedPath[:len(rootPrefix)]) == lower(rootPrefix); }
+    return resolvedPath[:len(rootPrefix)] == rootPrefix;
+}
+
+func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal string) {
     if (filePath == "" || index(filePath, "\0") >= 0) {
         NotFound(w, r);
         return;
     }
     target := filePath;
+    if (rootReal != "") {
+        realRes := os.Realpath(target);
+        if (realRes.hasError()) { NotFound(w, r); return; }
+        if (!isWithinRoot(realRes.unwrap(), rootReal)) {
+            Error(w, "403 forbidden", StatusForbidden);
+            return;
+        }
+        target = realRes.unwrap();
+    }
     info := os.Stat(target);
     if (info.hasError()) {
         NotFound(w, r);
         return;
     }
     if (info.unwrap().IsDir()) {
-        sep := len(target) > 0 && target[len(target) - 1] == '/' ? "" : "/";
+        // Redirect directory requests missing a trailing slash so relative links work.
+        publicPath := r.origPath != "" ? r.origPath : requestPath(r);
+        if (len(publicPath) == 0 || publicPath[len(publicPath) - 1] != '/') {
+            loc := publicPath + "/";
+            rawQuery := r.RawQuery;
+            if (rawQuery == "") {
+                q := index(r.URL, "?");
+                if (q >= 0) rawQuery = r.URL[q + 1:];
+            }
+            if (rawQuery != "") loc += "?" + rawQuery;
+            Redirect(w, r, loc, StatusMovedPermanently);
+            return;
+        }
+        sep := len(target) > 0 && (target[len(target) - 1] == '/' || target[len(target) - 1] == '\\') ? "" : "/";
         target = target + sep + "index.html";
+        if (rootReal != "") {
+            idxReal := os.Realpath(target);
+            if (idxReal.hasError()) { NotFound(w, r); return; }
+            if (!isWithinRoot(idxReal.unwrap(), rootReal)) {
+                Error(w, "403 forbidden", StatusForbidden);
+                return;
+            }
+            target = idxReal.unwrap();
+        }
         idxInfo := os.Stat(target);
         if (idxInfo.hasError() || idxInfo.unwrap().IsDir()) {
             NotFound(w, r);
@@ -44,10 +86,16 @@ func ServeFile(w ResponseWriter, r *Request, filePath string) {
     ServeContent(w, r, target, data.unwrap());
 }
 
+// ServeFile replies to the request with the contents of the named file.
+func ServeFile(w ResponseWriter, r *Request, filePath string) {
+    serveFileConfined(w, r, filePath, "");
+}
+
 // FileServer returns a Handler that serves HTTP requests with the contents
-// of the filesystem directory rooted at rootDir.
+// of the filesystem directory rooted at rootDir, confining symlink resolution
+// within rootDir.
 func FileServer(rootDir string) Handler {
-    root := rootDir;
+    root := rootDir == "" ? "." : rootDir;
     for (len(root) > 1 && root[len(root) - 1] == '/') root = root[:len(root) - 1];
     fn := func(w ResponseWriter, r *Request) {
         rawPath := requestPath(r);
@@ -57,12 +105,21 @@ func FileServer(rootDir string) Handler {
             return;
         }
         rel := decoded.unwrap();
+        if (len(rel) == 0 || rel[0] != '/') {
+            Error(w, "400 bad request", StatusBadRequest);
+            return;
+        }
         if (!isSafeRelativeSubpath(rel)) {
             Error(w, "403 forbidden", StatusForbidden);
             return;
         }
-        full := root + rel;
-        ServeFile(w, r, full);
+        rootRealRes := os.Realpath(root);
+        if (rootRealRes.hasError()) {
+            NotFound(w, r);
+            return;
+        }
+        full := root == "/" ? rel : root + rel;
+        serveFileConfined(w, r, full, rootRealRes.unwrap());
     };
     return fn -> HandlerFunc;
 }
