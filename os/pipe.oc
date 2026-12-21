@@ -1,0 +1,128 @@
+package os;
+
+import "internal/native";
+import "time";
+
+// PipePair holds the readable and writable ends of an OS pipe.
+struct PipePair { Reader File; Writer File; }
+
+// Pipe creates a connected pair of files: writes to Writer can be read from
+// Reader. Descriptors are created close-on-exec / non-inheritable so they do
+// not leak into unrelated child processes.
+func Pipe() Result<PipePair> {
+    @target(linux) {
+        fds := [2]i32;
+        // O_CLOEXEC is 0x80000 on x86_64, aarch64, and riscv64 Linux.
+        if (native.pipe2(fds.data, 0x80000) != 0) return Result<PipePair>.error(nativeError("pipe", ""));
+        return Result<PipePair>.value(PipePair{
+            FromDescriptor(fds[0] -> int, true, false),
+            FromDescriptor(fds[1] -> int, false, true),
+        });
+    }
+    @target(macos) {
+        fds := [2]i32;
+        if (native.pipe(fds.data) != 0) return Result<PipePair>.error(nativeError("pipe", ""));
+        // F_SETFD = 2, FD_CLOEXEC = 1 on macOS.
+        if (native.fcntl(fds[0], 2, 1) != 0 || native.fcntl(fds[1], 2, 1) != 0) {
+            err := nativeError("pipe", "");
+            native.close(fds[0]);
+            native.close(fds[1]);
+            return Result<PipePair>.error(err);
+        }
+        return Result<PipePair>.value(PipePair{
+            FromDescriptor(fds[0] -> int, true, false),
+            FromDescriptor(fds[1] -> int, false, true),
+        });
+    }
+    @target(windows) {
+        sa := native.SecurityAttributes{24 -> u32, zero(*void), 0};
+        r := zero(*void);
+        w := zero(*void);
+        if (native.CreatePipe(&r, &w, &sa, 0 -> u32) == 0) return Result<PipePair>.error(nativeError("pipe", ""));
+        return Result<PipePair>.value(PipePair{
+            FromDescriptor(r -> int, true, false),
+            FromDescriptor(w -> int, false, true),
+        });
+    }
+    return Result<PipePair>.error(unsupported("pipe"));
+}
+
+// PollFiles waits up to timeout nanoseconds for at least one of files to be
+// ready for reading (data available, EOF, or hangup), and returns the indices
+// of all ready files. A negative timeout waits indefinitely; 0 checks without
+// blocking. Panics if any file is closed or not readable.
+func PollFiles(files []File, timeout int) Result<[]int> {
+    for (_, f := range files) {
+        if (!f.CanRead()) return panic "stream is not readable";
+    }
+    if (len(files) == 0) {
+        if (timeout > 0) time.Sleep(timeout);
+        return Result<[]int>.value([]int{});
+    }
+    @target(linux, macos) {
+        pfds := make([]native.PollFd);
+        for (_, f := range files) {
+            pfds.append(native.PollFd{f.NativeHandle() -> i32, 1 -> i16, 0 -> i16});
+        }
+        deadline := 0;
+        if (timeout > 0) {
+            start := time.Monotonic();
+            deadline = timeout > 9223372036854775807 - start ? 9223372036854775807 : start + timeout;
+        }
+        for (;;) {
+            waitMs := -1;
+            if (timeout == 0) {
+                waitMs = 0;
+            } else if (timeout > 0) {
+                rem := deadline - time.Monotonic();
+                if (rem <= 0) waitMs = 0;
+                else if (rem >= 2147483647 * 1000000) waitMs = 2147483647;
+                else waitMs = (rem + 999999) / 1000000;
+            }
+            @target(linux) { n := native.poll(pfds.data, len(pfds) -> u64, waitMs -> i32) -> int; }
+            @target(macos) { n := native.poll(pfds.data, len(pfds) -> u32, waitMs -> i32) -> int; }
+            if (n < 0) {
+                if (native.Errno() == 4) { // EINTR
+                    if (timeout > 0 && time.Monotonic() >= deadline) return Result<[]int>.value([]int{});
+                    continue;
+                }
+                return Result<[]int>.error(nativeError("poll", ""));
+            }
+            ready := []int{};
+            if (n == 0) {
+                if (timeout > 0 && time.Monotonic() < deadline) continue;
+                return Result<[]int>.value(ready);
+            }
+            for (i := 0; i < len(pfds); i++) {
+                rev := pfds[i].Revents -> int;
+                if ((rev & 32) != 0) return Result<[]int>.error("os: poll: invalid stream descriptor");
+                if ((rev & (1 | 8 | 16)) != 0) ready.append(i);
+            }
+            return Result<[]int>.value(ready);
+        }
+    }
+    @target(windows) {
+        deadline := 0;
+        if (timeout > 0) {
+            start := time.Monotonic();
+            deadline = timeout > 9223372036854775807 - start ? 9223372036854775807 : start + timeout;
+        }
+        for (;;) {
+            ready := []int{};
+            for (i, f := range files) {
+                avail := try f.PollRead();
+                if (avail > 0) ready.append(i);
+            }
+            if (len(ready) > 0 || timeout == 0) return Result<[]int>.value(ready);
+            if (timeout > 0) {
+                rem := deadline - time.Monotonic();
+                if (rem <= 0) return Result<[]int>.value(ready);
+                step := rem < 2 * time.Millisecond ? rem : 2 * time.Millisecond;
+                time.Sleep(step);
+            } else {
+                time.Sleep(2 * time.Millisecond);
+            }
+        }
+    }
+    return Result<[]int>.error(unsupported("poll"));
+}

@@ -1,0 +1,69 @@
+package io;
+
+// Reader is any source that yields chunks of bytes; an empty slice indicates EOF.
+// os.File and pty.PTY satisfy Reader.
+interface Reader {
+    Readchunk(count int) Result<[]i8>;
+}
+
+// Writer is any sink that writes string bytes and returns the count written.
+// os.File and pty.PTY satisfy Writer.
+interface Writer {
+    Write(text string) Result<int>;
+}
+
+// Copy copies all bytes from src to dst until EOF and returns the number of
+// bytes written.
+func Copy(dst Writer, src Reader) Result<int> {
+    total := 0;
+    for (;;) {
+        chunk := try src.Readchunk(4096);
+        if (len(chunk) == 0) return Result<int>.value(total);
+        written := try dst.Write(chunk -> string);
+        if (written != len(chunk)) return Result<int>.error("io: short write");
+        total += written;
+    }
+}
+
+// CopyN copies up to limit bytes from src to dst and returns the number of
+// bytes written. A negative limit panics.
+func CopyN(dst Writer, src Reader, limit int) Result<int> {
+    if (limit < 0) return panic "io: negative copy limit";
+    total := 0;
+    for (; total < limit;) {
+        want := limit - total;
+        if (want > 4096) want = 4096;
+        chunk := try src.Readchunk(want);
+        if (len(chunk) == 0) return Result<int>.value(total);
+        written := try dst.Write(chunk -> string);
+        if (written != len(chunk)) return Result<int>.error("io: short write");
+        total += written;
+    }
+    return Result<int>.value(total);
+}
+
+// ReadAll reads all bytes from src until EOF.
+func ReadAll(src Reader) Result<[]i8> {
+    out := []i8{};
+    for (;;) {
+        chunk := try src.Readchunk(4096);
+        if (len(chunk) == 0) return Result<[]i8>.value(out);
+        out.append(chunk...);
+    }
+}
+
+// ReadAllLimited reads from src until EOF, returning an error if more than
+// limit bytes are read. A negative limit panics.
+func ReadAllLimited(src Reader, limit int) Result<[]i8> {
+    if (limit < 0) return panic "io: negative read limit";
+    out := []i8{};
+    for (;;) {
+        want := 4096;
+        remaining := limit - len(out);
+        if (remaining < want - 1) want = remaining + 1;
+        chunk := try src.Readchunk(want);
+        if (len(chunk) == 0) return Result<[]i8>.value(out);
+        if (len(out) + len(chunk) > limit) return Result<[]i8>.error("io: read exceeded limit");
+        out.append(chunk...);
+    }
+}

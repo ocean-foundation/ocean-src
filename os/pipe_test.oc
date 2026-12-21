@@ -1,0 +1,58 @@
+package os_test;
+
+import "os";
+import "testing";
+import "time";
+
+@test
+func TestPipe(t *testing.T) {
+    pair := os.Pipe().unwrap();
+    defer pair.Reader.Close();
+    defer pair.Writer.Close();
+    written := pair.Writer.Write("hello pipe").unwrap();
+    if (written != 10) t.Fatalf("written = {}", written);
+    pair.Writer.Close();
+    data := pair.Reader.Readend().unwrap() -> string;
+    if (data != "hello pipe") t.Fatalf("got {:?}", data);
+}
+
+@test
+func TestPollFiles(t *testing.T) {
+    p1 := os.Pipe().unwrap();
+    p2 := os.Pipe().unwrap();
+    defer p1.Reader.Close();
+    defer p1.Writer.Close();
+    defer p2.Reader.Close();
+    defer p2.Writer.Close();
+
+    // Neither ready -> timeout returns empty.
+    none := os.PollFiles([]os.File{p1.Reader, p2.Reader}, 10 * time.Millisecond).unwrap();
+    if (len(none) != 0) t.Fatalf("expected 0 ready, got {}", len(none));
+
+    // Write to second pipe -> index 1 ready.
+    p2.Writer.Write("ping").unwrap();
+    ready := os.PollFiles([]os.File{p1.Reader, p2.Reader}, time.Second).unwrap();
+    if (len(ready) != 1 || ready[0] != 1) t.Fatalf("expected [1], got {}", ready);
+    chunk := p2.Reader.Readchunk(16).unwrap() -> string;
+    if (chunk != "ping") t.Fatalf("got {}", chunk);
+
+    // Close write end of first pipe -> EOF makes index 0 ready.
+    p1.Writer.Close();
+    eofReady := os.PollFiles([]os.File{p1.Reader, p2.Reader}, time.Second).unwrap();
+    if (len(eofReady) != 1 || eofReady[0] != 0) t.Fatalf("expected [0] on EOF, got {}", eofReady);
+    eofChunk := p1.Reader.Readchunk(16).unwrap();
+    if (len(eofChunk) != 0) t.Fatal("expected EOF");
+}
+
+@test
+func TestEnviron(t *testing.T) {
+    key := "OCEAN_TEST_ENVIRON_KEY";
+    os.Setenv(key, "hello-env").unwrap();
+    defer os.Unsetenv(key);
+    entries := os.Environ();
+    found := false;
+    for (_, entry := range entries) {
+        if (entry == key + "=hello-env") found = true;
+    }
+    if (!found) t.Fatal("Environ did not include newly set variable");
+}
