@@ -17,7 +17,8 @@ func isSafeRelativeSubpath(p string) bool {
 }
 
 func isWithinRoot(resolvedPath string, resolvedRoot string) bool {
-    if (resolvedPath == resolvedRoot) return true;
+    @target(windows) { if (lower(resolvedPath) == lower(resolvedRoot)) return true; }
+    @target(!windows) { if (resolvedPath == resolvedRoot) return true; }
     rootPrefix := resolvedRoot;
     if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/' && rootPrefix[len(rootPrefix) - 1] != '\\') {
         @target(windows) { rootPrefix += "\\"; }
@@ -69,6 +70,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsOCloexec: const i32 = 0x80000;
     fsODirectory: const i32 = 0x10000;
     fsONoFollow: const i32 = 0x20000;
+    fsONonBlock: const i32 = 0x800;
     fsEloop: const int = 40;
 }
 @target(aarch64/linux) {
@@ -76,6 +78,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsOCloexec: const i32 = 0x80000;
     fsODirectory: const i32 = 0x4000;
     fsONoFollow: const i32 = 0x8000;
+    fsONonBlock: const i32 = 0x800;
     fsEloop: const int = 40;
 }
 @target(macos) {
@@ -83,6 +86,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsOCloexec: const i32 = 0x1000000;
     fsODirectory: const i32 = 0x100000;
     fsONoFollow: const i32 = 0x100;
+    fsONonBlock: const i32 = 0x4;
     fsEloop: const int = 62;
 }
 
@@ -121,6 +125,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         }();
 
         pending := splitPathSegments(rel);
+        mustBeDir := len(rel) > 0 && rel[len(rel) - 1] == '/';
         symlinks := 0;
         for (len(pending) > 0) {
             seg := pending[0];
@@ -135,7 +140,9 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
             isLast := len(pending) == 0;
             curDir := (*sp)[len(*sp) - 1];
             segC := native.CString(seg);
-            flags := isLast ? (fsONoFollow | fsOCloexec) : (fsODirectory | fsONoFollow | fsOCloexec);
+            flags := isLast
+                ? (fsONoFollow | fsOCloexec | fsONonBlock | (mustBeDir ? fsODirectory : 0))
+                : (fsODirectory | fsONoFollow | fsOCloexec);
             fd := native.openat(curDir, segC.data, flags);
             if (fd >= 0) {
                 if (isLast) return fd, 0;
@@ -143,14 +150,18 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
                 continue;
             }
             err := native.Errno();
-            if (err == fsEloop || (!isLast && err == fsEnotdir)) {
+            if (err == fsEloop || ((!isLast || mustBeDir) && err == fsEnotdir)) {
                 linkBuf := native.Zeroed(4096);
                 n := extern.readlinkat(curDir, segC.data, linkBuf.data, 4095);
+                if (n >= 4095) return -1, StatusForbidden;
                 if (n > 0) {
                     symlinks++;
                     if (symlinks > 40) return -1, StatusForbidden;
                     linkBuf[n] = 0;
                     linkTarget := native.FromC(native.Address(&linkBuf));
+                    if (isLast && len(linkTarget) > 0 && linkTarget[len(linkTarget) - 1] == '/') {
+                        mustBeDir = true;
+                    }
                     nextSegs := []string{};
                     if (len(linkTarget) > 0 && linkTarget[0] == '/') {
                         relTarget := "";
@@ -287,6 +298,19 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         return Result<string>.value(out -> string);
     }
 
+    func windowsJoinRootRel(root string, rel string) string {
+        out := []i8{};
+        for (i := 0; i < len(rel); i++) {
+            out.append(rel[i] == '/' ? ('\\' -> i8) : (rel[i] -> i8));
+        }
+        winRel := out -> string;
+        if (root == "/" || root == "\\") return winRel;
+        if (len(root) > 0 && root[len(root) - 1] == '\\' && len(winRel) > 0 && winRel[0] == '\\') {
+            return root + winRel[1:];
+        }
+        return root + winRel;
+    }
+
     func serveConfinedWindows(w ResponseWriter, r *Request, rootDir string, rel string) {
         rootForRes := rootDir;
         if (len(rootForRes) == 2 && rootForRes[1] == ':' &&
@@ -300,7 +324,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         if (rootFinalRes.hasError()) { NotFound(w, r); return; }
         rootFinal := rootFinalRes.unwrap();
 
-        full := rootDir == "/" ? rel : rootDir + rel;
+        full := windowsJoinRootRel(rootForRes, rel);
         h, status := openWindowsConfinedHandle(full, 0x80000000); // GENERIC_READ
         if (status != 0) {
             if (status == StatusForbidden) Error(w, "403 forbidden", StatusForbidden);

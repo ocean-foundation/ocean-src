@@ -742,5 +742,11 @@ func TestURLAndFileServerEdgeCases(t *testing.T) {
         fs.ServeHTTP(&rwIdx, &rIdx);
         if (rwIdx.statusCode != StatusOK || rwIdx.header.Get("Content-Type") != "text/html; charset=utf-8" || (rwIdx.body -> string) != "<h1>ok</h1>")
             t.Fatalf("symlinked index.html failed: {} {} {}", rwIdx.statusCode, rwIdx.header.Get("Content-Type"), rwIdx.body -> string);
+
+        rFileSlash: Request; rFileSlash.Method = MethodGet; rFileSlash.Path = "/rawblob/";
+        rwFileSlash: bufferedResponseWriter;
+        fs.ServeHTTP(&rwFileSlash, &rFileSlash);
+        if (rwFileSlash.statusCode != StatusNotFound)
+            t.Fatalf("trailing slash on regular file was not 404: {}", rwFileSlash.statusCode);
     }
 }
