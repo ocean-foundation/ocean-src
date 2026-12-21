@@ -9,6 +9,7 @@ extern i32 curl_global_init(int flags);
 extern *void curl_easy_init();
 extern void curl_easy_cleanup(*void handle);
 extern i32 curl_easy_setopt(*void handle, i32 option, ...);
+extern i32 curl_easy_getinfo(*void handle, i32 info, ...);
 extern i32 curl_easy_send(*void handle, buffer<const i8> data, uint size, *uint sent);
 extern i32 curl_easy_recv(*void handle, buffer<i8> data, uint size, *uint received);
 extern *void curl_multi_init();
@@ -19,10 +20,15 @@ extern i32 curl_multi_perform(*void multi, *i32 running);
 extern i32 curl_multi_poll(*void multi, *void extra, u32 count, i32 milliseconds, *i32 ready);
 extern *const message curl_multi_info_read(*void multi, *i32 remaining);
 extern *const versionInfo curl_version_info(i32 age);
+extern *void curl_slist_append(*void list, buffer<const i8> item);
+extern void curl_slist_free_all(*void list);
 // Stable public libcurl ABI constants (curl/curl.h).
 optURL: const i32 = 10002;
 optProxy: const i32 = 10004;
+optSSLCert: const i32 = 10025;
 optCAInfo: const i32 = 10065;
+optSSLKey: const i32 = 10087;
+optConnectTo: const i32 = 10243;
 optConnectOnly: const i32 = 141;
 optNoSignal: const i32 = 99;
 optVerifyPeer: const i32 = 64;
@@ -31,9 +37,11 @@ optSSLVersion: const i32 = 32;
 optSSLOptions: const i32 = 216;
 optProtocols: const i32 = 181;
 optHTTPVersion: const i32 = 84;
+infoTLSSslPtr: const i32 = 4194349; // CURLINFO_TLS_SSL_PTR (0x400000 + 45)
 curlAgain: const i32 = 81;
 struct message { kind i32; easy *void; result i32; }
-struct versionInfo { age i32; version *void; number u32; host *void; features i32; }
+struct versionInfo { age i32; version *void; number u32; host *void; features i32; sslVersion buffer<const i8>; }
+struct curlTLSSessionInfo { backend i32; internals *void; }
 
 initializationMutex: sync.Mutex;
 initialized: bool;
@@ -64,6 +72,41 @@ func pollBudget(deadline int) i32 {
     if (remaining >= 10000000) return 10;
     return ((remaining + 999999) / 1000000) -> i32;
 }
+func curlActiveSSLBackend() string {
+    if (!initialize()) return "";
+    info := extern.curl_version_info(0);
+    if ((info -> int) == 0 || (info.sslVersion -> int) == 0) return "";
+    raw := lower(cStringToOcean(info.sslVersion));
+    // MultiSSL builds list inactive backends in parentheses, e.g.
+    // "OpenSSL/3.4.0 (Schannel)". Only inspect the active backend.
+    activeBytes := []i8{};
+    depth := 0;
+    for (_, c := range raw) {
+        if (c == '(') { depth++; continue; }
+        if (c == ')') { if (depth > 0) depth--; continue; }
+        if (depth == 0) activeBytes.append(c);
+    }
+    return trim(activeBytes -> string);
+}
+
+func clientConnectionState(easy *void, cfg TLSConfig, sniHost string) ConnectionState {
+    cs: ConnectionState;
+    cs.HandshakeComplete = true;
+    cs.ServerName = sniHost;
+    cs.PeerCertificateVerified = !cfg.InsecureSkipVerify;
+    tlsPtr := zero(*curlTLSSessionInfo);
+    if (extern.curl_easy_getinfo(easy, infoTLSSslPtr, &tlsPtr) == 0 && (tlsPtr -> int) != 0) {
+        if (tlsPtr.backend == 1 && (tlsPtr.internals -> int) != 0 && loadOpenSSL()) {
+            cs.Version = tlsVersionFromWire(sslProcs.sslVersion(tlsPtr.internals));
+            if ((sslProcs.sslGetCurrentCipher -> int) != 0 && (sslProcs.sslCipherGetName -> int) != 0) {
+                cipher := sslProcs.sslGetCurrentCipher(tlsPtr.internals);
+                if ((cipher -> int) != 0) cs.CipherSuite = cStringToOcean(sslProcs.sslCipherGetName(cipher));
+            }
+        }
+    }
+    return cs;
+}
+
 // exchange sends the request through libcurl and reads the response,
 // stopping at the deadline or on cancellation.
 func exchange(client Client, request Request, wire string, deadline int) Result<Response> {
@@ -73,26 +116,76 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     easy := extern.curl_easy_init();
     if ((easy -> int) == 0) return Result<Response>.error("http: transport allocation failed");
     defer extern.curl_easy_cleanup(easy);
-    url := (request.URL + "\0") -> []i8;
-    ca := (client.TLSClientConfig.RootCAFile + "\0") -> []i8;
-    if (index(client.TLSClientConfig.RootCAFile, "\0") >= 0) return Result<Response>.error("http: root CA path contains NUL");
+    cfg := client.TLSClientConfig;
+    if (index(cfg.RootCAFile, "\0") >= 0) return Result<Response>.error("http: root CA path contains NUL");
+    if (index(cfg.CertFile, "\0") >= 0) return Result<Response>.error("http: TLS certificate path contains NUL");
+    if (index(cfg.KeyFile, "\0") >= 0) return Result<Response>.error("http: TLS key path contains NUL");
+    if (index(cfg.ServerName, "\0") >= 0) return Result<Response>.error("http: TLS server name contains NUL");
+    if (index(client.ProxyURL, "\0") >= 0) return Result<Response>.error("http: proxy URL contains NUL");
+    if (cfg.KeyFile != "" && cfg.CertFile == "") return Result<Response>.error("http: TLS key file requires certificate file");
+    if (cfg.MinVersion == TLSVersion.TLS13 && cfg.MaxVersion == TLSVersion.TLS12)
+        return Result<Response>.error("http: TLS min version exceeds max version");
+    minVer := cfg.MinVersion == TLSVersion.TLS13 ? 7 : 6;
+    maxVer := cfg.MaxVersion == TLSVersion.TLS12 ? (6 << 16) : (cfg.MaxVersion == TLSVersion.TLS13 ? (7 << 16) : 0);
+    sslVersion := minVer | maxVer;
+    verifyPeer := cfg.InsecureSkipVerify ? 0 : 1;
+    verifyHost := cfg.InsecureSkipVerify ? 0 : 2;
+    curlURL := request.URL;
+    isHTTPS := len(request.URL) >= 8 && request.URL[:8] == "https://";
+    sniHost := "";
+    connectList := zero(*void);
+    connectListPtr := &connectList;
+    defer func() { if (((*connectListPtr) -> int) != 0) extern.curl_slist_free_all(*connectListPtr); }();
+    if (isHTTPS) {
+        parsedTarget := parseURL(request.URL);
+        if (parsedTarget.hasError()) return Result<Response>.error(parsedTarget.error());
+        pt := parsedTarget.unwrap();
+        sniHost = cfg.ServerName != "" ? cfg.ServerName : pt.host;
+        if (cfg.ServerName != "") {
+            for (_, c := range cfg.ServerName) {
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+                    return Result<Response>.error("http: invalid TLS server name");
+            }
+            curlURL = "https://" + cfg.ServerName + ":" + pt.port + pt.path;
+            connectHost := pt.isIPv6 ? "[" + pt.host + "]" : pt.host;
+            entry := (cfg.ServerName + ":" + pt.port + ":" + connectHost + ":" + pt.port + "\0") -> []i8;
+            connectList = extern.curl_slist_append(connectList, entry.data);
+            if ((connectList -> int) == 0) return Result<Response>.error("http: transport allocation failed");
+        }
+    }
+    url := (curlURL + "\0") -> []i8;
+    proxyBuf := (client.ProxyURL + "\0") -> []i8;
+    ca := (cfg.RootCAFile + "\0") -> []i8;
+    cert := (cfg.CertFile + "\0") -> []i8;
+    key := (cfg.KeyFile + "\0") -> []i8;
     if (extern.curl_easy_setopt(easy, optURL, url.data) != 0 ||
-        extern.curl_easy_setopt(easy, optProxy, "\0".data) != 0 ||
+        extern.curl_easy_setopt(easy, optProxy, proxyBuf.data) != 0 ||
         !setLong(easy, optConnectOnly, 1) || !setLong(easy, optNoSignal, 1) ||
-        !setLong(easy, optVerifyPeer, 1) || !setLong(easy, optVerifyHost, 2) ||
-        !setLong(easy, optSSLVersion, 6) || !setLong(easy, optProtocols, 3) || !setLong(easy, optHTTPVersion, 2))
+        !setLong(easy, optVerifyPeer, verifyPeer) || !setLong(easy, optVerifyHost, verifyHost) ||
+        !setLong(easy, optSSLVersion, sslVersion) || !setLong(easy, optProtocols, 3) || !setLong(easy, optHTTPVersion, 2))
         return Result<Response>.error("http: transport setup failed");
+    if ((connectList -> int) != 0 && extern.curl_easy_setopt(easy, optConnectTo, connectList) != 0)
+        return Result<Response>.error("http: TLS server name setup failed");
     // A relocatable Windows executable must not depend on a build machine's
     // PEM path. OpenSSL supports the Windows trust store from curl 7.71 onward;
     // Schannel already uses it. Explicit private bundles keep their own policy.
     @target(windows) {
-        if (client.TLSClientConfig.RootCAFile == "" && extern.curl_version_info(0).number >= 476928) {
+        if (cfg.RootCAFile == "" && !cfg.InsecureSkipVerify && extern.curl_version_info(0).number >= 476928) {
             if (!setLong(easy, optSSLOptions, 16) || extern.curl_easy_setopt(easy, optCAInfo, zero(*void)) != 0)
                 return Result<Response>.error("http: native root CA setup failed");
         }
     }
-    if (client.TLSClientConfig.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
+    if (cfg.RootCAFile != "" && extern.curl_easy_setopt(easy, optCAInfo, ca.data) != 0)
         return Result<Response>.error("http: root CA setup failed");
+    if (cfg.CertFile != "" && cfg.KeyFile != "") {
+        backend := curlActiveSSLBackend();
+        if (index(backend, "schannel") >= 0 || index(backend, "securetransport") >= 0)
+            return Result<Response>.error("http: separate PEM client certificate/key requires an OpenSSL-compatible libcurl TLS backend");
+    }
+    if (cfg.CertFile != "" && extern.curl_easy_setopt(easy, optSSLCert, cert.data) != 0)
+        return Result<Response>.error("http: TLS client certificate setup failed");
+    if (cfg.KeyFile != "" && extern.curl_easy_setopt(easy, optSSLKey, key.data) != 0)
+        return Result<Response>.error("http: TLS client key setup failed");
     multi := extern.curl_multi_init();
     if ((multi -> int) == 0) return Result<Response>.error("http: transport allocation failed");
     defer extern.curl_multi_cleanup(multi);
@@ -154,7 +247,21 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
         text := output -> string;
         state := responseComplete(text, request.Method == "HEAD");
         if (state.hasError()) return Result<Response>.error(state.error());
-        if (state.unwrap()) return parseResponse(text, request.Method == "HEAD");
+        if (state.unwrap()) {
+            parsed := parseResponse(text, request.Method == "HEAD");
+            if (!parsed.hasError() && isHTTPS) {
+                resp := parsed.unwrap();
+                resp.TLS = Optional<ConnectionState>.value(clientConnectionState(easy, cfg, sniHost));
+                return Result<Response>.value(resp);
+            }
+            return parsed;
+        }
     }
-    return parseResponse(output -> string, request.Method == "HEAD");
+    finalParsed := parseResponse(output -> string, request.Method == "HEAD");
+    if (!finalParsed.hasError() && isHTTPS) {
+        resp := finalParsed.unwrap();
+        resp.TLS = Optional<ConnectionState>.value(clientConnectionState(easy, cfg, sniHost));
+        return Result<Response>.value(resp);
+    }
+    return finalParsed;
 }

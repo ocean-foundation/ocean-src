@@ -1,0 +1,482 @@
+@target(native)
+package http;
+import "internal/native";
+import "os";
+
+func isSafeRelativeSubpath(p string) bool {
+    if (len(p) == 0 || p[0] != '/' || index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
+    pos := 0;
+    for (pos <= len(p)) {
+        slash := index(p[pos:], "/");
+        seg := slash >= 0 ? p[pos:pos + slash] : p[pos:];
+        if (seg == "..") return false;
+        if (slash < 0) break;
+        pos += slash + 1;
+    }
+    return true;
+}
+
+func isWithinRoot(resolvedPath string, resolvedRoot string) bool {
+    @target(windows) { if (lower(resolvedPath) == lower(resolvedRoot)) return true; }
+    @target(!windows) { if (resolvedPath == resolvedRoot) return true; }
+    rootPrefix := resolvedRoot;
+    if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/' && rootPrefix[len(rootPrefix) - 1] != '\\') {
+        @target(windows) { rootPrefix += "\\"; }
+        @target(!windows) { rootPrefix += "/"; }
+    }
+    if (len(resolvedPath) < len(rootPrefix)) return false;
+    @target(windows) { return lower(resolvedPath[:len(rootPrefix)]) == lower(rootPrefix); }
+    return resolvedPath[:len(rootPrefix)] == rootPrefix;
+}
+
+// maybeRedirectDirectory handles trailing-slash redirects for directory requests.
+// Returns true if a response (redirect or 400 error) was already written.
+func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
+    // Reject backslashes and collapse leading slashes so Location never becomes
+    // a scheme-relative "//host/" or "/\host/" open redirect.
+    publicPath := r.origPath != "" ? r.origPath : requestPath(r);
+    if (index(publicPath, "\\") >= 0) {
+        Error(w, "400 bad request", StatusBadRequest);
+        return true;
+    }
+    for (len(publicPath) >= 2 && publicPath[0] == '/' && publicPath[1] == '/') {
+        publicPath = publicPath[1:];
+    }
+    if (len(publicPath) == 0 || publicPath[0] != '/') publicPath = "/" + publicPath;
+    if (publicPath[len(publicPath) - 1] != '/') {
+        loc := publicPath + "/";
+        rawQuery := r.RawQuery;
+        if (rawQuery == "") {
+            q := index(r.URL, "?");
+            if (q >= 0) rawQuery = r.URL[q + 1:];
+        }
+        if (rawQuery != "") loc += "?" + rawQuery;
+        Redirect(w, r, loc, StatusMovedPermanently);
+        return true;
+    }
+    return false;
+}
+
+@target(linux, macos) {
+    extern int readlinkat(i32 dirfd, buffer<const i8> path, buffer<i8> buf, uint size);
+
+    fsEnoent: const int = 2;
+    fsEintr: const int = 4;
+    fsEacces: const int = 13;
+    fsEnotdir: const int = 20;
+}
+@target(x86_64/linux, riscv64/linux) {
+    fsAtFdCwd: const i32 = -100;
+    fsOCloexec: const i32 = 0x80000;
+    fsODirectory: const i32 = 0x10000;
+    fsONoFollow: const i32 = 0x20000;
+    fsONonBlock: const i32 = 0x800;
+    fsOSearch: const i32 = 0x200000; // O_PATH
+    fsEloop: const int = 40;
+}
+@target(aarch64/linux) {
+    fsAtFdCwd: const i32 = -100;
+    fsOCloexec: const i32 = 0x80000;
+    fsODirectory: const i32 = 0x4000;
+    fsONoFollow: const i32 = 0x8000;
+    fsONonBlock: const i32 = 0x800;
+    fsOSearch: const i32 = 0x200000; // O_PATH
+    fsEloop: const int = 40;
+}
+@target(macos) {
+    fsAtFdCwd: const i32 = -2;
+    fsOCloexec: const i32 = 0x1000000;
+    fsODirectory: const i32 = 0x100000;
+    fsONoFollow: const i32 = 0x100;
+    fsONonBlock: const i32 = 0x4;
+    fsOSearch: const i32 = 0x40000000; // O_SEARCH
+    fsEloop: const int = 62;
+}
+
+@target(linux, macos) {
+    func splitPathSegments(p string) []string {
+        segs := []string{};
+        pos := 0;
+        for (pos < len(p)) {
+            for (pos < len(p) && p[pos] == '/') pos++;
+            if (pos >= len(p)) break;
+            slash := index(p[pos:], "/");
+            seg := slash >= 0 ? p[pos:pos + slash] : p[pos:];
+            segs.append(seg);
+            if (slash < 0) break;
+            pos += slash + 1;
+        }
+        return segs;
+    }
+
+    func stripRootPrefix(target string, root string) string {
+        if (target == root) return "";
+        if (root == "/") return target[1:];
+        if (len(target) > len(root) && target[len(root)] == '/') return target[len(root) + 1:];
+        return target[len(root):];
+    }
+
+    // openConfinedPosix opens rel relative to rootFd component-by-component with
+    // O_NOFOLLOW so symlinks are explicitly resolved and confined to rootFd
+    // without TOCTOU path re-resolution. Returns (fd, 0) on success or
+    // (-1, httpStatus) on failure.
+    func openConfinedPosix(rootFd i32, rootDir string, rootReal string, rel string) (i32, int) {
+        stack := []i32{rootFd};
+        sp := &stack;
+        defer func() {
+            for (i := 1; i < len(*sp); i++) native.close((*sp)[i]);
+        }();
+
+        pending := splitPathSegments(rel);
+        mustBeDir := len(rel) > 0 && rel[len(rel) - 1] == '/';
+        symlinks := 0;
+        for (len(pending) > 0) {
+            seg := pending[0];
+            pending = pending[1:];
+            if (seg == "" || seg == ".") continue;
+            if (seg == "..") {
+                if (len(*sp) <= 1) return -1, StatusForbidden;
+                native.close((*sp)[len(*sp) - 1]);
+                (*sp).pop();
+                continue;
+            }
+            isLast := len(pending) == 0;
+            curDir := (*sp)[len(*sp) - 1];
+            segC := native.CString(seg);
+            flags := isLast
+                ? (mustBeDir ? (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch) : (fsONoFollow | fsOCloexec | fsONonBlock))
+                : (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+            fd := native.openat(curDir, segC.data, flags);
+            err := 0;
+            if (fd < 0) {
+                err = native.Errno();
+                if (isLast && !mustBeDir && err == fsEacces) {
+                    // Execute-only (search-only) directory without trailing slash:
+                    // open with O_DIRECTORY | O_PATH/O_SEARCH so fstat can trigger the
+                    // trailing-slash redirect without requiring directory read permission.
+                    fd = native.openat(curDir, segC.data, fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+                }
+            }
+            if (fd >= 0) {
+                if (isLast) return fd, 0;
+                (*sp).append(fd);
+                continue;
+            }
+            if (err == fsEloop || ((!isLast || mustBeDir) && err == fsEnotdir)) {
+                linkBuf := native.Zeroed(4096);
+                n := extern.readlinkat(curDir, segC.data, linkBuf.data, 4095);
+                if (n >= 4095) return -1, StatusForbidden;
+                if (n > 0) {
+                    symlinks++;
+                    if (symlinks > 40) return -1, StatusForbidden;
+                    linkBuf[n] = 0;
+                    linkTarget := native.FromC(native.Address(&linkBuf));
+                    if (isLast && len(linkTarget) > 0 && linkTarget[len(linkTarget) - 1] == '/') {
+                        mustBeDir = true;
+                    }
+                    nextSegs := []string{};
+                    if (len(linkTarget) > 0 && linkTarget[0] == '/') {
+                        relTarget := "";
+                        if (isWithinRoot(linkTarget, rootReal)) {
+                            relTarget = stripRootPrefix(linkTarget, rootReal);
+                        } else if (len(rootDir) > 0 && rootDir[0] == '/' && isWithinRoot(linkTarget, rootDir)) {
+                            relTarget = stripRootPrefix(linkTarget, rootDir);
+                        } else {
+                            return -1, StatusForbidden;
+                        }
+                        for (i := 1; i < len(*sp); i++) native.close((*sp)[i]);
+                        *sp = []i32{rootFd};
+                        nextSegs = splitPathSegments(relTarget);
+                    } else {
+                        nextSegs = splitPathSegments(linkTarget);
+                    }
+                    combined := []string{};
+                    for (_, s := range nextSegs) combined.append(s);
+                    for (_, s := range pending) combined.append(s);
+                    pending = combined;
+                    continue;
+                }
+            }
+            if (err == fsEacces) return -1, StatusForbidden;
+            return -1, StatusNotFound;
+        }
+        dot := native.CString(".");
+        fd := native.openat((*sp)[len(*sp) - 1], dot.data, fsODirectory | fsOCloexec | fsOSearch);
+        if (fd < 0) return -1, StatusNotFound;
+        return fd, 0;
+    }
+
+    func readAllPosixFd(fd i32) Result<string> {
+        out := []i8{};
+        chunk := native.Zeroed(16384);
+        for (;;) {
+            n := native.read(fd, chunk.data, 16384 -> uint);
+            if (n < 0) {
+                if (native.Errno() == fsEintr) continue;
+                return Result<string>.error("http: read failed");
+            }
+            if (n == 0) break;
+            for (i := 0; i < n; i++) out.append(chunk[i]);
+        }
+        return Result<string>.value(out -> string);
+    }
+
+    func serveConfinedPosix(w ResponseWriter, r *Request, rootDir string, rel string) {
+        rootRealRes := os.Realpath(rootDir);
+        if (rootRealRes.hasError()) { NotFound(w, r); return; }
+        rootReal := rootRealRes.unwrap();
+        rootC := native.CString(rootDir);
+        rootFd := native.openat(fsAtFdCwd, rootC.data, fsODirectory | fsOCloexec | fsOSearch);
+        if (rootFd < 0) { NotFound(w, r); return; }
+        defer native.close(rootFd);
+
+        fd, status := openConfinedPosix(rootFd, rootDir, rootReal, rel);
+        if (status != 0) {
+            if (status == StatusForbidden) Error(w, "403 forbidden", StatusForbidden);
+            else NotFound(w, r);
+            return;
+        }
+        fdRef := fd;
+        fdPtr := &fdRef;
+        defer func() { if (*fdPtr >= 0) native.close(*fdPtr); }();
+
+        st: native.StatBuf;
+        if (native.fstat(*fdPtr, &st) != 0) { NotFound(w, r); return; }
+        logicalName := rel;
+        if ((st.Mode & 0xf000) == 0x4000) {
+            if (maybeRedirectDirectory(w, r)) return;
+            idxRel := len(rel) > 0 && rel[len(rel) - 1] == '/' ? rel + "index.html" : rel + "/index.html";
+            idxFd, idxStatus := openConfinedPosix(rootFd, rootDir, rootReal, idxRel);
+            if (idxStatus != 0) {
+                if (idxStatus == StatusForbidden) Error(w, "403 forbidden", StatusForbidden);
+                else NotFound(w, r);
+                return;
+            }
+            native.close(*fdPtr);
+            *fdPtr = idxFd;
+            logicalName = "index.html";
+            if (native.fstat(*fdPtr, &st) != 0 || (st.Mode & 0xf000) != 0x8000) {
+                NotFound(w, r);
+                return;
+            }
+        } else if ((st.Mode & 0xf000) != 0x8000) {
+            NotFound(w, r);
+            return;
+        }
+        data := readAllPosixFd(*fdPtr);
+        if (data.hasError()) { NotFound(w, r); return; }
+        ServeContent(w, r, logicalName, data.unwrap());
+    }
+}
+
+@target(windows) {
+    extern *void CreateFileW(buffer<const u16> name, u32 access, u32 shareMode, *void security, u32 disposition, u32 flags, *void template);
+    extern u32 GetFinalPathNameByHandleW(*void handle, buffer<u16> buf, u32 bufLen, u32 flags);
+    extern u32 GetFileType(*void handle);
+    extern i32 GetFileInformationByHandle(*void handle, *native.ByHandleFileInformation info);
+    extern i32 ReadFile(*void handle, buffer<i8> buf, u32 toRead, *u32 readOut, *void overlapped);
+
+    func windowsFinalPath(h *void) Result<string> {
+        buf := native.Zeroed(65536);
+        n := extern.GetFinalPathNameByHandleW(h, buf.data -> (buffer<u16>), 32768, 0);
+        if (n == 0 || n >= 32768) return Result<string>.error("http: final path failed");
+        return Result<string>.value(native.FromWide(native.Address(&buf), n -> int));
+    }
+
+    func openWindowsConfinedHandle(path string, access u32) (*void, int) {
+        if (path == "" || index(path, "\0") >= 0) return zero(*void), StatusNotFound;
+        wideRes := native.Wide(path);
+        if (wideRes.hasError()) return zero(*void), StatusNotFound;
+        wide := wideRes.unwrap();
+        // FILE_SHARE_READ|WRITE|DELETE (7), OPEN_EXISTING (3), FILE_FLAG_BACKUP_SEMANTICS (0x02000000).
+        h := extern.CreateFileW(wide.data -> (buffer<const u16>), access, 7, zero(*void), 3, 0x02000000, zero(*void));
+        if ((h -> int) == -1 || (h -> int) == 0) {
+            code := native.GetLastError();
+            if (code == 5) return zero(*void), StatusForbidden;
+            return zero(*void), StatusNotFound;
+        }
+        return h, 0;
+    }
+
+    func readAllWindowsHandle(h *void) Result<string> {
+        out := []i8{};
+        chunk := native.Zeroed(16384);
+        for (;;) {
+            got: u32 = 0;
+            ok := extern.ReadFile(h, chunk.data, 16384, &got, zero(*void));
+            if (ok == 0) return Result<string>.error("http: read failed");
+            if (got == 0) break;
+            for (i := 0; i < (got -> int); i++) out.append(chunk[i]);
+        }
+        return Result<string>.value(out -> string);
+    }
+
+    func windowsJoinRootRel(root string, rel string) string {
+        out := []i8{};
+        for (i := 0; i < len(rel); i++) {
+            if (rel[i] == '/') {
+                if (len(out) == 0 || out[len(out) - 1] != ('\\' -> i8)) out.append('\\' -> i8);
+            } else {
+                out.append(rel[i] -> i8);
+            }
+        }
+        winRel := out -> string;
+        if (root == "/" || root == "\\") return winRel;
+        if (len(root) > 0 && root[len(root) - 1] == '\\' && len(winRel) > 0 && winRel[0] == '\\') {
+            return root + winRel[1:];
+        }
+        return root + winRel;
+    }
+
+    func windowsSameFileIdentity(a native.ByHandleFileInformation, b native.ByHandleFileInformation) bool {
+        return a.VolumeSerialNumber == b.VolumeSerialNumber &&
+            a.IndexHigh == b.IndexHigh &&
+            a.IndexLow == b.IndexLow;
+    }
+
+    // windowsPathWithinRoot verifies that targetFinal is inside rootFinal AND
+    // that the matched root-length ancestor has the same kernel file identity
+    // as rootInfo (preventing case-collision escapes on case-sensitive NTFS dirs).
+    func windowsPathWithinRoot(targetFinal string, targetInfo native.ByHandleFileInformation, rootFinal string, rootInfo native.ByHandleFileInformation) bool {
+        if (!isWithinRoot(targetFinal, rootFinal)) return false;
+        if (lower(targetFinal) == lower(rootFinal)) {
+            return windowsSameFileIdentity(targetInfo, rootInfo);
+        }
+        ancPath := targetFinal[:len(rootFinal)];
+        ancH, ancStatus := openWindowsConfinedHandle(ancPath, 0x80); // FILE_READ_ATTRIBUTES
+        if (ancStatus != 0) return false;
+        defer native.CloseHandle(ancH);
+        ancInfo: native.ByHandleFileInformation;
+        if (extern.GetFileInformationByHandle(ancH, &ancInfo) == 0) return false;
+        return windowsSameFileIdentity(ancInfo, rootInfo);
+    }
+
+    func serveConfinedWindows(w ResponseWriter, r *Request, rootDir string, rel string) {
+        rootForRes := rootDir;
+        if (len(rootForRes) == 2 && rootForRes[1] == ':' &&
+            ((rootForRes[0] >= 'a' && rootForRes[0] <= 'z') || (rootForRes[0] >= 'A' && rootForRes[0] <= 'Z'))) {
+            rootForRes = rootForRes + "\\";
+        }
+        rootH, rootStatus := openWindowsConfinedHandle(rootForRes, 0x80); // FILE_READ_ATTRIBUTES
+        if (rootStatus != 0) { NotFound(w, r); return; }
+        rootFinalRes := windowsFinalPath(rootH);
+        rootInfo: native.ByHandleFileInformation;
+        rootInfoOk := extern.GetFileInformationByHandle(rootH, &rootInfo) != 0;
+        native.CloseHandle(rootH);
+        if (rootFinalRes.hasError() || !rootInfoOk || (rootInfo.Attributes & 0x10) == 0) { NotFound(w, r); return; }
+        rootFinal := rootFinalRes.unwrap();
+
+        full := windowsJoinRootRel(rootForRes, rel);
+        h, status := openWindowsConfinedHandle(full, 0x80000000); // GENERIC_READ
+        if (status != 0) {
+            if (status == StatusForbidden) Error(w, "403 forbidden", StatusForbidden);
+            else NotFound(w, r);
+            return;
+        }
+        hRef := h;
+        hPtr := &hRef;
+        defer func() { if (((*hPtr) -> int) != 0 && ((*hPtr) -> int) != -1) native.CloseHandle(*hPtr); }();
+
+        if (extern.GetFileType(*hPtr) != 1) { NotFound(w, r); return; } // FILE_TYPE_DISK
+        targetFinalRes := windowsFinalPath(*hPtr);
+        if (targetFinalRes.hasError()) { NotFound(w, r); return; }
+        targetFinal := targetFinalRes.unwrap();
+        info: native.ByHandleFileInformation;
+        if (extern.GetFileInformationByHandle(*hPtr, &info) == 0) { NotFound(w, r); return; }
+        if (!windowsPathWithinRoot(targetFinal, info, rootFinal, rootInfo)) {
+            Error(w, "403 forbidden", StatusForbidden);
+            return;
+        }
+
+        logicalName := rel;
+        if ((info.Attributes & 0x10) != 0) { // FILE_ATTRIBUTE_DIRECTORY
+            if (maybeRedirectDirectory(w, r)) return;
+            sep := len(targetFinal) > 0 && targetFinal[len(targetFinal) - 1] == '\\' ? "" : "\\";
+            idxH, idxStatus := openWindowsConfinedHandle(targetFinal + sep + "index.html", 0x80000000);
+            if (idxStatus != 0) {
+                if (idxStatus == StatusForbidden) Error(w, "403 forbidden", StatusForbidden);
+                else NotFound(w, r);
+                return;
+            }
+            native.CloseHandle(*hPtr);
+            *hPtr = idxH;
+            logicalName = "index.html";
+            if (extern.GetFileType(*hPtr) != 1) { NotFound(w, r); return; }
+            idxFinalRes := windowsFinalPath(*hPtr);
+            if (idxFinalRes.hasError()) { NotFound(w, r); return; }
+            if (extern.GetFileInformationByHandle(*hPtr, &info) == 0) { NotFound(w, r); return; }
+            if (!windowsPathWithinRoot(idxFinalRes.unwrap(), info, rootFinal, rootInfo)) {
+                Error(w, "403 forbidden", StatusForbidden);
+                return;
+            }
+            if ((info.Attributes & 0x10) != 0) {
+                NotFound(w, r);
+                return;
+            }
+        }
+        data := readAllWindowsHandle(*hPtr);
+        if (data.hasError()) { NotFound(w, r); return; }
+        ServeContent(w, r, logicalName, data.unwrap());
+    }
+}
+
+// ServeFile replies to the request with the contents of the named file.
+func ServeFile(w ResponseWriter, r *Request, filePath string) {
+    if (filePath == "" || index(filePath, "\0") >= 0) {
+        NotFound(w, r);
+        return;
+    }
+    target := filePath;
+    logicalName := filePath;
+    info := os.Stat(target);
+    if (info.hasError()) {
+        NotFound(w, r);
+        return;
+    }
+    if (info.unwrap().IsDir()) {
+        if (maybeRedirectDirectory(w, r)) return;
+        sep := len(target) > 0 && (target[len(target) - 1] == '/' || target[len(target) - 1] == '\\') ? "" : "/";
+        target = target + sep + "index.html";
+        logicalName = "index.html";
+        idxInfo := os.Stat(target);
+        if (idxInfo.hasError() || idxInfo.unwrap().IsDir()) {
+            NotFound(w, r);
+            return;
+        }
+    }
+    data := os.ReadFile(target);
+    if (data.hasError()) {
+        NotFound(w, r);
+        return;
+    }
+    ServeContent(w, r, logicalName, data.unwrap());
+}
+
+// FileServer returns a Handler that serves HTTP requests with the contents
+// of the filesystem directory rooted at rootDir, confining symlink and junction
+// resolution within rootDir via handle-based opens.
+func FileServer(rootDir string) Handler {
+    root := rootDir == "" ? "." : rootDir;
+    for (len(root) > 1 && root[len(root) - 1] == '/') root = root[:len(root) - 1];
+    fn := func(w ResponseWriter, r *Request) {
+        rawPath := requestPath(r);
+        decoded := percentDecodePath(rawPath);
+        if (decoded.hasError()) {
+            Error(w, "400 bad request", StatusBadRequest);
+            return;
+        }
+        rel := decoded.unwrap();
+        if (len(rel) == 0 || rel[0] != '/') {
+            Error(w, "400 bad request", StatusBadRequest);
+            return;
+        }
+        if (!isSafeRelativeSubpath(rel)) {
+            Error(w, "403 forbidden", StatusForbidden);
+            return;
+        }
+        @target(linux, macos) { serveConfinedPosix(w, r, root, rel); return; }
+        @target(windows) { serveConfinedWindows(w, r, root, rel); return; }
+        NotFound(w, r);
+    };
+    return fn -> HandlerFunc;
+}

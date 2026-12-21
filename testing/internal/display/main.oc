@@ -328,6 +328,6 @@ func main() int {
     model := display{events: events, packageName: args[1], color: args[2] == "1", showSkipped: args[3] == "1", width: 80, height: 24, follow: true};
     program := tui.NewProgram(&model);
     result := program.Run();
-    if (result == Result<tui.Model>.error) { io.Println("ocean test: live display: ", result.(Result<tui.Model>.error)); return 2; }
+    if (result.hasError()) { io.Println("ocean test: live display: ", result.error()); return 2; }
     return model.cancelled ? 130 : (model.broken ? 2 : 0);
 }

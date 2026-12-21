@@ -14,17 +14,15 @@ func Print(items ...any) Result<int> {
 }
 // Println behaves like Print and adds a newline.
 func Println(items ...any) Result<int> {
-    written := Print(items...);
-    if (written == Result<int>.error) return written;
-    newline := writeStdout("\n");
-    if (newline == Result<int>.error) return newline;
-    return Result<int>.value(written.unwrap() + newline.unwrap());
+    written := try Print(items...);
+    newline := try writeStdout("\n");
+    return .value(written + newline);
 }
 // Printf panics if the number of arguments differs from the number of {}
 // placeholders. Write failures return errors.
 func Printf(format string, items ...any) Result<int> {
     forward panic formatted := Sprintf(format, items...);
-    if (formatted == Result<string>.error) return Result<int>.error(formatted.(Result<string>.error));
+    if (formatted.hasError()) return .error(formatted.error());
     return Print(formatted.unwrap());
 }
 // Printfln behaves like Printf and adds a newline.

@@ -20,7 +20,7 @@ ModePerm: const int = 511;       // permission bits (0777)
 // and permission bits. The lowercase fields are the file's identity, for
 // SameFile only: a device and inode on Linux and macOS, a volume serial number
 // and 128-bit file ID on Windows.
-struct FileInfo { Name string; Size int; Mode int; ModTime int; device int; inode int; inodeHigh int; identified bool; }
+struct FileInfo { Name string; Size int; Mode int; ModTime int; @private device int; @private inode int; @private inodeHigh int; @private identified bool; }
 
 // SameFile reports whether a and b, from Stat or Lstat, describe the same
 // file: one reached by two paths, through a symbolic or hard link. It is

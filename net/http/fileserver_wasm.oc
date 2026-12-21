@@ -1,0 +1,15 @@
+@target(wasm)
+package http;
+
+// ServeFile is unavailable on WebAssembly (no direct filesystem access).
+func ServeFile(w ResponseWriter, r *Request, filePath string) {
+    Error(w, "http: file serving is not supported on WebAssembly", StatusNotImplemented);
+}
+
+// FileServer is unavailable on WebAssembly (no direct filesystem access).
+func FileServer(rootDir string) Handler {
+    fn := func(w ResponseWriter, r *Request) {
+        Error(w, "http: file serving is not supported on WebAssembly", StatusNotImplemented);
+    };
+    return fn -> HandlerFunc;
+}

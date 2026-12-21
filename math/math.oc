@@ -5,16 +5,11 @@ E: const float = 2.71828182845904523536028747135266250;
 Ln2: const float = 0.693147180559945309417232121458176568;
 Sqrt2: const float = 1.41421356237309504880168872420969808;
 
+union float64Bits { f float; u uint; }
 // Float64bits returns the IEEE binary64 bit pattern of x.
-func Float64bits(x float) uint {
-    raw: *void = &x;
-    return *(raw -> (*uint));
-}
+func Float64bits(x float) uint { return float64Bits{f: x}.u; }
 // Float64frombits returns the float with the IEEE binary64 bit pattern bits.
-func Float64frombits(bits uint) float {
-    raw: *void = &bits;
-    return *(raw -> (*float));
-}
+func Float64frombits(bits uint) float { return float64Bits{u: bits}.f; }
 // NaN returns a quiet not-a-number value.
 func NaN() float { return Float64frombits(9221120237041090560); }
 // Inf returns positive infinity if sign >= 0, negative infinity otherwise.

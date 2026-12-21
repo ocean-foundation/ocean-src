@@ -1,0 +1,355 @@
+package http;
+
+// hexDigit returns the uppercase hexadecimal character for n in 0..15.
+func hexDigit(n int) i8 {
+    digits := "0123456789ABCDEF";
+    return digits[n];
+}
+
+func fromHex(c i8) int {
+    if (c >= '0' && c <= '9') return (c - '0') -> int;
+    if (c >= 'a' && c <= 'f') return (c - 'a' + 10) -> int;
+    if (c >= 'A' && c <= 'F') return (c - 'A' + 10) -> int;
+    return -1;
+}
+
+func isUnreserved(c i8) bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+// PercentEncode percent-encodes s for use in URL query components.
+func PercentEncode(s string) string {
+    out := []i8{};
+    for (_, c := range s) {
+        if (isUnreserved(c)) {
+            out.append(c);
+        } else if (c == ' ') {
+            out.append('+');
+        } else {
+            b := (c -> u8) -> int;
+            out.append('%', hexDigit(b >> 4), hexDigit(b & 15));
+        }
+    }
+    return out -> string;
+}
+
+// PercentDecode decodes a percent-encoded URL query component (treating '+' as space).
+func PercentDecode(s string) Result<string> {
+    return percentDecodeImpl(s, true);
+}
+
+func percentDecodePath(s string) Result<string> {
+    return percentDecodeImpl(s, false);
+}
+
+func percentDecodeImpl(s string, plusAsSpace bool) Result<string> {
+    out := []i8{};
+    i := 0;
+    for (i < len(s)) {
+        c := s[i];
+        if (plusAsSpace && c == '+') {
+            out.append(' ');
+            i++;
+            continue;
+        }
+        if (c == '%') {
+            if (i + 2 >= len(s)) return Result<string>.error("http: truncated percent escape");
+            hi := fromHex(s[i + 1]);
+            lo := fromHex(s[i + 2]);
+            if (hi < 0 || lo < 0) return Result<string>.error("http: invalid percent escape");
+            out.append(((hi << 4) | lo) -> i8);
+            i += 3;
+            continue;
+        }
+        out.append(c);
+        i++;
+    }
+    return Result<string>.value(out -> string);
+}
+
+// QueryParse parses a URL-encoded query string (such as "a=1&b=2&a=3").
+func QueryParse(raw string) map[string][]string {
+    out := make(map[string][]string);
+    if (raw == "") return out;
+    pos := 0;
+    for (pos <= len(raw)) {
+        amp := index(raw[pos:], "&");
+        pair := amp >= 0 ? raw[pos:pos + amp] : raw[pos:];
+        if (pair != "") {
+            eq := index(pair, "=");
+            rawKey := eq >= 0 ? pair[:eq] : pair;
+            rawVal := eq >= 0 ? pair[eq + 1:] : "";
+            k := PercentDecode(rawKey).unwrapOrElse(rawKey);
+            v := PercentDecode(rawVal).unwrapOrElse(rawVal);
+            vals, ok := out[k];
+            if (!ok) vals = []string{};
+            vals.append(v);
+            out[k] = vals;
+        }
+        if (amp < 0) break;
+        pos += amp + 1;
+    }
+    return out;
+}
+
+// QueryEncode encodes key-value pairs into a URL-encoded query string.
+func QueryEncode(values map[string][]string) string {
+    out := "";
+    first := true;
+    for (key, vals := range values) {
+        ek := PercentEncode(key);
+        for (_, val := range vals) {
+            if (!first) out += "&";
+            first = false;
+            out += ek + "=" + PercentEncode(val);
+        }
+    }
+    return out;
+}
+
+// Base64Encode encodes raw bytes in s using standard Base64 with '=' padding.
+func Base64Encode(s string) string {
+    alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out := []i8{};
+    n := len(s);
+    i := 0;
+    for (i < n) {
+        b0 := (s[i] -> u8) -> int;
+        b1 := i + 1 < n ? ((s[i + 1] -> u8) -> int) : 0;
+        b2 := i + 2 < n ? ((s[i + 2] -> u8) -> int) : 0;
+        triple := (b0 << 16) | (b1 << 8) | b2;
+        out.append(alphabet[(triple >> 18) & 63]);
+        out.append(alphabet[(triple >> 12) & 63]);
+        out.append(i + 1 < n ? alphabet[(triple >> 6) & 63] : '=');
+        out.append(i + 2 < n ? alphabet[triple & 63] : '=');
+        i += 3;
+    }
+    return out -> string;
+}
+
+func base64Value(c i8) int {
+    if (c >= 'A' && c <= 'Z') return (c - 'A') -> int;
+    if (c >= 'a' && c <= 'z') return (c - 'a' + 26) -> int;
+    if (c >= '0' && c <= '9') return (c - '0' + 52) -> int;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+// Base64Decode decodes a standard Base64-encoded string.
+func Base64Decode(s string) Result<string> {
+    if (len(s) % 4 != 0) return Result<string>.error("http: invalid base64 length");
+    out := []i8{};
+    i := 0;
+    for (i < len(s)) {
+        c0 := s[i]; c1 := s[i + 1]; c2 := s[i + 2]; c3 := s[i + 3];
+        v0 := base64Value(c0); v1 := base64Value(c1);
+        if (v0 < 0 || v1 < 0) return Result<string>.error("http: invalid base64 character");
+        pad2 := c2 == '='; pad3 := c3 == '=';
+        if (pad2 && !pad3) return Result<string>.error("http: invalid base64 padding");
+        if ((pad2 || pad3) && i + 4 != len(s)) return Result<string>.error("http: premature base64 padding");
+        v2 := pad2 ? 0 : base64Value(c2);
+        v3 := pad3 ? 0 : base64Value(c3);
+        if (v2 < 0 || v3 < 0) return Result<string>.error("http: invalid base64 character");
+        triple := (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.append(((triple >> 16) & 255) -> i8);
+        if (!pad2) out.append(((triple >> 8) & 255) -> i8);
+        if (!pad3) out.append((triple & 255) -> i8);
+        i += 4;
+    }
+    return Result<string>.value(out -> string);
+}
+
+// isValidIPv4 reports whether s is a strict dotted-quad IPv4 literal (no leading zeros).
+func isValidIPv4(s string) bool {
+    if (s == "") return false;
+    octets := 0;
+    pos := 0;
+    for (pos <= len(s)) {
+        dot := index(s[pos:], ".");
+        seg := dot >= 0 ? s[pos:pos + dot] : s[pos:];
+        if (len(seg) == 0 || len(seg) > 3) return false;
+        if (len(seg) > 1 && seg[0] == '0') return false;
+        val := 0;
+        for (_, c := range seg) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + ((c - '0') -> int);
+        }
+        if (val > 255) return false;
+        octets++;
+        if (dot < 0) break;
+        pos += dot + 1;
+    }
+    return octets == 4;
+}
+
+// isValidIPv6 reports whether host is a syntactically valid IPv6 literal,
+// including IPv4-embedded forms such as ::ffff:192.0.2.1.
+func isValidIPv6(host string) bool {
+    if (host == "") return false;
+    if (host == "::") return true;
+    dbl := index(host, "::");
+    if (dbl >= 0 && index(host[dbl + 2:], "::") >= 0) return false;
+    leftStr := dbl >= 0 ? host[:dbl] : host;
+    rightStr := dbl >= 0 ? host[dbl + 2:] : "";
+    leftCount := 0;
+    rightCount := 0;
+    if (leftStr != "") {
+        pos := 0;
+        for (pos <= len(leftStr)) {
+            colon := index(leftStr[pos:], ":");
+            seg := colon >= 0 ? leftStr[pos:pos + colon] : leftStr[pos:];
+            if (index(seg, ".") >= 0) {
+                if (dbl >= 0 || colon >= 0 || !isValidIPv4(seg)) return false;
+                leftCount += 2;
+            } else {
+                if (len(seg) == 0 || len(seg) > 4) return false;
+                for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+                leftCount++;
+            }
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    if (rightStr != "") {
+        pos := 0;
+        for (pos <= len(rightStr)) {
+            colon := index(rightStr[pos:], ":");
+            seg := colon >= 0 ? rightStr[pos:pos + colon] : rightStr[pos:];
+            if (index(seg, ".") >= 0) {
+                if (colon >= 0 || !isValidIPv4(seg)) return false;
+                rightCount += 2;
+            } else {
+                if (len(seg) == 0 || len(seg) > 4) return false;
+                for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+                rightCount++;
+            }
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    total := leftCount + rightCount;
+    if (dbl < 0) return total == 8;
+    return total <= 7;
+}
+
+// removeDotSegments normalizes "." and ".." segments per RFC 3986 §5.2.4
+// without decoding percent-encoded characters or collapsing empty segments.
+func removeDotSegments(p string) string {
+    if (p == "") return "/";
+    in := p;
+    out := []string{};
+    for (len(in) > 0) {
+        if (len(in) >= 3 && in[:3] == "../") {
+            in = in[3:];
+        } else if (len(in) >= 2 && in[:2] == "./") {
+            in = in[2:];
+        } else if (len(in) >= 3 && in[:3] == "/./") {
+            in = "/" + in[3:];
+        } else if (in == "/.") {
+            in = "/";
+        } else if (len(in) >= 4 && in[:4] == "/../") {
+            in = "/" + in[4:];
+            if (len(out) > 0) out.pop();
+        } else if (in == "/..") {
+            in = "/";
+            if (len(out) > 0) out.pop();
+        } else if (in == "." || in == "..") {
+            in = "";
+        } else {
+            start := in[0] == '/' ? 1 : 0;
+            slash := index(in[start:], "/");
+            if (slash >= 0) {
+                end := start + slash;
+                out.append(in[:end]);
+                in = in[end:];
+            } else {
+                out.append(in);
+                in = "";
+            }
+        }
+    }
+    if (len(out) == 0) return "/";
+    res := "";
+    for (_, seg := range out) res += seg;
+    if (len(res) == 0 || res[0] != '/') res = "/" + res;
+    return res;
+}
+
+func uriSchemePrefix(raw string) string {
+    if (len(raw) == 0) return "";
+    c0 := raw[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))) return "";
+    for (i := 1; i < len(raw); i++) {
+        c := raw[i];
+        if (c == ':') return lower(raw[:i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+            return "";
+    }
+    return "";
+}
+
+// resolveRedirectURL resolves a Location header value against baseURL per RFC 3986.
+func resolveRedirectURL(baseURL string, location string) Result<string> {
+    if (location == "") return Result<string>.error("http: empty redirect location");
+    locScheme := uriSchemePrefix(location);
+    if (locScheme != "") {
+        if (locScheme != "http" && locScheme != "https")
+            return Result<string>.error("http: unsupported redirect scheme");
+        if (len(location) < len(locScheme) + 3 || location[len(locScheme):len(locScheme) + 3] != "://")
+            return Result<string>.error("http: invalid redirect URL");
+        normalized := locScheme + location[len(locScheme):];
+        parsedLoc := parseURL(normalized);
+        if (parsedLoc.hasError()) return Result<string>.error(parsedLoc.error());
+        lt := parsedLoc.unwrap();
+        q := index(lt.path, "?");
+        p := q >= 0 ? removeDotSegments(lt.path[:q]) + lt.path[q:] : removeDotSegments(lt.path);
+        return Result<string>.value(lt.scheme + "://" + lt.authority + p);
+    }
+    parsed := parseURL(baseURL);
+    if (parsed.hasError()) return Result<string>.error(parsed.error());
+    t := parsed.unwrap();
+    scheme := t.scheme;
+    if (len(location) >= 2 && location[:2] == "//") {
+        normalized := scheme + ":" + location;
+        parsedLoc := parseURL(normalized);
+        if (parsedLoc.hasError()) return Result<string>.error(parsedLoc.error());
+        lt := parsedLoc.unwrap();
+        q := index(lt.path, "?");
+        p := q >= 0 ? removeDotSegments(lt.path[:q]) + lt.path[q:] : removeDotSegments(lt.path);
+        return Result<string>.value(lt.scheme + "://" + lt.authority + p);
+    }
+    // Strip fragment from location before resolving.
+    loc := location;
+    frag := index(loc, "#");
+    if (frag >= 0) loc = loc[:frag];
+    if (loc == "") {
+        // Fragment-only reference keeps base path and base query intact.
+        return Result<string>.value(scheme + "://" + t.authority + t.path);
+    }
+    basePath := t.path;
+    bq := index(basePath, "?");
+    if (bq >= 0) basePath = basePath[:bq];
+    if (loc[0] == '?') {
+        // Query-only reference keeps base path and replaces query.
+        return Result<string>.value(scheme + "://" + t.authority + removeDotSegments(basePath) + loc);
+    }
+    locPath := loc;
+    locQuery := "";
+    lq := index(loc, "?");
+    if (lq >= 0) {
+        locPath = loc[:lq];
+        locQuery = loc[lq:];
+    }
+    merged := "";
+    if (locPath[0] == '/') {
+        merged = removeDotSegments(locPath);
+    } else {
+        lastSlash := -1;
+        for (i := 0; i < len(basePath); i++) { if (basePath[i] == '/') lastSlash = i; }
+        dir := lastSlash >= 0 ? basePath[:lastSlash + 1] : "/";
+        merged = removeDotSegments(dir + locPath);
+    }
+    return Result<string>.value(scheme + "://" + t.authority + merged + locQuery);
+}

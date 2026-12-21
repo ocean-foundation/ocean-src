@@ -1,7 +1,7 @@
 package os;
 
 // Copies share a registry identity, so Close invalidates every copy safely.
-struct File { slot int; generation int; }
+struct File { @private slot int; @private generation int; }
 struct fileRecord { handle int; readable bool; writable bool; closed bool; generation int; binary bool; readEnded bool; seekVersion int; }
 files: []fileRecord;
 

@@ -11,7 +11,7 @@ extern void ocean_threads_group_destroy(*void state);
 extern void ocean_threads_group_close(*void state);
 
 // Zero values are ready to use. Keep at a stable address; never copy after use.
-struct Mutex { state uint; }
+struct Mutex { @private state uint; }
 // Lock waits until the mutex is unlocked and locks it.
 func (mutex *Mutex) Lock() { extern.ocean_threads_mutex_lock(&mutex.state); }
 // TryLock locks the mutex if it is unlocked and reports whether it did.
@@ -27,7 +27,7 @@ func (mutex *Mutex) Destroy() { extern.ocean_threads_mutex_destroy(&mutex.state)
 func (mutex *Mutex) Close() { extern.ocean_threads_mutex_close(&mutex.state); }
 
 // Add work before spawning it. Reuse only after previous Wait calls return.
-struct WaitGroup { state uint; }
+struct WaitGroup { @private state uint; }
 // Add adds delta to the count of unfinished work. It panics if the count
 // would go negative or overflow.
 func (group *WaitGroup) Add(delta int) {

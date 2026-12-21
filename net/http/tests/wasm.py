@@ -35,6 +35,13 @@ func main() int {
     if (!canceled.hasError() || canceled.error() != "http: request canceled") return 3;
     missing := http.Get("https://example.com");
     if (!missing.hasError() || missing.error() != "http: WebAssembly requires a host-supplied RoundTripper") return 4;
+    jar := http.NewCookieJar();
+    jar.SetCookies("https://example.com/", []http.Cookie{
+        http.Cookie{Name: "fresh", Value: "1", MaxAge: 60},
+        http.Cookie{Name: "old", Value: "0", Expires: "Thu, 01 Jan 1970 00:00:01 GMT"}
+    });
+    gotCookies := jar.Cookies("https://example.com/");
+    if (len(gotCookies) != 1 || gotCookies[0].Name != "fresh") return 5;
     return 0;
 }
 ''')
@@ -81,6 +88,7 @@ const env={
   strlen(p){const bytes=new Uint8Array(instance.exports.memory.buffer);let n=0;
     while(bytes[p+n]!==0)n++;return n;},
   ocean_time_monotonic_ns(){return 1000000000n;},
+  ocean_time_now_ns(){return BigInt(Date.now())*1000000n;},
   longjmp(){throw Error('unexpected longjmp');},
   dprintf(){throw Error('unexpected diagnostic');},
   exit(c){throw Error('unexpected exit '+c);},

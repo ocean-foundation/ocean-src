@@ -1,0 +1,25 @@
+@target(wasm)
+package http;
+
+// WebAssembly is single-threaded; ServeMux lock is a no-op.
+struct muxLock {}
+func (l *muxLock) lock() {}
+func (l *muxLock) unlock() {}
+
+struct serverState {}
+
+func serverListen(s *Server) Result<string> {
+    return Result<string>.error("http: server is not supported on WebAssembly");
+}
+
+func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
+    return Result<bool>.error("http: server is not supported on WebAssembly");
+}
+
+func serverClose(s *Server) Result<bool> {
+    return Result<bool>.value(true);
+}
+
+func serverShutdown(s *Server, timeout int) Result<bool> {
+    return Result<bool>.value(true);
+}

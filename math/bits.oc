@@ -3,30 +3,33 @@ package math;
 // IEEE bit patterns of the other float types, as Float64bits and
 // Float64frombits give them for float.
 
-func Float32bits(x f32) u32 { raw: *void = &x; return *(raw -> (*u32)); }
-func Float32frombits(bits u32) f32 { raw: *void = &bits; return *(raw -> (*f32)); }
+union float32Bits { f f32; u u32; }
+func Float32bits(x f32) u32 { return float32Bits{f: x}.u; }
+func Float32frombits(bits u32) f32 { return float32Bits{u: bits}.f; }
 
 // Float16bits and Float16frombits use IEEE binary16 (f16).
-func Float16bits(x f16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
-func Float16frombits(bits u16) f16 { raw: *void = &bits; return *(raw -> (*f16)); }
+union float16Bits { f f16; u u16; }
+func Float16bits(x f16) u16 { return float16Bits{f: x}.u; }
+func Float16frombits(bits u16) f16 { return float16Bits{u: bits}.f; }
 
 // BFloat16bits and BFloat16frombits use bfloat16 (bf16): the top half of a
 // binary32.
-func BFloat16bits(x bf16) u16 { raw: *void = &x; return *(raw -> (*u16)); }
-func BFloat16frombits(bits u16) bf16 { raw: *void = &bits; return *(raw -> (*bf16)); }
+union bfloat16Bits { f bf16; u u16; }
+func BFloat16bits(x bf16) u16 { return bfloat16Bits{f: x}.u; }
+func BFloat16frombits(bits u16) bf16 { return bfloat16Bits{u: bits}.f; }
 
 // Float128bits and Float128frombits use IEEE binary128 (f128).
-func Float128bits(x f128) varuint(128) { raw: *void = &x; return *(raw -> (*varuint(128))); }
-func Float128frombits(bits varuint(128)) f128 { raw: *void = &bits; return *(raw -> (*f128)); }
+union float128Bits { f f128; u varuint(128); }
+func Float128bits(x f128) varuint(128) { return float128Bits{f: x}.u; }
+func Float128frombits(bits varuint(128)) f128 { return float128Bits{u: bits}.f; }
 
 @target(x86_64) {
     // Float80bits and Float80frombits use the x87 80-bit format (f80) in the
     // low 80 bits: a 64-bit significand with an explicit leading bit, then
     // the 15-bit exponent and the sign.
-    func Float80bits(x f80) varuint(80) { raw: *void = &x; return *(raw -> (*varuint(80))); }
+    union float80Bits { f f80; u varuint(80); raw varuint(128); }
+    func Float80bits(x f80) varuint(80) { return float80Bits{f: x}.u; }
     func Float80frombits(bits varuint(80)) f80 {
-        storage: varuint(128) = bits;
-        raw: *void = &storage;
-        return *(raw -> (*f80));
+        return float80Bits{raw: bits}.f;
     }
 }
