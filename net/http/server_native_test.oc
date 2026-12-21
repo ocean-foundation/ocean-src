@@ -751,9 +751,9 @@ func TestURLAndFileServerEdgeCases(t *testing.T) {
 
         // Execute-only (0111) directory traversal still serves readable files inside it
         execOnly := os.MkdirTemp("ocean-http-execonly-").unwrap();
+        defer func() { os.Chmod(execOnly, 0x1ed); os.RemoveAll(execOnly); }();
         os.WriteFile(execOnly + "/hello.txt", "searchable").unwrap();
         os.Chmod(execOnly, 0x49).unwrap(); // 0111
-        defer func() { os.Chmod(execOnly, 0x1ed); os.RemoveAll(execOnly); }();
         fsExec := FileServer(execOnly);
         rExec: Request; rExec.Method = MethodGet; rExec.Path = "/hello.txt";
         rwExec: bufferedResponseWriter;
