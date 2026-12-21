@@ -202,11 +202,14 @@ single-threaded flag; in-flight cancellation requires an appropriate host
 execution model. Without a transport, requests return the explicit error
 `http: WebAssembly requires a host-supplied RoundTripper`.
 
-The Wasm host must also provide Ocean's usual C-runtime imports and
-`env.ocean_time_monotonic_ns() -> i64` (a JavaScript BigInt). Programs using
-Client.Do generally import this clock even when Timeout is zero, because the
-deadline machinery references it. Use a monotonic clock, not wall-clock time. A browser
-host may derive nanoseconds from performance.now().
+The Wasm host must also provide Ocean's usual C-runtime imports,
+`env.ocean_time_monotonic_ns() -> i64` (a JavaScript BigInt), and
+`env.ocean_time_now_ns() -> i64` (wall-clock Unix nanoseconds as a JavaScript
+BigInt, e.g. `BigInt(Date.now()) * 1000000n`, used by cookie expiration).
+Programs using Client.Do generally import the monotonic clock even when Timeout
+is zero, because the deadline machinery references it. Use a monotonic clock for
+`ocean_time_monotonic_ns`, not wall-clock time. A browser host may derive
+monotonic nanoseconds from performance.now().
 
 ## Validation
 

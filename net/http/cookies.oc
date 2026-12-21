@@ -1,5 +1,8 @@
 package http;
 import "io";
+import "time";
+
+func nowUnixSeconds() int { return time.Now() / time.Second; }
 
 // SameSite controls cross-site cookie delivery.
 enum SameSite {

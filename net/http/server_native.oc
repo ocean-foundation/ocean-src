@@ -10,8 +10,6 @@ struct muxLock { m sync.Mutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
 
-func nowUnixSeconds() int { return time.Now() / time.Second; }
-
 @target(linux, macos) {
     struct pollFd { fd i32; events i16; revents i16; }
     pollIn: const i16 = 1;

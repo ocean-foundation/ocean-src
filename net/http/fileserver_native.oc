@@ -33,6 +33,7 @@ func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal s
         return;
     }
     target := filePath;
+    logicalName := filePath;
     if (rootReal != "") {
         realRes := os.Realpath(target);
         if (realRes.hasError()) { NotFound(w, r); return; }
@@ -49,8 +50,13 @@ func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal s
     }
     if (info.unwrap().IsDir()) {
         // Redirect directory requests missing a trailing slash so relative links work.
-        // Collapse leading slashes so Location never becomes a scheme-relative "//host/".
+        // Reject backslashes and collapse leading slashes so Location never becomes
+        // a scheme-relative "//host/" or "/\host/" open redirect.
         publicPath := r.origPath != "" ? r.origPath : requestPath(r);
+        if (index(publicPath, "\\") >= 0) {
+            Error(w, "400 bad request", StatusBadRequest);
+            return;
+        }
         for (len(publicPath) >= 2 && publicPath[0] == '/' && publicPath[1] == '/') {
             publicPath = publicPath[1:];
         }
@@ -68,6 +74,7 @@ func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal s
         }
         sep := len(target) > 0 && (target[len(target) - 1] == '/' || target[len(target) - 1] == '\\') ? "" : "/";
         target = target + sep + "index.html";
+        logicalName = "index.html";
         if (rootReal != "") {
             idxReal := os.Realpath(target);
             if (idxReal.hasError()) { NotFound(w, r); return; }
@@ -88,7 +95,7 @@ func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal s
         NotFound(w, r);
         return;
     }
-    ServeContent(w, r, target, data.unwrap());
+    ServeContent(w, r, logicalName, data.unwrap());
 }
 
 // ServeFile replies to the request with the contents of the named file.
@@ -118,7 +125,12 @@ func FileServer(rootDir string) Handler {
             Error(w, "403 forbidden", StatusForbidden);
             return;
         }
-        rootRealRes := os.Realpath(root);
+        rootForRes := root;
+        @target(windows) {
+            if (len(root) == 2 && root[1] == ':' && ((root[0] >= 'a' && root[0] <= 'z') || (root[0] >= 'A' && root[0] <= 'Z')))
+                rootForRes = root + "\\";
+        }
+        rootRealRes := os.Realpath(rootForRes);
         if (rootRealRes.hasError()) {
             NotFound(w, r);
             return;

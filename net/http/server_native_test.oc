@@ -637,3 +637,60 @@ func TestRedirectsStreamingCookiesAndIPv6Live(t *testing.T) {
         if (r6.hasError() || r6.unwrap().StatusCode != StatusOK) t.Fatal("IPv6 live request failed");
     }
 }
+
+@target(linux, macos) extern i32 symlink(*const i8 target, *const i8 linkpath);
+
+@test
+func TestURLAndFileServerEdgeCases(t *testing.T) {
+    // IPv4-embedded IPv6 literals
+    if (NewRequest("GET", "http://[::ffff:192.0.2.1]/", "").hasError())
+        t.Fatal("valid IPv4-mapped IPv6 literal was rejected");
+    if (NewRequest("GET", "http://[0:0:0:0:0:ffff:192.0.2.1]/", "").hasError())
+        t.Fatal("valid full IPv4-embedded IPv6 literal was rejected");
+    if (!NewRequest("GET", "http://[::ffff:192.0.2.256]/", "").hasError())
+        t.Fatal("out-of-range IPv4-embedded IPv6 literal was accepted");
+    if (!NewRequest("GET", "http://[::ffff:192.0.2.01]/", "").hasError())
+        t.Fatal("leading-zero IPv4-embedded IPv6 literal was accepted");
+    if (!NewRequest("GET", "http://[192.0.2.1::]/", "").hasError())
+        t.Fatal("misplaced IPv4-embedded IPv6 literal was accepted");
+    if (!NewRequest("GET", "http://[1:2:3:4:5:6::192.0.2.1]/", "").hasError())
+        t.Fatal("too-many-groups IPv4-embedded IPv6 literal was accepted");
+
+    // Redirect resolution preserves empty path segments
+    rAbs := resolveRedirectURL("https://example.com/base/page", "/a//b").unwrap();
+    if (rAbs != "https://example.com/a//b") t.Fatalf("absolute redirect collapsed empty segment: {}", rAbs);
+    rNet := resolveRedirectURL("https://example.com/base/page", "//other.test/x//y").unwrap();
+    if (rNet != "https://other.test/x//y") t.Fatalf("network-path redirect collapsed empty segment: {}", rNet);
+    rRel := resolveRedirectURL("https://example.com/base/page", "sub//item").unwrap();
+    if (rRel != "https://example.com/base/sub//item") t.Fatalf("relative redirect collapsed empty segment: {}", rRel);
+    rDot := resolveRedirectURL("https://example.com/a/b/c", ".././d//e").unwrap();
+    if (rDot != "https://example.com/a/d//e") t.Fatalf("dot-segment redirect mismatch: {}", rDot);
+
+    // ServeFile blocks backslash directory open redirects
+    dir := os.MkdirTemp("ocean-http-edge-").unwrap();
+    defer func() { os.RemoveAll(dir); }();
+    rBackslash: Request;
+    rBackslash.Method = MethodGet;
+    rBackslash.Path = "/\\evil.example";
+    rwBackslash: bufferedResponseWriter;
+    ServeFile(&rwBackslash, &rBackslash, dir);
+    if (rwBackslash.statusCode != StatusBadRequest || rwBackslash.header.Get("Location") != "")
+        t.Fatalf("ServeFile did not reject backslash directory redirect: {} {}", rwBackslash.statusCode, rwBackslash.header.Get("Location"));
+
+    // Logical filename preserved for MIME selection across in-root symlinks
+    @target(linux, macos) {
+        os.WriteFile(dir + "/rawblob", "body { color: blue; }").unwrap();
+        rawPath := (dir + "/rawblob\0") -> []i8;
+        linkPath := (dir + "/style.css\0") -> []i8;
+        if (extern.symlink(&rawPath[0], &linkPath[0]) != 0)
+            t.Fatal("failed to create test symlink");
+        fs := FileServer(dir);
+        rCss: Request;
+        rCss.Method = MethodGet;
+        rCss.Path = "/style.css";
+        rwCss: bufferedResponseWriter;
+        fs.ServeHTTP(&rwCss, &rCss);
+        if (rwCss.statusCode != StatusOK || rwCss.header.Get("Content-Type") != "text/css; charset=utf-8")
+            t.Fatalf("symlink logical MIME type not preserved: {} {}", rwCss.statusCode, rwCss.header.Get("Content-Type"));
+    }
+}

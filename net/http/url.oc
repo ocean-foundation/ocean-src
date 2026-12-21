@@ -161,7 +161,31 @@ func Base64Decode(s string) Result<string> {
     return Result<string>.value(out -> string);
 }
 
-// isValidIPv6 reports whether host is a syntactically valid IPv6 literal.
+// isValidIPv4 reports whether s is a strict dotted-quad IPv4 literal (no leading zeros).
+func isValidIPv4(s string) bool {
+    if (s == "") return false;
+    octets := 0;
+    pos := 0;
+    for (pos <= len(s)) {
+        dot := index(s[pos:], ".");
+        seg := dot >= 0 ? s[pos:pos + dot] : s[pos:];
+        if (len(seg) == 0 || len(seg) > 3) return false;
+        if (len(seg) > 1 && seg[0] == '0') return false;
+        val := 0;
+        for (_, c := range seg) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + ((c - '0') -> int);
+        }
+        if (val > 255) return false;
+        octets++;
+        if (dot < 0) break;
+        pos += dot + 1;
+    }
+    return octets == 4;
+}
+
+// isValidIPv6 reports whether host is a syntactically valid IPv6 literal,
+// including IPv4-embedded forms such as ::ffff:192.0.2.1.
 func isValidIPv6(host string) bool {
     if (host == "") return false;
     if (host == "::") return true;
@@ -176,9 +200,14 @@ func isValidIPv6(host string) bool {
         for (pos <= len(leftStr)) {
             colon := index(leftStr[pos:], ":");
             seg := colon >= 0 ? leftStr[pos:pos + colon] : leftStr[pos:];
-            if (len(seg) == 0 || len(seg) > 4) return false;
-            for (_, c := range seg) { if (fromHex(c) < 0) return false; }
-            leftCount++;
+            if (index(seg, ".") >= 0) {
+                if (dbl >= 0 || colon >= 0 || !isValidIPv4(seg)) return false;
+                leftCount += 2;
+            } else {
+                if (len(seg) == 0 || len(seg) > 4) return false;
+                for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+                leftCount++;
+            }
             if (colon < 0) break;
             pos += colon + 1;
         }
@@ -188,9 +217,14 @@ func isValidIPv6(host string) bool {
         for (pos <= len(rightStr)) {
             colon := index(rightStr[pos:], ":");
             seg := colon >= 0 ? rightStr[pos:pos + colon] : rightStr[pos:];
-            if (len(seg) == 0 || len(seg) > 4) return false;
-            for (_, c := range seg) { if (fromHex(c) < 0) return false; }
-            rightCount++;
+            if (index(seg, ".") >= 0) {
+                if (colon >= 0 || !isValidIPv4(seg)) return false;
+                rightCount += 2;
+            } else {
+                if (len(seg) == 0 || len(seg) > 4) return false;
+                for (_, c := range seg) { if (fromHex(c) < 0) return false; }
+                rightCount++;
+            }
             if (colon < 0) break;
             pos += colon + 1;
         }
@@ -201,34 +235,46 @@ func isValidIPv6(host string) bool {
 }
 
 // removeDotSegments normalizes "." and ".." segments per RFC 3986 §5.2.4
-// without decoding percent-encoded characters.
+// without decoding percent-encoded characters or collapsing empty segments.
 func removeDotSegments(p string) string {
     if (p == "") return "/";
-    segs := []string{};
-    trailingSlash := len(p) > 0 && p[len(p) - 1] == '/';
-    pos := 0;
-    for (pos < len(p)) {
-        for (pos < len(p) && p[pos] == '/') pos++;
-        if (pos >= len(p)) break;
-        slash := index(p[pos:], "/");
-        seg := slash >= 0 ? p[pos:pos + slash] : p[pos:];
-        pos = slash >= 0 ? pos + slash + 1 : len(p);
-        if (seg == ".") {
-            if (pos >= len(p)) trailingSlash = true;
-            continue;
+    in := p;
+    out := []string{};
+    for (len(in) > 0) {
+        if (len(in) >= 3 && in[:3] == "../") {
+            in = in[3:];
+        } else if (len(in) >= 2 && in[:2] == "./") {
+            in = in[2:];
+        } else if (len(in) >= 3 && in[:3] == "/./") {
+            in = "/" + in[3:];
+        } else if (in == "/.") {
+            in = "/";
+        } else if (len(in) >= 4 && in[:4] == "/../") {
+            in = "/" + in[4:];
+            if (len(out) > 0) out.pop();
+        } else if (in == "/..") {
+            in = "/";
+            if (len(out) > 0) out.pop();
+        } else if (in == "." || in == "..") {
+            in = "";
+        } else {
+            start := in[0] == '/' ? 1 : 0;
+            slash := index(in[start:], "/");
+            if (slash >= 0) {
+                end := start + slash;
+                out.append(in[:end]);
+                in = in[end:];
+            } else {
+                out.append(in);
+                in = "";
+            }
         }
-        if (seg == "..") {
-            if (len(segs) > 0) segs.pop();
-            if (pos >= len(p)) trailingSlash = true;
-            continue;
-        }
-        segs.append(seg);
     }
-    if (len(segs) == 0) return "/";
-    out := "";
-    for (_, s := range segs) out += "/" + s;
-    if (trailingSlash) out += "/";
-    return out;
+    if (len(out) == 0) return "/";
+    res := "";
+    for (_, seg := range out) res += seg;
+    if (len(res) == 0 || res[0] != '/') res = "/" + res;
+    return res;
 }
 
 func uriSchemePrefix(raw string) string {
