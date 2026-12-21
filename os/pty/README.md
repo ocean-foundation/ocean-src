@@ -5,13 +5,14 @@ Cross-platform pseudo-terminal (PTY) process management on Linux (`x86_64`,
 `aarch64` via ConPTY). Not available on WebAssembly.
 
 ```ocean
+import "io";
 import "os/exec";
 import "os/pty";
 
 cmd := exec.Command("/bin/sh", "-c", "printf 'hello from tty\\n'");
 session := pty.Start(&cmd, 24, 80).unwrap();
 defer session.Close();
-chunk := session.Readchunk(256).unwrap() -> string;
+output := io.ReadAll(&session).unwrap() -> string;
 session.Wait().unwrap();
 ```
 
@@ -28,6 +29,8 @@ session.Wait().unwrap();
   for `os.PollFiles`; note that direct `os.File` reads on Linux report `EIO` as
   an error rather than EOF when the slave closes), `Writer() os.File`,
   `PollRead() Result<int>`, `Resize(rows, cols int) Result<bool>`,
-  `Wait() Result<int>`, `WaitTimeout(timeout int) Result<int>`,
-  `Poll() Result<bool>`, `Kill() Result<bool>`, `Terminate() Result<bool>`,
+  `Wait() Result<int>` (drain PTY output before or alongside `Wait` so a child
+  writing more than the PTY buffer does not block),
+  `WaitTimeout(timeout int) Result<int>`, `Poll() Result<bool>`,
+  `Kill() Result<bool>`, `Terminate() Result<bool>`,
   `SendSignal(sig int) Result<bool>`, and `Close()`.
