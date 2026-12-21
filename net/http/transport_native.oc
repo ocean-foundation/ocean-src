@@ -100,41 +100,45 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
     if (index(cfg.CertFile, "\0") >= 0) return Result<Response>.error("http: TLS certificate path contains NUL");
     if (index(cfg.KeyFile, "\0") >= 0) return Result<Response>.error("http: TLS key path contains NUL");
     if (index(cfg.ServerName, "\0") >= 0) return Result<Response>.error("http: TLS server name contains NUL");
+    if (index(client.ProxyURL, "\0") >= 0) return Result<Response>.error("http: proxy URL contains NUL");
     if (cfg.KeyFile != "" && cfg.CertFile == "") return Result<Response>.error("http: TLS key file requires certificate file");
-    if (cfg.MinVersion != 0 && cfg.MinVersion != VersionTLS12 && cfg.MinVersion != VersionTLS13)
-        return Result<Response>.error("http: unsupported TLS min version");
-    if (cfg.MaxVersion != 0 && cfg.MaxVersion != VersionTLS12 && cfg.MaxVersion != VersionTLS13)
-        return Result<Response>.error("http: unsupported TLS max version");
-    if (cfg.MinVersion != 0 && cfg.MaxVersion != 0 && cfg.MinVersion > cfg.MaxVersion)
+    if (cfg.MinVersion == TLSVersion.TLS13 && cfg.MaxVersion == TLSVersion.TLS12)
         return Result<Response>.error("http: TLS min version exceeds max version");
-    minVer := cfg.MinVersion == VersionTLS13 ? 7 : 6;
-    maxVer := cfg.MaxVersion == VersionTLS12 ? (6 << 16) : (cfg.MaxVersion == VersionTLS13 ? (7 << 16) : 0);
+    minVer := cfg.MinVersion == TLSVersion.TLS13 ? 7 : 6;
+    maxVer := cfg.MaxVersion == TLSVersion.TLS12 ? (6 << 16) : (cfg.MaxVersion == TLSVersion.TLS13 ? (7 << 16) : 0);
     sslVersion := minVer | maxVer;
     verifyPeer := cfg.InsecureSkipVerify ? 0 : 1;
     verifyHost := cfg.InsecureSkipVerify ? 0 : 2;
     curlURL := request.URL;
+    isHTTPS := len(request.URL) >= 8 && request.URL[:8] == "https://";
+    sniHost := "";
     connectList := zero(*void);
     connectListPtr := &connectList;
     defer func() { if (((*connectListPtr) -> int) != 0) extern.curl_slist_free_all(*connectListPtr); }();
-    if (cfg.ServerName != "" && len(request.URL) >= 8 && request.URL[:8] == "https://") {
-        for (_, c := range cfg.ServerName) {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
-                return Result<Response>.error("http: invalid TLS server name");
-        }
+    if (isHTTPS) {
         parsedTarget := parseURL(request.URL);
         if (parsedTarget.hasError()) return Result<Response>.error(parsedTarget.error());
         pt := parsedTarget.unwrap();
-        curlURL = "https://" + cfg.ServerName + ":" + pt.port + pt.path;
-        entry := (cfg.ServerName + ":" + pt.port + ":" + pt.host + ":" + pt.port + "\0") -> []i8;
-        connectList = extern.curl_slist_append(connectList, entry.data);
-        if ((connectList -> int) == 0) return Result<Response>.error("http: transport allocation failed");
+        sniHost = cfg.ServerName != "" ? cfg.ServerName : pt.host;
+        if (cfg.ServerName != "") {
+            for (_, c := range cfg.ServerName) {
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+                    return Result<Response>.error("http: invalid TLS server name");
+            }
+            curlURL = "https://" + cfg.ServerName + ":" + pt.port + pt.path;
+            connectHost := pt.isIPv6 ? "[" + pt.host + "]" : pt.host;
+            entry := (cfg.ServerName + ":" + pt.port + ":" + connectHost + ":" + pt.port + "\0") -> []i8;
+            connectList = extern.curl_slist_append(connectList, entry.data);
+            if ((connectList -> int) == 0) return Result<Response>.error("http: transport allocation failed");
+        }
     }
     url := (curlURL + "\0") -> []i8;
+    proxyBuf := (client.ProxyURL + "\0") -> []i8;
     ca := (cfg.RootCAFile + "\0") -> []i8;
     cert := (cfg.CertFile + "\0") -> []i8;
     key := (cfg.KeyFile + "\0") -> []i8;
     if (extern.curl_easy_setopt(easy, optURL, url.data) != 0 ||
-        extern.curl_easy_setopt(easy, optProxy, "\0".data) != 0 ||
+        extern.curl_easy_setopt(easy, optProxy, proxyBuf.data) != 0 ||
         !setLong(easy, optConnectOnly, 1) || !setLong(easy, optNoSignal, 1) ||
         !setLong(easy, optVerifyPeer, verifyPeer) || !setLong(easy, optVerifyHost, verifyHost) ||
         !setLong(easy, optSSLVersion, sslVersion) || !setLong(easy, optProtocols, 3) || !setLong(easy, optHTTPVersion, 2))
@@ -222,7 +226,29 @@ func exchange(client Client, request Request, wire string, deadline int) Result<
         text := output -> string;
         state := responseComplete(text, request.Method == "HEAD");
         if (state.hasError()) return Result<Response>.error(state.error());
-        if (state.unwrap()) return parseResponse(text, request.Method == "HEAD");
+        if (state.unwrap()) {
+            parsed := parseResponse(text, request.Method == "HEAD");
+            if (!parsed.hasError() && isHTTPS) {
+                resp := parsed.unwrap();
+                cs: ConnectionState;
+                cs.HandshakeComplete = true;
+                cs.ServerName = sniHost;
+                cs.Version = cfg.MinVersion == TLSVersion.TLS13 ? TLSVersion.TLS13 : (cfg.MaxVersion == TLSVersion.TLS12 ? TLSVersion.TLS12 : TLSVersion.Default);
+                resp.TLS = Optional<ConnectionState>.value(cs);
+                return Result<Response>.value(resp);
+            }
+            return parsed;
+        }
     }
-    return parseResponse(output -> string, request.Method == "HEAD");
+    finalParsed := parseResponse(output -> string, request.Method == "HEAD");
+    if (!finalParsed.hasError() && isHTTPS) {
+        resp := finalParsed.unwrap();
+        cs: ConnectionState;
+        cs.HandshakeComplete = true;
+        cs.ServerName = sniHost;
+        cs.Version = cfg.MinVersion == TLSVersion.TLS13 ? TLSVersion.TLS13 : (cfg.MaxVersion == TLSVersion.TLS12 ? TLSVersion.TLS12 : TLSVersion.Default);
+        resp.TLS = Optional<ConnectionState>.value(cs);
+        return Result<Response>.value(resp);
+    }
+    return finalParsed;
 }

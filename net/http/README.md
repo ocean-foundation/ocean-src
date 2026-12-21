@@ -26,14 +26,17 @@ http.ListenAndServeTLS(":8443", "server.pem", "server.key", mux);
 
 ## API
 
-- `Get(url string)` and `Post(url, contentType, body string)` use a zero-value
-  client and return `Result<Response>`.
-- `NewRequest(method, url, body string) Result<Request>` accepts HTTP/HTTPS URLs.
-  An empty method means GET. Request fields are Method, URL, Header, Body,
-  Cancel, Deadline, and ResponseLimit. The latter two are populated by Do for
-  transports: absolute monotonic nanoseconds (0 means none), and a byte budget.
-  A positive preexisting request Deadline is combined with the client deadline
-  by choosing the earlier one.
+- `Get(url string)`, `Head(url string)`, `Post(url, contentType, body string)`,
+  and `PostForm(url string, data map[string][]string)` use a zero-value client
+  and return `Result<Response>`.
+- `NewRequest(method, url, body string) Result<Request>` accepts HTTP/HTTPS URLs
+  (including bracketed IPv6 literals such as `http://[::1]:8080/path`).
+  An empty method means GET. Request fields include `Method`, `URL`, `Header`,
+  `Body`, `Cancel`, `Deadline`, `ResponseLimit`, `Proto`, `Host`, `RemoteAddr`,
+  `Path`, `RawQuery`, and `TLS Optional<ConnectionState>`. Helper methods include
+  `PathValue(name) Optional<string>`, `Query()`, `QueryValue(key) Optional<string>`,
+  `FormValue(key) Optional<string>`, `Cookies()`, `Cookie(name) Optional<Cookie>`,
+  `SetBasicAuth(user, pass)`, and `BasicAuth() Optional<BasicAuth>`.
 - `NewRequestWithCancel(cancel *Cancellation, method, url, body string)` and
   `request.WithCancel(cancel)` attach a borrowed cancellation token.
 - `Cancellation` has `Cancel()` and `Canceled()`. Its zero value works.
@@ -41,13 +44,19 @@ http.ListenAndServeTLS(":8443", "server.pem", "server.key", mux);
   addresses, do not copy them after use, and keep them alive until every request
   and canceling thread finishes. Cancellation is permanent and idempotent; a
   token can cancel multiple requests. It is independent of threads.Kill.
-- Response has Status (such as `200 OK`), StatusCode, Header, and Body fields.
-  Non-2xx statuses are normal responses. Body.Close is not needed.
-- Client has MaxResponseBytes, Timeout, TLSClientConfig, and Transport fields.
-  Its Do/Get/Post methods return `Result<Response>`.
-- Header's zero value supports Set, Add, Get, Values, and Del. Names are case
-  insensitive. Get returns the first value or an empty string. Values returns
-  an independent array; missing names return an empty array.
+- `Response` has `Status` (such as `200 OK`), `StatusCode`, `Header`, `Trailer`,
+  `Body`, and `TLS Optional<ConnectionState>`, plus `Cookies()` and
+  `Cookie(name) Optional<Cookie>`. Non-2xx statuses are normal responses.
+- `Client` has `MaxResponseBytes`, `Timeout`, `TLSClientConfig`, `Transport`,
+  `RedirectPolicy` (`RedirectPolicy.Follow` / `RedirectPolicy.NoFollow`),
+  `MaxRedirects` (default 10), `CheckRedirect Optional<func(Request, []Response) Result<bool>>`,
+  `Jar CookieJar` (`NewCookieJar()`), and `ProxyURL`.
+- `Header`'s zero value supports `Set`, `Add`, `Get`, `Lookup` (`Optional<string>`),
+  `Values`, and `Del`. Names are case insensitive.
+- URL, query, cookie, and auth helpers: `PercentEncode`, `PercentDecode`,
+  `QueryParse`, `QueryEncode`, `Base64Encode`, `Base64Decode`, `Cookie`,
+  `SameSite` (`Default`, `Lax`, `Strict`, `None`), `ParseSetCookie`,
+  `ParseCookies`, `SetCookie`, `CookieJar`, and `MemoryCookieJar` (`NewCookieJar()`).
 
 ## Server API
 
@@ -55,34 +64,41 @@ The server API follows Go's `net/http` design:
 
 - `ResponseWriter` interface provides `Header() *Header`, `Write(data string) Result<int>`,
   and `WriteHeader(statusCode int)`. Calling `Write` without `WriteHeader` implicitly
-  writes `StatusOK` (200).
+  writes `StatusOK` (200). Live server writers also implement `Flusher` (`Flush() Result<bool>`)
+  for chunked streaming / SSE responses.
 - `Handler` interface provides `ServeHTTP(w ResponseWriter, r *Request)`.
 - `HandlerFunc` (`type HandlerFunc func(ResponseWriter, *Request)`) adapts ordinary
   functions into `Handler` values (`fn -> http.HandlerFunc`).
 - `ServeMux` (`NewServeMux()`) provides thread-safe longest-prefix routing with
-  optional HTTP method prefixes (such as `"GET /items"` and `"POST /items"`, with
-  `"GET"` also matching `"HEAD"`). Non-matching methods receive `405 Method Not Allowed`
-  with an `Allow` header; unknown paths receive `404 Not Found`.
+  optional HTTP method prefixes (`"GET /items"`), host prefixes (`"api.example.com/v1"`),
+  and named path wildcards (`"/users/{id}"`, `"/files/{path...}"`, accessed via
+  `r.PathValue("id")`). Non-matching methods receive `405 Method Not Allowed` with
+  an `Allow` header; unknown paths receive `404 Not Found`.
 - `DefaultServeMux` is used when `Server.Handler` is `null`, with package-level
   `Handle(pattern, handler)` and `HandleFunc(pattern, fn)` helpers.
+- Static files & middleware: `DetectContentType`, `ServeContent` (MIME, `ETag`/`If-None-Match`
+  304, single `Range` 206), `ServeFile`, `FileServer`, `StripPrefix`, and `MaxBytesHandler`.
 - Helper functions: `StatusText(code)`, `Error(w, message, code)`, `NotFound(w, r)`,
   `NotFoundHandler()`, `Redirect(w, r, url, code)`, and `RedirectHandler(url, code)`.
-- Standard `Method*` and `Status*` constants (e.g. `MethodGet`, `StatusOK`,
-  `StatusNotFound`, `StatusMethodNotAllowed`, `StatusInternalServerError`).
-- `Server` struct configures `Addr`, `Handler`, `TLSConfig`, `ReadTimeout`,
-  `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes` (default 64 KiB), and
-  `MaxBodyBytes` (default 16 MiB).
+- Standard `Method*` and `Status*` constants.
+- `Server` struct configures `Addr` (IPv4 or bracketed IPv6 such as `"[::1]:8080"`),
+  `Handler`, `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`,
+  `MaxHeaderBytes` (default 64 KiB), `MaxBodyBytes` (default 16 MiB),
+  `MaxConnections` (default 1024), and `ErrorLog Optional<func(string)>`.
   - `Listen() Result<string>` binds and returns the resolved address (useful with `:0`).
   - `Serve() Result<bool>` and `ServeTLS(certFile, keyFile) Result<bool>` accept and
-    serve HTTP/1.1 (including keep-alive and chunked request bodies) concurrently,
-    recovering handler panics with `500 Internal Server Error`.
+    serve HTTP/1.1 (including keep-alive, chunked request/response bodies, and
+    per-connection `Request.Cancel`) concurrently, recovering handler panics with
+    `500 Internal Server Error`.
   - `ListenAndServe()` / `ListenAndServeTLS(certFile, keyFile)` and top-level
     `ListenAndServe(addr, handler)` / `ListenAndServeTLS(addr, certFile, keyFile, handler)`.
-  - `Close()` immediately stops accepting and signals active connections to stop.
-  - `Shutdown(timeout int)` stops accepting and waits up to `timeout` nanoseconds
-    for active requests to finish. Closed servers return `ErrServerClosed`.
+  - `Close()` stops accepting, releases the listener before returning, and signals
+    active connections to stop.
+  - `Shutdown(timeout int)` stops accepting, releases the listener, and waits up to
+    `timeout` nanoseconds for active requests to finish. Closed servers return `ErrServerClosed`.
 - Incoming server `Request` values populate `Method`, `URL`, `Path`, `RawQuery`,
-  `Proto`, `Host`, `Header`, `Body`, `RemoteAddr`, and (on HTTPS) `TLS *ConnectionState`.
+  `Proto`, `Host`, `Header`, `Body`, `RemoteAddr`, `Cancel`, and (on HTTPS)
+  `TLS Optional<ConnectionState>`.
 
 ## TLS, timeouts, and limits
 
@@ -90,18 +106,20 @@ The server API follows Go's `net/http` design:
 (`Server.TLSConfig`):
 
 - `RootCAFile`: PEM CA trust bundle for client verification.
-- `ClientCAFile`: PEM CA bundle for server-side client certificate verification (mTLS).
-- `CertFile` / `KeyFile`: PEM certificate and private key (client identity for mTLS
-  on OpenSSL-compatible libcurl TLS backends, or server certificate/key when not
-  passed directly to `ListenAndServeTLS`/`ServeTLS`). Separate PEM client identities
-  are not supported by Schannel or SecureTransport libcurl builds and return an
-  explicit error before connecting.
+- `ClientCAFile` / `ClientCAPEM`: PEM CA bundle (file path or in-memory PEM) for
+  server-side client certificate verification (mTLS).
+- `CertFile` / `KeyFile` and `CertPEM` / `KeyPEM`: PEM certificate and private key
+  (file paths or in-memory PEM strings for servers; file paths for client mTLS on
+  OpenSSL-compatible libcurl TLS backends). Separate PEM client identities are not
+  supported by Schannel or SecureTransport libcurl builds and return an explicit
+  error before connecting.
 - `ServerName`: overrides TLS SNI and hostname verification on client connections.
 - `InsecureSkipVerify`: disables client certificate chain and hostname verification
   when explicitly set to `true` (default `false`).
-- `MinVersion` / `MaxVersion`: optional `VersionTLS12` (`0x0303`) or `VersionTLS13`
-  (`0x0304`); defaults to TLS 1.2 or newer.
-- `RequireClientCert`: requires and verifies a client certificate on TLS servers (mTLS).
+- `MinVersion` / `MaxVersion`: `TLSVersion.Default`, `TLSVersion.TLS12`, or
+  `TLSVersion.TLS13`; defaults to TLS 1.2 or newer.
+- `ClientAuth`: `ClientAuth.None`, `ClientAuth.VerifyIfGiven`, or
+  `ClientAuth.RequireAndVerify` (mTLS).
 
 Native clients use libcurl's TLS backend (with the Windows OS trust store on
 libcurl 7.71+ when no `RootCAFile` is set). Native TLS servers dynamically load
@@ -132,10 +150,9 @@ Supports DNS/IPv4 hosts, explicit ports, GET/POST/custom methods, binary request
 and response strings, chunked responses/trailers, HEAD, no-body statuses, and up
 to 16 informational responses. Host, Connection, Content-Length, and
 Transfer-Encoding request headers are client-controlled; overrides are errors.
-Paths must already be percent escaped; URL fragments are removed. Proxies from
-ambient environment variables are explicitly disabled. Redirects, IPv6 URL
-literals, cookies, compression, and client connection pooling are not
-implemented.
+Paths must already be percent escaped; URL fragments are removed. Ambient
+environment proxies are disabled unless `Client.ProxyURL` is set. HTTP/2,
+HTTP/3, compression, and client connection pooling are not implemented.
 
 ## Platforms and dependencies
 

@@ -1,0 +1,68 @@
+@target(native)
+package http;
+import "os";
+
+func isSafeRelativeSubpath(p string) bool {
+    if (index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
+    pos := 0;
+    for (pos <= len(p)) {
+        slash := index(p[pos:], "/");
+        seg := slash >= 0 ? p[pos:pos + slash] : p[pos:];
+        if (seg == "..") return false;
+        if (slash < 0) break;
+        pos += slash + 1;
+    }
+    return true;
+}
+
+// ServeFile replies to the request with the contents of the named file.
+func ServeFile(w ResponseWriter, r *Request, filePath string) {
+    if (filePath == "" || index(filePath, "\0") >= 0) {
+        NotFound(w, r);
+        return;
+    }
+    target := filePath;
+    info := os.Stat(target);
+    if (info.hasError()) {
+        NotFound(w, r);
+        return;
+    }
+    if (info.unwrap().IsDir()) {
+        sep := len(target) > 0 && target[len(target) - 1] == '/' ? "" : "/";
+        target = target + sep + "index.html";
+        idxInfo := os.Stat(target);
+        if (idxInfo.hasError() || idxInfo.unwrap().IsDir()) {
+            NotFound(w, r);
+            return;
+        }
+    }
+    data := os.ReadFile(target);
+    if (data.hasError()) {
+        NotFound(w, r);
+        return;
+    }
+    ServeContent(w, r, target, data.unwrap());
+}
+
+// FileServer returns a Handler that serves HTTP requests with the contents
+// of the filesystem directory rooted at rootDir.
+func FileServer(rootDir string) Handler {
+    root := rootDir;
+    for (len(root) > 1 && root[len(root) - 1] == '/') root = root[:len(root) - 1];
+    fn := func(w ResponseWriter, r *Request) {
+        rawPath := requestPath(r);
+        decoded := percentDecodePath(rawPath);
+        if (decoded.hasError()) {
+            Error(w, "400 bad request", StatusBadRequest);
+            return;
+        }
+        rel := decoded.unwrap();
+        if (!isSafeRelativeSubpath(rel)) {
+            Error(w, "403 forbidden", StatusForbidden);
+            return;
+        }
+        full := root + rel;
+        ServeFile(w, r, full);
+    };
+    return fn -> HandlerFunc;
+}

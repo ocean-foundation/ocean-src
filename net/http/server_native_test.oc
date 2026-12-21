@@ -168,15 +168,10 @@ func TestTLSConfigValidation(t *testing.T) {
     if (!client.Get("https://127.0.0.1:1").hasError()) t.Fatal("key without cert accepted");
 
     client2: Client;
-    client2.TLSClientConfig.MinVersion = VersionTLS13;
-    client2.TLSClientConfig.MaxVersion = VersionTLS12;
+    client2.TLSClientConfig.MinVersion = TLSVersion.TLS13;
+    client2.TLSClientConfig.MaxVersion = TLSVersion.TLS12;
     res := client2.Get("https://127.0.0.1:1");
     if (!res.hasError() || res.error() != "http: TLS min version exceeds max version") t.Fatal("min > max version accepted");
-
-    client3: Client;
-    client3.TLSClientConfig.MinVersion = 0x0301;
-    res3 := client3.Get("https://127.0.0.1:1");
-    if (!res3.hasError() || res3.error() != "http: unsupported TLS min version") t.Fatal("TLS 1.0 accepted");
 }
 
 @test
@@ -330,12 +325,19 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
 
     mux := NewServeMux();
     mux.HandleFunc("GET /tls", func(w ResponseWriter, r *Request) {
-        if (r.TLS == zero(*ConnectionState) || !r.TLS.HandshakeComplete) {
+        if (!r.TLS.hasValue()) {
             Error(w, "missing TLS state", StatusInternalServerError);
             return;
         }
-        w.Header().Set("X-TLS-Version", io.Sprint(r.TLS.Version -> int));
-        w.Header().Set("X-TLS-SNI", r.TLS.ServerName);
+        cs := r.TLS.unwrap();
+        if (!cs.HandshakeComplete) {
+            Error(w, "handshake incomplete", StatusInternalServerError);
+            return;
+        }
+        verName := cs.Version == TLSVersion.TLS13 ? "1.3" : (cs.Version == TLSVersion.TLS12 ? "1.2" : "other");
+        w.Header().Set("X-TLS-Version", verName);
+        w.Header().Set("X-TLS-SNI", cs.ServerName);
+        w.Header().Set("X-TLS-Cipher", cs.CipherSuite);
         w.Write("secure-ok");
     });
     mux.HandleFunc("POST /tls-echo", func(w ResponseWriter, r *Request) {
@@ -361,7 +363,7 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
     res1 := c1.Get("https://localhost:" + port + "/tls");
     if (res1.hasError()) t.Fatalf("step 1 verified HTTPS GET failed: {}", res1.error());
     r1 := res1.unwrap();
-    if (r1.StatusCode != StatusOK || r1.Body != "secure-ok" || r1.Header.Get("X-TLS-SNI") != "localhost")
+    if (r1.StatusCode != StatusOK || r1.Body != "secure-ok" || r1.Header.Get("X-TLS-SNI") != "localhost" || r1.Header.Get("X-TLS-Cipher") == "" || !r1.TLS.hasValue())
         t.Fatal("verified HTTPS GET mismatch");
 
     // 2. Verified HTTPS POST with binary body
@@ -394,12 +396,12 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
     // 6. Explicit TLS 1.2 version pinning
     c5: Client; c5.Timeout = 5 * time.Second;
     c5.TLSClientConfig.RootCAFile = caPem;
-    c5.TLSClientConfig.MinVersion = VersionTLS12;
-    c5.TLSClientConfig.MaxVersion = VersionTLS12;
+    c5.TLSClientConfig.MinVersion = TLSVersion.TLS12;
+    c5.TLSClientConfig.MaxVersion = TLSVersion.TLS12;
     res5 := c5.Get("https://localhost:" + port + "/tls");
     if (res5.hasError()) t.Fatalf("step 6 TLS 1.2 pin failed: {}", res5.error());
     r5 := res5.unwrap();
-    if (r5.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS12 -> int)) t.Fatal("TLS 1.2 version pin mismatch");
+    if (r5.Header.Get("X-TLS-Version") != "1.2") t.Fatal("TLS 1.2 version pin mismatch");
 
     // 7. Explicit TLS 1.3 version pinning (skip on LibreSSL < 3.4 where libcurl
     // does not support CURL_SSLVERSION_TLSv1_3, such as Apple's system libcurl).
@@ -409,37 +411,38 @@ func TestHTTPSServerAndClientTLS(t *testing.T) {
         index(sslBackend, "libressl/2.") < 0) {
         c6: Client; c6.Timeout = 5 * time.Second;
         c6.TLSClientConfig.RootCAFile = caPem;
-        c6.TLSClientConfig.MinVersion = VersionTLS13;
-        c6.TLSClientConfig.MaxVersion = VersionTLS13;
+        c6.TLSClientConfig.MinVersion = TLSVersion.TLS13;
+        c6.TLSClientConfig.MaxVersion = TLSVersion.TLS13;
         res6 := c6.Get("https://localhost:" + port + "/tls");
         if (res6.hasError()) t.Fatalf("step 7 TLS 1.3 pin failed (backend {}): {}", sslBackend, res6.error());
         r6 := res6.unwrap();
-        if (r6.Header.Get("X-TLS-Version") != io.Sprint(VersionTLS13 -> int)) t.Fatal("TLS 1.3 version pin mismatch");
+        if (r6.Header.Get("X-TLS-Version") != "1.3") t.Fatal("TLS 1.3 version pin mismatch");
     }
 }
 
 @test
-func TestMutualTLS(t *testing.T) {
+func TestMutualTLSAndInMemoryPEM(t *testing.T) {
     dir := os.MkdirTemp("ocean-mtls-test-").unwrap();
     defer os.RemoveAll(dir);
     caPem, srvPem, srvKey, cliPem, cliKey := generateTestCerts(t, dir);
 
     mux := NewServeMux();
     mux.HandleFunc("GET /mtls", func(w ResponseWriter, r *Request) {
-        if (r.TLS == zero(*ConnectionState) || !r.TLS.PeerCertificateVerified) {
+        if (!r.TLS.hasValue() || !r.TLS.unwrap().PeerCertificateVerified) {
             Error(w, "client cert not verified", StatusUnauthorized);
             return;
         }
         w.Write("mtls-ok");
     });
 
+    // Load server cert, key, and client CA purely from in-memory PEM strings
     srv: Server;
     srv.Addr = "127.0.0.1:0";
     srv.Handler = mux;
-    srv.TLSConfig.CertFile = srvPem;
-    srv.TLSConfig.KeyFile = srvKey;
-    srv.TLSConfig.ClientCAFile = caPem;
-    srv.TLSConfig.RequireClientCert = true;
+    srv.TLSConfig.CertPEM = os.ReadFile(srvPem).unwrap();
+    srv.TLSConfig.KeyPEM = os.ReadFile(srvKey).unwrap();
+    srv.TLSConfig.ClientCAPEM = os.ReadFile(caPem).unwrap();
+    srv.TLSConfig.ClientAuth = ClientAuth.RequireAndVerify;
     addr := srv.Listen().unwrap();
     port := addr[index(addr, ":") + 1:];
 
@@ -461,4 +464,176 @@ func TestMutualTLS(t *testing.T) {
     if (res.hasError()) t.Fatalf("mTLS client failed: {}", res.error());
     resp := res.unwrap();
     if (resp.StatusCode != StatusOK || resp.Body != "mtls-ok") t.Fatal("mTLS response mismatch");
+}
+
+@test
+func TestURLQueryCookiesAndAuth(t *testing.T) {
+    // IPv6 URL parsing
+    p6 := parseURL("https://[::1]:8443/v1/items?a=1#frag").unwrap();
+    if (!p6.isIPv6 || p6.host != "::1" || p6.port != "8443" || p6.authority != "[::1]:8443" || p6.path != "/v1/items?a=1")
+        t.Fatal("IPv6 URL parsing failed");
+
+    // Percent encoding / decoding & QueryParse / QueryEncode
+    enc := PercentEncode("hello world&a=1");
+    if (PercentDecode(enc).unwrap() != "hello world&a=1") t.Fatal("percent round-trip failed");
+    q := QueryParse("name=ocean+lang&tag=fast&tag=safe");
+    if (q["name"][0] != "ocean lang" || len(q["tag"]) != 2) t.Fatal("QueryParse failed");
+
+    // Base64 & BasicAuth
+    if (Base64Decode(Base64Encode("user:s3cr3t!")).unwrap() != "user:s3cr3t!") t.Fatal("base64 round-trip failed");
+    req := NewRequest(MethodGet, "http://localhost/test", "").unwrap();
+    req.SetBasicAuth("alice", "wonderland");
+    ba := req.BasicAuth();
+    if (!ba.hasValue() || ba.unwrap().Username != "alice" || ba.unwrap().Password != "wonderland")
+        t.Fatal("BasicAuth round-trip failed");
+
+    // Cookies & CookieJar
+    ck := ParseSetCookie("session=abc123; Path=/app; HttpOnly; Secure; SameSite=Strict").unwrap();
+    if (ck.Name != "session" || ck.Value != "abc123" || ck.Path != "/app" || !ck.HttpOnly || !ck.Secure || ck.SameSite != SameSite.Strict)
+        t.Fatal("ParseSetCookie failed");
+    jar := NewCookieJar();
+    jar.SetCookies("https://example.com/app/login", []Cookie{ck});
+    if (len(jar.Cookies("http://example.com/app/home")) != 0) t.Fatal("Secure cookie leaked to HTTP");
+    got := jar.Cookies("https://example.com/app/home");
+    if (len(got) != 1 || got[0].Value != "abc123") t.Fatal("CookieJar lookup failed");
+
+    // Chunked response trailers
+    resp := parseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Checksum: 99\r\n\r\n", false).unwrap();
+    if (resp.Body != "hi" || resp.Trailer.Get("X-Checksum") != "99") t.Fatal("Response.Trailer failed");
+}
+
+@test
+func TestMuxPathParamsHostAndStaticFiles(t *testing.T) {
+    mux := NewServeMux();
+    mux.HandleFunc("GET /users/{id}/posts/{post}", func(w ResponseWriter, r *Request) {
+        w.Write(r.PathValue("id").unwrap() + ":" + r.PathValue("post").unwrap());
+    });
+    mux.HandleFunc("GET /files/{path...}", func(w ResponseWriter, r *Request) {
+        w.Write("file:" + r.PathValue("path").unwrap());
+    });
+    mux.HandleFunc("GET api.example.com/ping", func(w ResponseWriter, r *Request) {
+        w.Write("api-host");
+    });
+
+    r1: Request; r1.Method = MethodGet; r1.Path = "/users/42/posts/7";
+    rw1: bufferedResponseWriter;
+    mux.ServeHTTP(&rw1, &r1);
+    if ((rw1.body -> string) != "42:7") t.Fatal("path params failed");
+
+    r2: Request; r2.Method = MethodGet; r2.Path = "/files/a/b/c.txt";
+    rw2: bufferedResponseWriter;
+    mux.ServeHTTP(&rw2, &r2);
+    if ((rw2.body -> string) != "file:a/b/c.txt") t.Fatal("catch-all wildcard failed");
+
+    r3: Request; r3.Method = MethodGet; r3.Path = "/ping"; r3.Host = "api.example.com:8080";
+    rw3: bufferedResponseWriter;
+    mux.ServeHTTP(&rw3, &r3);
+    if ((rw3.body -> string) != "api-host") t.Fatal("host-based routing failed");
+
+    // Static file serving, ETag 304, Range 206, StripPrefix, MaxBytesHandler
+    dir := os.MkdirTemp("ocean-fs-test-").unwrap();
+    defer os.RemoveAll(dir);
+    os.WriteFile(dir + "/hello.txt", "0123456789").unwrap();
+    fs := StripPrefix("/static", FileServer(dir));
+
+    rf1: Request; rf1.Method = MethodGet; rf1.Path = "/static/hello.txt";
+    rwf1: bufferedResponseWriter;
+    fs.ServeHTTP(&rwf1, &rf1);
+    if (rwf1.statusCode != StatusOK || (rwf1.body -> string) != "0123456789" || rwf1.header.Get("ETag") == "")
+        t.Fatal("FileServer GET failed");
+
+    rf2: Request; rf2.Method = MethodGet; rf2.Path = "/static/hello.txt";
+    rf2.Header.Set("If-None-Match", rwf1.header.Get("ETag"));
+    rwf2: bufferedResponseWriter;
+    fs.ServeHTTP(&rwf2, &rf2);
+    if (rwf2.statusCode != StatusNotModified) t.Fatal("ETag 304 failed");
+
+    rf3: Request; rf3.Method = MethodGet; rf3.Path = "/static/hello.txt";
+    rf3.Header.Set("Range", "bytes=2-5");
+    rwf3: bufferedResponseWriter;
+    fs.ServeHTTP(&rwf3, &rf3);
+    if (rwf3.statusCode != StatusPartialContent || (rwf3.body -> string) != "2345" || rwf3.header.Get("Content-Range") != "bytes 2-5/10")
+        t.Fatal("Range 206 failed");
+
+    rf4: Request; rf4.Method = MethodGet; rf4.Path = "/static/../etc/passwd";
+    rwf4: bufferedResponseWriter;
+    fs.ServeHTTP(&rwf4, &rf4);
+    if (rwf4.statusCode != StatusForbidden) t.Fatal("path traversal was not blocked");
+
+    // MaxBytesHandler
+    mb := MaxBytesHandler((func(w ResponseWriter, r *Request) { w.Write("ok"); }) -> HandlerFunc, 4);
+    rmb: Request; rmb.Method = MethodPost; rmb.Body = "12345";
+    rwmb: bufferedResponseWriter;
+    mb.ServeHTTP(&rwmb, &rmb);
+    if (rwmb.statusCode != StatusRequestEntityTooLarge) t.Fatal("MaxBytesHandler did not reject oversized body");
+}
+
+@test
+func TestRedirectsStreamingCookiesAndIPv6Live(t *testing.T) {
+    mux := NewServeMux();
+    mux.HandleFunc("GET /start", func(w ResponseWriter, r *Request) {
+        SetCookie(w, Cookie{Name: "token", Value: "xyz", Path: "/"});
+        Redirect(w, r, "/final", StatusFound);
+    });
+    mux.HandleFunc("GET /final", func(w ResponseWriter, r *Request) {
+        ck := r.Cookie("token");
+        w.Write(ck.hasValue() ? "got:" + ck.unwrap().Value : "missing");
+    });
+    mux.HandleFunc("POST /form", func(w ResponseWriter, r *Request) {
+        if (v := r.FormValue("key").value()) w.Write(v);
+        else w.Write("none");
+    });
+    mux.HandleFunc("GET /stream", func(w ResponseWriter, r *Request) {
+        w.Header().Set("Content-Type", "text/event-stream");
+        w.Write("data: one\n\n");
+        if (flusher, ok := w.(Flusher); ok) flusher.Flush();
+        w.Write("data: two\n\n");
+        if (flusher, ok := w.(Flusher); ok) flusher.Flush();
+    });
+
+    srv: Server;
+    srv.Addr = "127.0.0.1:0";
+    srv.Handler = mux;
+    addr := srv.Listen().unwrap();
+    srvp := &srv;
+    worker := threads.Spawn(func() { srvp.Serve(); });
+    defer func() { srvp.Shutdown(2 * time.Second); threads.Await(worker); }();
+
+    base := "http://" + addr;
+    client: Client;
+    client.Timeout = 5 * time.Second;
+    client.Jar = NewCookieJar();
+
+    // Redirect + CookieJar round-trip
+    r1 := client.Get(base + "/start").unwrap();
+    if (r1.StatusCode != StatusOK || r1.Body != "got:xyz") t.Fatalf("redirect+cookie failed: {} {}", r1.StatusCode, r1.Body);
+
+    // RedirectPolicy.NoFollow stops at 302
+    noFollow: Client; noFollow.Timeout = 5 * time.Second; noFollow.RedirectPolicy = RedirectPolicy.NoFollow;
+    r2 := noFollow.Get(base + "/start").unwrap();
+    if (r2.StatusCode != StatusFound || r2.Header.Get("Location") != "/final") t.Fatal("NoFollow did not stop at 302");
+
+    // PostForm + FormValue
+    form := make(map[string][]string);
+    form["key"] = []string{"ocean value"};
+    r3 := client.PostForm(base + "/form", form).unwrap();
+    if (r3.Body != "ocean value") t.Fatal("PostForm/FormValue failed");
+
+    // Streaming / Flusher chunked response
+    r4 := client.Get(base + "/stream").unwrap();
+    if (r4.StatusCode != StatusOK || r4.Body != "data: one\n\ndata: two\n\n") t.Fatal("streaming Flush failed");
+
+    // IPv6 loopback live server test (skip cleanly if host has no IPv6 loopback)
+    srv6: Server;
+    srv6.Addr = "[::1]:0";
+    srv6.Handler = mux;
+    l6 := srv6.Listen();
+    if (!l6.hasError()) {
+        addr6 := l6.unwrap();
+        srv6p := &srv6;
+        w6 := threads.Spawn(func() { srv6p.Serve(); });
+        defer func() { srv6p.Shutdown(2 * time.Second); threads.Await(w6); }();
+        r6 := client.Get("http://" + addr6 + "/final");
+        if (r6.hasError() || r6.unwrap().StatusCode != StatusOK) t.Fatal("IPv6 live request failed");
+    }
 }

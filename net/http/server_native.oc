@@ -30,8 +30,12 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
 
 @target(linux) {
     struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
     extern i32 poll(*pollFd fds, uint nfds, i32 timeout);
     extern *i32 __errno_location();
+    afInet6: const i32 = 10;
+    ipprotoIpv6: const i32 = 41;
+    ipv6V6Only: const i32 = 26;
     solSocket: const i32 = 1;
     soReuseAddr: const i32 = 2;
     oNonBlock: const i32 = 2048;
@@ -40,8 +44,12 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
 
 @target(macos) {
     struct sockaddrIn { length u8; family u8; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { length u8; family u8; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
     extern i32 poll(*pollFd fds, u32 nfds, i32 timeout);
     extern *i32 __error();
+    afInet6: const i32 = 30;
+    ipprotoIpv6: const i32 = 41;
+    ipv6V6Only: const i32 = 27;
     solSocket: const i32 = 65535;
     soReuseAddr: const i32 = 4;
     soNoSigPipe: const i32 = 4130;
@@ -51,6 +59,10 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
 
 @target(windows) {
     struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
+    afInet6: const i32 = 23;
+    ipprotoIpv6: const i32 = 41;
+    ipv6V6Only: const i32 = 27;
     struct pollFd { fd u64; events i16; revents i16; }
     pollIn: const i16 = 256;  // POLLRDNORM (0x0100)
     pollOut: const i16 = 16;  // POLLWRNORM (0x0010)
@@ -162,6 +174,84 @@ func formatIPv4(addr u32) string {
     return io.Sprint(b0) + "." + io.Sprint(b1) + "." + io.Sprint(b2) + "." + io.Sprint(b3);
 }
 
+func parseIPv6(host string) Result<buffer<u8, 16>> {
+    out: buffer<u8, 16>;
+    if (host == "::") return Result<buffer<u8, 16>>.value(out);
+    dbl := index(host, "::");
+    if (dbl >= 0 && index(host[dbl + 2:], "::") >= 0)
+        return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+    leftStr := dbl >= 0 ? host[:dbl] : host;
+    rightStr := dbl >= 0 ? host[dbl + 2:] : "";
+    leftGroups := []u16{};
+    rightGroups := []u16{};
+    if (leftStr != "") {
+        pos := 0;
+        for (pos <= len(leftStr)) {
+            colon := index(leftStr[pos:], ":");
+            seg := colon >= 0 ? leftStr[pos:pos + colon] : leftStr[pos:];
+            if (len(seg) == 0 || len(seg) > 4) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+            v := 0;
+            for (_, c := range seg) {
+                d := fromHex(c);
+                if (d < 0) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+                v = (v << 4) | d;
+            }
+            leftGroups.append(v -> u16);
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    if (rightStr != "") {
+        pos := 0;
+        for (pos <= len(rightStr)) {
+            colon := index(rightStr[pos:], ":");
+            seg := colon >= 0 ? rightStr[pos:pos + colon] : rightStr[pos:];
+            if (len(seg) == 0 || len(seg) > 4) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+            v := 0;
+            for (_, c := range seg) {
+                d := fromHex(c);
+                if (d < 0) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+                v = (v << 4) | d;
+            }
+            rightGroups.append(v -> u16);
+            if (colon < 0) break;
+            pos += colon + 1;
+        }
+    }
+    total := len(leftGroups) + len(rightGroups);
+    if ((dbl < 0 && total != 8) || (dbl >= 0 && total > 7))
+        return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
+    zeros := 8 - total;
+    idx := 0;
+    for (_, g := range leftGroups) {
+        out[idx * 2] = ((g >> 8) & 255) -> u8;
+        out[idx * 2 + 1] = (g & 255) -> u8;
+        idx++;
+    }
+    idx += zeros;
+    for (_, g := range rightGroups) {
+        out[idx * 2] = ((g >> 8) & 255) -> u8;
+        out[idx * 2 + 1] = (g & 255) -> u8;
+        idx++;
+    }
+    return Result<buffer<u8, 16>>.value(out);
+}
+
+func formatIPv6(addr buffer<u8, 16>) string {
+    // Recognize ::1 and :: cleanly; otherwise emit compact lowercase hex groups.
+    allZero := true;
+    for (i := 0; i < 15; i++) { if (addr[i] != 0) { allZero = false; break; } }
+    if (allZero && addr[15] == 0) return "::";
+    if (allZero && addr[15] == 1) return "::1";
+    out := "";
+    for (i := 0; i < 8; i++) {
+        if (i > 0) out += ":";
+        v := ((addr[i * 2] -> int) << 8) | (addr[i * 2 + 1] -> int);
+        out += formatHex(v);
+    }
+    return out;
+}
+
 func makeSockaddrIn(ip u32, port u16) sockaddrIn {
     sa: sockaddrIn;
     @target(macos) { sa.length = 16; sa.family = 2; }
@@ -171,21 +261,57 @@ func makeSockaddrIn(ip u32, port u16) sockaddrIn {
     return sa;
 }
 
-func parseListenAddr(addr string) Result<sockaddrIn> {
+func makeSockaddrIn6(ip buffer<u8, 16>, port u16) sockaddrIn6 {
+    sa: sockaddrIn6;
+    @target(macos) { sa.length = 28; sa.family = afInet6 -> u8; }
+    @target(!macos) { sa.family = afInet6 -> u16; }
+    sa.port = htons(port);
+    sa.addr = ip;
+    return sa;
+}
+
+struct listenTarget {
+    isIPv6 bool;
+    sa4 sockaddrIn;
+    sa6 sockaddrIn6;
+}
+
+func parseListenAddr(addr string) Result<listenTarget> {
     if (addr == "") addr = ":80";
-    colon := index(addr, ":");
-    if (colon < 0) return Result<sockaddrIn>.error("http: missing port in listen address");
-    host := addr[:colon];
-    portStr := addr[colon + 1:];
+    host := "";
+    portStr := "";
+    isIPv6 := false;
+    if (addr[0] == '[') {
+        cb := index(addr, "]");
+        if (cb <= 1 || cb + 1 >= len(addr) || addr[cb + 1] != ':')
+            return Result<listenTarget>.error("http: invalid IPv6 listen address");
+        host = addr[1:cb];
+        portStr = addr[cb + 2:];
+        isIPv6 = true;
+    } else {
+        colon := index(addr, ":");
+        if (colon < 0) return Result<listenTarget>.error("http: missing port in listen address");
+        host = addr[:colon];
+        portStr = addr[colon + 1:];
+    }
     if (portStr == "http") portStr = "80";
     else if (portStr == "https") portStr = "443";
     p := decimal(portStr);
-    if (p.hasError()) return Result<sockaddrIn>.error("http: invalid listen port");
+    if (p.hasError()) return Result<listenTarget>.error("http: invalid listen port");
     port := p.unwrap();
-    if (port < 0 || port > 65535) return Result<sockaddrIn>.error("http: invalid listen port");
-    ip := parseIPv4(host);
-    if (ip.hasError()) return Result<sockaddrIn>.error(ip.error());
-    return Result<sockaddrIn>.value(makeSockaddrIn(ip.unwrap(), port -> u16));
+    if (port < 0 || port > 65535) return Result<listenTarget>.error("http: invalid listen port");
+    lt: listenTarget;
+    lt.isIPv6 = isIPv6;
+    if (isIPv6) {
+        ip6 := parseIPv6(host);
+        if (ip6.hasError()) return Result<listenTarget>.error(ip6.error());
+        lt.sa6 = makeSockaddrIn6(ip6.unwrap(), port -> u16);
+    } else {
+        ip := parseIPv4(host);
+        if (ip.hasError()) return Result<listenTarget>.error(ip.error());
+        lt.sa4 = makeSockaddrIn(ip.unwrap(), port -> u16);
+    }
+    return Result<listenTarget>.value(lt);
 }
 
 func sockSetNonBlocking(fd i64) bool {
@@ -288,6 +414,7 @@ func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
 struct serverState {
     mutex sync.Mutex;
     fd i64;
+    isIPv6 bool;
     boundAddr string;
     serving bool;
     listenerClosing bool;
@@ -358,54 +485,84 @@ func serverListen(s *Server) Result<string> {
 
     parsed := parseListenAddr(s.Addr);
     if (parsed.hasError()) return Result<string>.error(parsed.error());
-    sa := parsed.unwrap();
+    lt := parsed.unwrap();
+    sa4 := lt.sa4;
+    sa6 := lt.sa6;
 
     fd: i64 = -1;
     @target(linux, macos) {
-        raw := extern.socket(2, 1, 0);
+        domain := lt.isIPv6 ? afInet6 : 2;
+        raw := extern.socket(domain, 1, 0);
         if (raw < 0) return Result<string>.error("http: failed to create socket");
         fd = raw -> i64;
         one: i32 = 1;
         extern.setsockopt(raw, solSocket, soReuseAddr, (&one) -> (*const void), 4);
-        if (extern.bind(raw, (&sa) -> (*const void), 16) != 0) {
-            sockClose(fd);
-            return Result<string>.error("http: bind failed");
+        if (lt.isIPv6) {
+            extern.setsockopt(raw, ipprotoIpv6, ipv6V6Only, (&one) -> (*const void), 4);
+            if (extern.bind(raw, (&sa6) -> (*const void), 28) != 0) {
+                sockClose(fd);
+                return Result<string>.error("http: bind failed");
+            }
+        } else {
+            if (extern.bind(raw, (&sa4) -> (*const void), 16) != 0) {
+                sockClose(fd);
+                return Result<string>.error("http: bind failed");
+            }
         }
         if (extern.listen(raw, 128) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
-        bound: sockaddrIn;
-        blen: u32 = 16;
-        if (extern.getsockname(raw, (&bound) -> (*void), &blen) == 0) {
-            sa = bound;
+        if (lt.isIPv6) {
+            bound6: sockaddrIn6;
+            blen: u32 = 28;
+            if (extern.getsockname(raw, (&bound6) -> (*void), &blen) == 0) sa6 = bound6;
+        } else {
+            bound4: sockaddrIn;
+            blen: u32 = 16;
+            if (extern.getsockname(raw, (&bound4) -> (*void), &blen) == 0) sa4 = bound4;
         }
     }
     @target(windows) {
-        raw := ws2.sock(2, 1, 6);
+        domain := lt.isIPv6 ? afInet6 : 2;
+        raw := ws2.sock(domain, 1, 6);
         if (raw == (0xffffffffffffffff -> u64)) return Result<string>.error("http: failed to create socket");
         fd = raw -> i64;
         one: i32 = 1;
         ws2.setSockOpt(raw, 65535, 4, (&one) -> (*const void), 4);
-        if (ws2.bind(raw, (&sa) -> (*const void), 16) != 0) {
-            sockClose(fd);
-            return Result<string>.error("http: bind failed");
+        if (lt.isIPv6) {
+            ws2.setSockOpt(raw, ipprotoIpv6, ipv6V6Only, (&one) -> (*const void), 4);
+            if (ws2.bind(raw, (&sa6) -> (*const void), 28) != 0) {
+                sockClose(fd);
+                return Result<string>.error("http: bind failed");
+            }
+        } else {
+            if (ws2.bind(raw, (&sa4) -> (*const void), 16) != 0) {
+                sockClose(fd);
+                return Result<string>.error("http: bind failed");
+            }
         }
         if (ws2.listen(raw, 128) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
-        bound: sockaddrIn;
-        blen: i32 = 16;
-        if (ws2.getSockName(raw, (&bound) -> (*void), &blen) == 0) {
-            sa = bound;
+        if (lt.isIPv6) {
+            bound6: sockaddrIn6;
+            blen: i32 = 28;
+            if (ws2.getSockName(raw, (&bound6) -> (*void), &blen) == 0) sa6 = bound6;
+        } else {
+            bound4: sockaddrIn;
+            blen: i32 = 16;
+            if (ws2.getSockName(raw, (&bound4) -> (*void), &blen) == 0) sa4 = bound4;
         }
     }
     if (!sockSetNonBlocking(fd)) {
         sockClose(fd);
         return Result<string>.error("http: failed to configure non-blocking listener");
     }
-    resolved := formatIPv4(sa.addr) + ":" + io.Sprint(ntohs(sa.port) -> int);
+    resolved := lt.isIPv6
+        ? "[" + formatIPv6(sa6.addr) + "]:" + io.Sprint(ntohs(sa6.port) -> int)
+        : formatIPv4(sa4.addr) + ":" + io.Sprint(ntohs(sa4.port) -> int);
     st.mutex.Lock();
     if (st.closed || st.shuttingDown) {
         st.mutex.Unlock();
@@ -419,6 +576,7 @@ func serverListen(s *Server) Result<string> {
         return Result<string>.value(existing);
     }
     st.fd = fd;
+    st.isIPv6 = lt.isIPv6;
     st.boundAddr = resolved;
     st.mutex.Unlock();
     return Result<string>.value(resolved);
@@ -458,11 +616,15 @@ struct connConfig {
     maxHeaderBytes int;
     maxBodyBytes int;
     tlsCtx *tlsServerContext;
+    errorLog Optional<func(string)>;
 }
 
 func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverState) {
     defer state.addConn(-1);
     defer sockClose(fd);
+    connCancel: Cancellation;
+    connCancelPtr := &connCancel;
+    defer connCancelPtr.Cancel();
     tls := zero(*tlsConn);
     tlsPtr := &tls;
     defer func() { if (*tlsPtr != zero(*tlsConn)) (*tlsPtr).close(); }();
@@ -470,7 +632,10 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
     if (cfg.tlsCtx != zero(*tlsServerContext)) {
         hsDeadline := deadlineFor(cfg.readTimeout > 0 ? cfg.readTimeout : 10 * time.Second);
         res := tlsAcceptConn(cfg.tlsCtx, fd, hsDeadline, state);
-        if (res.hasError()) return;
+        if (res.hasError()) {
+            if (logFn := cfg.errorLog.value()) logFn("http: TLS handshake error from " + remoteAddr + ": " + res.error());
+            return;
+        }
         tls = res.unwrap();
     }
 
@@ -577,7 +742,8 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
         }
         req := parsed.unwrap();
         req.RemoteAddr = remoteAddr;
-        if (tls != zero(*tlsConn)) req.TLS = &tls.state;
+        req.Cancel = &connCancel;
+        if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
 
         reqClose := headerHasToken(req.Header, "connection", "close");
         reqKeepAlive := headerHasToken(req.Header, "connection", "keep-alive");
@@ -586,17 +752,30 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
 
         rw: bufferedResponseWriter;
         rw.isHead = req.Method == MethodHead;
+        rw.streamKeepAlive = keepAlive;
+        writeTimeout := cfg.writeTimeout;
+        tlsLocal := tls;
+        rw.streamWriter = Optional<func(string) bool>.value(func(chunk string) bool {
+            return connWriteAll(fd, tlsLocal, chunk -> []i8, deadlineFor(writeTimeout), state);
+        });
         ok := runHandlerSafely(cfg.handler, &rw, &req);
         if (!ok) {
+            if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
             keepAlive = false;
-            rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
-            Error(&rw, "500 internal server error", StatusInternalServerError);
+            if (!rw.streamed) {
+                rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
+                Error(&rw, "500 internal server error", StatusInternalServerError);
+            }
         } else if (headerHasToken(rw.header, "connection", "close")) {
             keepAlive = false;
         }
-        respWire := rw.serialize(keepAlive);
-        writeDeadline := deadlineFor(cfg.writeTimeout);
-        if (!connWriteAll(fd, tls, respWire -> []i8, writeDeadline, state)) return;
+        if (rw.streamed) {
+            if (!ok || !rw.finishStream()) return;
+        } else {
+            respWire := rw.serialize(keepAlive);
+            writeDeadline := deadlineFor(cfg.writeTimeout);
+            if (!connWriteAll(fd, tls, respWire -> []i8, writeDeadline, state)) return;
+        }
         firstReq = false;
         if (!keepAlive) return;
     }
@@ -647,6 +826,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     }
     st.serving = true;
     lfd := st.fd;
+    isIPv6 := st.isIPv6;
     st.mutex.Unlock();
 
     tlsCtx := zero(*tlsServerContext);
@@ -692,8 +872,10 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         idleTimeout: s.IdleTimeout,
         maxHeaderBytes: s.MaxHeaderBytes > 0 ? s.MaxHeaderBytes : 65536,
         maxBodyBytes: s.MaxBodyBytes > 0 ? s.MaxBodyBytes : 16777216,
-        tlsCtx: tlsCtx
+        tlsCtx: tlsCtx,
+        errorLog: s.ErrorLog
     };
+    maxConns := s.MaxConnections > 0 ? s.MaxConnections : maxConcurrentConns;
 
     for (;;) {
         reapFinishedWorkers(&workers);
@@ -705,31 +887,53 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         clientFd: i64 = -1;
         peerAddr := "";
         @target(linux, macos) {
-            peer: sockaddrIn;
-            plen: u32 = 16;
-            raw := extern.accept(lfd -> i32, (&peer) -> (*void), &plen);
-            if (raw < 0) continue;
-            @target(macos) {
-                one: i32 = 1;
-                extern.setsockopt(raw, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
+            if (isIPv6) {
+                peer6: sockaddrIn6;
+                plen: u32 = 28;
+                raw := extern.accept(lfd -> i32, (&peer6) -> (*void), &plen);
+                if (raw < 0) continue;
+                @target(macos) {
+                    one: i32 = 1;
+                    extern.setsockopt(raw, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
+                }
+                clientFd = raw -> i64;
+                peerAddr = "[" + formatIPv6(peer6.addr) + "]:" + io.Sprint(ntohs(peer6.port) -> int);
+            } else {
+                peer: sockaddrIn;
+                plen: u32 = 16;
+                raw := extern.accept(lfd -> i32, (&peer) -> (*void), &plen);
+                if (raw < 0) continue;
+                @target(macos) {
+                    one: i32 = 1;
+                    extern.setsockopt(raw, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
+                }
+                clientFd = raw -> i64;
+                peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
             }
-            clientFd = raw -> i64;
-            peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
         }
         @target(windows) {
-            peer: sockaddrIn;
-            plen: i32 = 16;
-            raw := ws2.accept(lfd -> u64, (&peer) -> (*void), &plen);
-            if (raw == (0xffffffffffffffff -> u64)) continue;
-            clientFd = raw -> i64;
-            peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
+            if (isIPv6) {
+                peer6: sockaddrIn6;
+                plen: i32 = 28;
+                raw := ws2.accept(lfd -> u64, (&peer6) -> (*void), &plen);
+                if (raw == (0xffffffffffffffff -> u64)) continue;
+                clientFd = raw -> i64;
+                peerAddr = "[" + formatIPv6(peer6.addr) + "]:" + io.Sprint(ntohs(peer6.port) -> int);
+            } else {
+                peer: sockaddrIn;
+                plen: i32 = 16;
+                raw := ws2.accept(lfd -> u64, (&peer) -> (*void), &plen);
+                if (raw == (0xffffffffffffffff -> u64)) continue;
+                clientFd = raw -> i64;
+                peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
+            }
         }
         if (!sockSetNonBlocking(clientFd)) {
             sockClose(clientFd);
             continue;
         }
         reapFinishedWorkers(&workers);
-        if (len(workers) >= maxConcurrentConns) {
+        if (len(workers) >= maxConns) {
             sockClose(clientFd);
             continue;
         }

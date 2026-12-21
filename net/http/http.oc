@@ -34,6 +34,12 @@ func (h Header) Get(key string) string {
     if (!ok || len(values) == 0) return "";
     return values[0];
 }
+// Lookup returns the first value of key if present.
+func (h Header) Lookup(key string) Optional<string> {
+    values, ok := h.values[lower(key)];
+    if (!ok || len(values) == 0) return .none;
+    return .value(values[0]);
+}
 // Values returns every value of key.
 func (h Header) Values(key string) []string {
     values, ok := h.values[lower(key)];
@@ -42,16 +48,59 @@ func (h Header) Values(key string) []string {
 }
 // Del removes every value of key.
 func (h *Header) Del(key string) { delete(h.values, lower(key)); }
-// TLS protocol version constants for TLSConfig and ConnectionState.
-VersionTLS12: const u16 = 0x0303;
-VersionTLS13: const u16 = 0x0304;
-// ConnectionState records basic TLS details about a connection.
+
+// TLSVersion selects a TLS protocol version.
+enum TLSVersion {
+    Default,
+    TLS12,
+    TLS13
+}
+
+// ClientAuth selects the server's policy for TLS client authentication.
+enum ClientAuth {
+    None,
+    VerifyIfGiven,
+    RequireAndVerify
+}
+
+// RedirectPolicy controls whether Client automatically follows 3xx redirects.
+enum RedirectPolicy {
+    Follow,
+    NoFollow
+}
+
+// BasicAuth holds credentials parsed from an HTTP Basic Authorization header.
+struct BasicAuth {
+    Username string;
+    Password string;
+}
+
+// ConnectionState records TLS details about a connection.
 struct ConnectionState {
     HandshakeComplete bool;
-    Version u16;
+    Version TLSVersion;
+    CipherSuite string;
     ServerName string;
+    NegotiatedProtocol string;
     PeerCertificateVerified bool;
 }
+
+// TLSConfig configures TLS behavior for HTTP clients and servers.
+struct TLSConfig {
+    RootCAFile string;
+    ClientCAFile string;
+    ClientCAPEM string;
+    CertFile string;
+    KeyFile string;
+    CertPEM string;
+    KeyPEM string;
+    ServerName string;
+    InsecureSkipVerify bool;
+    MinVersion TLSVersion;
+    MaxVersion TLSVersion;
+    ClientAuth ClientAuth;
+}
+
 struct Request {
     Method string;
     URL string;
@@ -65,24 +114,123 @@ struct Request {
     RemoteAddr string;
     Path string;
     RawQuery string;
-    TLS *ConnectionState;
+    TLS Optional<ConnectionState>;
+    @private pathValues map[string]string;
 }
-struct Response { Status string; StatusCode int; Header Header; Body string; }
-// Timeout is an overall nanosecond budget. Zero means no deadline.
+
+// PathValue returns the value for a named wildcard segment matched by ServeMux.
+func (r Request) PathValue(name string) Optional<string> {
+    val, ok := r.pathValues[name];
+    if (!ok) return .none;
+    return .value(val);
+}
+
+// Query parses the URL query string of r.
+func (r Request) Query() map[string][]string {
+    if (r.RawQuery != "") return QueryParse(r.RawQuery);
+    q := index(r.URL, "?");
+    if (q < 0) return make(map[string][]string);
+    raw := r.URL[q + 1:];
+    frag := index(raw, "#");
+    if (frag >= 0) raw = raw[:frag];
+    return QueryParse(raw);
+}
+
+// QueryValue returns the first value for query parameter key, if present.
+func (r Request) QueryValue(key string) Optional<string> {
+    vals, ok := r.Query()[key];
+    if (!ok || len(vals) == 0) return .none;
+    return .value(vals[0]);
+}
+
+// FormValue returns the first value for key from URL-encoded form body or query parameters.
+func (r Request) FormValue(key string) Optional<string> {
+    ct := lower(r.Header.Get("Content-Type"));
+    if (index(ct, "application/x-www-form-urlencoded") >= 0 && r.Body != "") {
+        vals, ok := QueryParse(r.Body)[key];
+        if (ok && len(vals) > 0) return Optional<string>.value(vals[0]);
+    }
+    return r.QueryValue(key);
+}
+
+// Cookies parses and returns all cookies sent with the request.
+func (r Request) Cookies() []Cookie {
+    out := []Cookie{};
+    for (_, hdr := range r.Header.Values("Cookie")) {
+        out.append(ParseCookies(hdr)...);
+    }
+    return out;
+}
+
+// Cookie returns the first cookie named name sent with the request.
+func (r Request) Cookie(name string) Optional<Cookie> {
+    for (_, c := range r.Cookies()) {
+        if (c.Name == name) return .value(c);
+    }
+    return .none;
+}
+
+// SetBasicAuth sets the Authorization header using HTTP Basic Authentication.
+func (r *Request) SetBasicAuth(username string, password string) {
+    r.Header.Set("Authorization", "Basic " + Base64Encode(username + ":" + password));
+}
+
+// BasicAuth parses an HTTP Basic Authorization header, if present and valid.
+func (r Request) BasicAuth() Optional<BasicAuth> {
+    auth := r.Header.Get("Authorization");
+    if (len(auth) < 6 || lower(auth[:6]) != "basic ") return .none;
+    decoded := Base64Decode(trim(auth[6:]));
+    if (decoded.hasError()) return .none;
+    creds := decoded.unwrap();
+    colon := index(creds, ":");
+    if (colon < 0) return .none;
+    return .value(BasicAuth{Username: creds[:colon], Password: creds[colon + 1:]});
+}
+
+struct Response {
+    Status string;
+    StatusCode int;
+    Header Header;
+    Trailer Header;
+    Body string;
+    TLS Optional<ConnectionState>;
+}
+
+// Cookies parses and returns the cookies set in Set-Cookie response headers.
+func (r Response) Cookies() []Cookie {
+    out := []Cookie{};
+    for (_, hdr := range r.Header.Values("Set-Cookie")) {
+        parsed := ParseSetCookie(hdr);
+        if (!parsed.hasError()) out.append(parsed.unwrap());
+    }
+    return out;
+}
+
+// Cookie returns the first cookie named name from Set-Cookie response headers.
+func (r Response) Cookie(name string) Optional<Cookie> {
+    for (_, c := range r.Cookies()) {
+        if (c.Name == name) return .value(c);
+    }
+    return .none;
+}
+
+// RoundTripper executes a single HTTP transaction.
 interface RoundTripper { func RoundTrip(request Request) Result<Response>; }
-struct Client { MaxResponseBytes int; Timeout int; TLSClientConfig TLSConfig; Transport RoundTripper; }
-// TLSConfig configures TLS behavior for HTTP clients and servers.
-struct TLSConfig {
-    RootCAFile string;
-    ClientCAFile string;
-    CertFile string;
-    KeyFile string;
-    ServerName string;
-    InsecureSkipVerify bool;
-    MinVersion u16;
-    MaxVersion u16;
-    RequireClientCert bool;
+
+// Client executes HTTP and HTTPS requests.
+// Timeout is an overall nanosecond budget; zero means no deadline.
+struct Client {
+    MaxResponseBytes int;
+    Timeout int;
+    TLSClientConfig TLSConfig;
+    Transport RoundTripper;
+    RedirectPolicy RedirectPolicy;
+    MaxRedirects int;
+    CheckRedirect Optional<func(Request, []Response) Result<bool>>;
+    Jar CookieJar;
+    ProxyURL string;
 }
+
 // token reports whether text is a valid HTTP token, such as a method or
 // header name.
 func token(text string) bool {
@@ -97,20 +245,52 @@ func safeValue(text string) bool {
     for (_, c := range text) { if (((c -> u8) < 32 && c != '\t') || (c -> u8) == 127) return false; }
     return true;
 }
-struct target { host string; port string; path string; authority string; }
-// parseURL splits an http:// or https:// URL into host, port, path, and
-// authority, dropping any fragment.
+
+struct target {
+    scheme string;
+    host string;
+    port string;
+    path string;
+    authority string;
+    isIPv6 bool;
+}
+
+// parseURL splits an http:// or https:// URL (including bracketed IPv6 literals)
+// into scheme, host, port, path, and authority, dropping any fragment.
 func parseURL(url string) Result<target> {
-    prefix := 7; portDefault := "80";
-    if (len(url) >= 8 && url[:8] == "https://") { prefix = 8; portDefault = "443"; }
+    scheme := "http"; prefix := 7; portDefault := "80";
+    if (len(url) >= 8 && url[:8] == "https://") { scheme = "https"; prefix = 8; portDefault = "443"; }
     else if (len(url) < 7 || url[:7] != "http://") return Result<target>.error("http: only http:// and https:// URLs are supported");
     rest := url[prefix:]; end := len(rest);
     for (i, c := range rest) { if (c == '/' || c == '?' || c == '#') { end = i; break; } }
-    authority := rest[:end]; host := authority; port := portDefault;
-    colon := index(authority, ":");
-    if (colon >= 0) { host = authority[:colon]; port = authority[colon + 1:]; }
-    if (len(host) == 0 || index(host, "@") >= 0 || index(host, "[") >= 0) return Result<target>.error("http: invalid or unsupported host");
-    for (_, c := range host) { if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) return Result<target>.error("http: invalid host"); }
+    authority := rest[:end];
+    if (len(authority) == 0 || index(authority, "@") >= 0) return Result<target>.error("http: invalid or unsupported host");
+    host := authority; port := portDefault; isIPv6 := false;
+    if (authority[0] == '[') {
+        closeBracket := index(authority, "]");
+        if (closeBracket <= 1) return Result<target>.error("http: invalid IPv6 host");
+        host = authority[1:closeBracket];
+        isIPv6 = true;
+        if (index(host, ":") < 0) return Result<target>.error("http: invalid IPv6 host");
+        for (_, c := range host) {
+            if (!((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9') || c == ':' || c == '.'))
+                return Result<target>.error("http: invalid IPv6 host");
+        }
+        after := authority[closeBracket + 1:];
+        if (len(after) > 0) {
+            if (after[0] != ':') return Result<target>.error("http: invalid IPv6 authority");
+            port = after[1:];
+        }
+    } else {
+        if (index(authority, "[") >= 0 || index(authority, "]") >= 0) return Result<target>.error("http: invalid or unsupported host");
+        colon := index(authority, ":");
+        if (colon >= 0) { host = authority[:colon]; port = authority[colon + 1:]; }
+        if (len(host) == 0) return Result<target>.error("http: invalid or unsupported host");
+        for (_, c := range host) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'))
+                return Result<target>.error("http: invalid host");
+        }
+    }
     n := decimal(port);
     if (n.hasError()) return Result<target>.error("http: invalid port");
     number := n.unwrap();
@@ -118,8 +298,9 @@ func parseURL(url string) Result<target> {
     path := rest[end:]; fragment := index(path, "#"); if (fragment >= 0) path = path[:fragment];
     if (len(path) == 0 || path[0] == '?') path = "/" + path;
     for (_, c := range path) { if ((c -> u8) <= 32 || (c -> u8) == 127) return Result<target>.error("http: URL requires escaping"); }
-    return Result<target>.value(target{host, port, path, authority});
+    return Result<target>.value(target{scheme, host, port, path, authority, isIPv6});
 }
+
 // NewRequest validates method and url and returns a request. An empty
 // method means GET.
 func NewRequest(method string, url string, body string) Result<Request> {
@@ -130,11 +311,21 @@ func NewRequest(method string, url string, body string) Result<Request> {
 }
 // Get sends a GET request to url with a default Client.
 func Get(url string) Result<Response> { client: Client; return client.Get(url); }
+// Head sends a HEAD request to url with a default Client.
+func Head(url string) Result<Response> { client: Client; return client.Head(url); }
 // Post sends body to url with the given Content-Type, using a default Client.
 func Post(url string, contentType string, body string) Result<Response> { client: Client; return client.Post(url, contentType, body); }
+// PostForm sends URL-encoded form values to url using a default Client.
+func PostForm(url string, data map[string][]string) Result<Response> { client: Client; return client.PostForm(url, data); }
+
 // Get sends a GET request to url.
 func (c Client) Get(url string) Result<Response> {
     r := NewRequest("GET", url, ""); if (r.hasError()) return Result<Response>.error(r.error());
+    forward panic return c.Do(r.unwrap());
+}
+// Head sends a HEAD request to url.
+func (c Client) Head(url string) Result<Response> {
+    r := NewRequest("HEAD", url, ""); if (r.hasError()) return Result<Response>.error(r.error());
     forward panic return c.Do(r.unwrap());
 }
 // Post sends body to url with the given Content-Type.
@@ -143,18 +334,32 @@ func (c Client) Post(url string, contentType string, body string) Result<Respons
     request := r.unwrap(); request.Header.Set("Content-Type", contentType);
     forward panic return c.Do(request);
 }
-// Do panics if the client timeout is negative.
-func (c Client) Do(request Request) Result<Response> {
-    if (c.Timeout < 0) return panic "http: negative timeout";
-    deadline := deadlineFor(c.Timeout);
-    if (request.Deadline > 0 && (deadline == 0 || request.Deadline < deadline)) deadline = request.Deadline;
-    request.Deadline = deadline;
-    request.ResponseLimit = c.MaxResponseBytes > 0 ? c.MaxResponseBytes : 16777216;
+// PostForm sends URL-encoded form values to url.
+func (c Client) PostForm(url string, data map[string][]string) Result<Response> {
+    forward panic return c.Post(url, "application/x-www-form-urlencoded", QueryEncode(data));
+}
+
+func isRedirectStatus(code int) bool {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
+func (c Client) doOnce(request Request, deadline int) Result<Response> {
     reason := interruption(request.Cancel, deadline);
     if (reason != "") return Result<Response>.error(reason);
     if (!token(request.Method)) return Result<Response>.error("http: invalid method");
     parsed := parseURL(request.URL); if (parsed.hasError()) return Result<Response>.error(parsed.error());
     t := parsed.unwrap();
+    if (c.Jar != null) {
+        jarCookies := c.Jar.Cookies(request.URL);
+        if (len(jarCookies) > 0) {
+            cookieLine := request.Header.Get("Cookie");
+            for (_, ck := range jarCookies) {
+                if (cookieLine != "") cookieLine += "; ";
+                cookieLine += ck.Name + "=" + ck.Value;
+            }
+            request.Header.Set("Cookie", cookieLine);
+        }
+    }
     wire := request.Method + " " + t.path + " HTTP/1.1\r\nHost: " + t.authority + "\r\nConnection: close\r\nContent-Length: " + io.Sprint(len(request.Body)) + "\r\n";
     for (key, values := range request.Header.values) {
         if (!token(key)) return Result<Response>.error("http: invalid header name");
@@ -167,18 +372,75 @@ func (c Client) Do(request Request) Result<Response> {
     // Keep the body separate: building one large string copies every body byte
     // before the native transport can observe cancellation or the deadline.
     wire += "\r\n";
+    result := Result<Response>.error("http: uninitialized");
     if (c.Transport != null) {
-        result := c.Transport.RoundTrip(request);
+        result = c.Transport.RoundTrip(request);
         reason = interruption(request.Cancel, deadline);
         if (reason != "") return Result<Response>.error(reason);
         if (!result.hasError() && len(result.unwrap().Body) > request.ResponseLimit)
             return Result<Response>.error("http: response exceeds size limit");
-        return result;
+    } else {
+        result = exchange(c, request, wire, deadline);
+        reason = interruption(request.Cancel, deadline);
+        if (reason != "") return Result<Response>.error(reason);
     }
-    result := exchange(c, request, wire, deadline);
-    reason = interruption(request.Cancel, deadline);
-    if (reason != "") return Result<Response>.error(reason);
+    if (!result.hasError() && c.Jar != null) {
+        resp := result.unwrap();
+        setCookies := resp.Cookies();
+        if (len(setCookies) > 0) c.Jar.SetCookies(request.URL, setCookies);
+    }
     return result;
+}
+
+// Do executes request, following redirects according to Client.RedirectPolicy.
+// Panics if the client timeout is negative.
+func (c Client) Do(request Request) Result<Response> {
+    if (c.Timeout < 0) return panic "http: negative timeout";
+    deadline := deadlineFor(c.Timeout);
+    if (request.Deadline > 0 && (deadline == 0 || request.Deadline < deadline)) deadline = request.Deadline;
+    request.Deadline = deadline;
+    request.ResponseLimit = c.MaxResponseBytes > 0 ? c.MaxResponseBytes : 16777216;
+    maxRedirects := c.MaxRedirects > 0 ? c.MaxRedirects : 10;
+    via := []Response{};
+    current := request;
+    for (;;) {
+        res := c.doOnce(current, deadline);
+        if (res.hasError()) return res;
+        resp := res.unwrap();
+        if (c.RedirectPolicy == RedirectPolicy.NoFollow || !isRedirectStatus(resp.StatusCode)) return res;
+        location := resp.Header.Get("Location");
+        if (location == "") return res;
+        if (len(via) >= maxRedirects) return Result<Response>.error("http: stopped after too many redirects");
+        nextURLRes := resolveRedirectURL(current.URL, location);
+        if (nextURLRes.hasError()) return Result<Response>.error(nextURLRes.error());
+        nextURL := nextURLRes.unwrap();
+        prevParsed := parseURL(current.URL);
+        nextParsed := parseURL(nextURL);
+        if (nextParsed.hasError()) return Result<Response>.error(nextParsed.error());
+        nextReq := current;
+        nextReq.URL = nextURL;
+        if (resp.StatusCode == 303 || ((resp.StatusCode == 301 || resp.StatusCode == 302) && current.Method == "POST")) {
+            nextReq.Method = "GET";
+            nextReq.Body = "";
+            nextReq.Header.Del("Content-Type");
+        }
+        // Strip sensitive credentials when redirecting across hosts or downgrading HTTPS->HTTP.
+        if (!prevParsed.hasError()) {
+            pt := prevParsed.unwrap();
+            nt := nextParsed.unwrap();
+            if (lower(pt.host) != lower(nt.host) || pt.port != nt.port || (pt.scheme == "https" && nt.scheme != "https")) {
+                nextReq.Header.Del("Authorization");
+                nextReq.Header.Del("Cookie");
+            }
+        }
+        via.append(resp);
+        if (checkFn := c.CheckRedirect.value()) {
+            allow := checkFn(nextReq, via);
+            if (allow.hasError()) return Result<Response>.error(allow.error());
+            if (!allow.unwrap()) return Result<Response>.value(resp);
+        }
+        current = nextReq;
+    }
 }
 
 // decimal parses an unsigned base-10 length.
@@ -187,41 +449,56 @@ func decimal(text string) Result<int> {
     for (_, c := range text) { if (c < '0' || c > '9') return Result<int>.error("http: invalid length"); }
     return io.ParseInt(text);
 }
-// unchunk decodes a chunked transfer-encoded body and validates its trailers.
-func unchunk(text string) Result<string> {
+
+struct chunkedResult {
+    body string;
+    trailers Header;
+}
+
+// unchunkWithTrailers decodes a chunked transfer-encoded body and parses its trailers.
+func unchunkWithTrailers(text string) Result<chunkedResult> {
     out := ""; pos := 0;
+    trailers: Header;
     for (;;) {
         lineEnd := index(text[pos:], "\r\n");
-        if (lineEnd < 0) return Result<string>.error("http: truncated chunk size");
+        if (lineEnd < 0) return Result<chunkedResult>.error("http: truncated chunk size");
         line := text[pos:pos + lineEnd]; pos += lineEnd + 2;
         semi := index(line, ";"); if (semi >= 0) line = line[:semi];
-        if (len(line) == 0) return Result<string>.error("http: invalid chunk size");
+        if (len(line) == 0) return Result<chunkedResult>.error("http: invalid chunk size");
         size := 0;
         for (_, c := range lower(line)) {
             n := index("0123456789abcdef", []i8{c} -> string);
-            if (n < 0 || size > (len(text) - n) / 16) return Result<string>.error("http: invalid chunk size");
+            if (n < 0 || size > (len(text) - n) / 16) return Result<chunkedResult>.error("http: invalid chunk size");
             size = size * 16 + n;
         }
         if (size == 0) {
-            // Validate the terminating trailer section, including its final CRLF.
             for (;;) {
                 end := index(text[pos:], "\r\n");
-                if (end < 0) return Result<string>.error("http: truncated trailers");
+                if (end < 0) return Result<chunkedResult>.error("http: truncated trailers");
                 line = text[pos:pos + end]; pos += end + 2;
                 if (line == "") {
-                    if (pos != len(text)) return Result<string>.error("http: trailing response data");
-                    return Result<string>.value(out);
+                    if (pos != len(text)) return Result<chunkedResult>.error("http: trailing response data");
+                    return Result<chunkedResult>.value(chunkedResult{body: out, trailers: trailers});
                 }
                 colon := index(line, ":");
-                if (colon <= 0 || !token(line[:colon]) || !safeValue(line[colon + 1:])) return Result<string>.error("http: invalid trailer");
+                if (colon <= 0 || !token(line[:colon]) || !safeValue(line[colon + 1:])) return Result<chunkedResult>.error("http: invalid trailer");
+                trailers.Add(lower(line[:colon]), trim(line[colon + 1:]));
             }
         }
-        if (size > len(text) - pos || len(text) - pos - size < 2) return Result<string>.error("http: truncated chunk");
+        if (size > len(text) - pos || len(text) - pos - size < 2) return Result<chunkedResult>.error("http: truncated chunk");
         out += text[pos:pos + size]; pos += size;
-        if (text[pos:pos + 2] != "\r\n") return Result<string>.error("http: missing chunk terminator");
+        if (text[pos:pos + 2] != "\r\n") return Result<chunkedResult>.error("http: missing chunk terminator");
         pos += 2;
     }
 }
+
+// unchunk decodes a chunked transfer-encoded body and validates its trailers.
+func unchunk(text string) Result<string> {
+    res := unchunkWithTrailers(text);
+    if (res.hasError()) return Result<string>.error(res.error());
+    return Result<string>.value(res.unwrap().body);
+}
+
 // parseResponse parses a complete HTTP response. head marks a reply to a
 // HEAD request, which has no body.
 func parseResponse(text string, head bool) Result<Response> { return responseDepth(text, head, 0); }
@@ -257,6 +534,7 @@ func responseDepth(text string, head bool, depth int) Result<Response> {
     if (h.Get("Transfer-Encoding") != "" && h.Get("Content-Length") != "")
         return Result<Response>.error("http: conflicting transfer encoding and length");
     body := text[end + 4:];
+    trailers: Header;
     if (code >= 100 && code < 200) {
         if (code == 101) return Result<Response>.error("http: protocol upgrades unsupported");
         return responseDepth(body, head, depth + 1);
@@ -266,12 +544,20 @@ func responseDepth(text string, head bool, depth int) Result<Response> {
         transfer := lower(h.Get("Transfer-Encoding")); length := h.Get("Content-Length");
         if (transfer != "") {
             if (transfer != "chunked" || length != "") return Result<Response>.error("http: unsupported or conflicting transfer encoding");
-            decoded := unchunk(body); if (decoded.hasError()) return Result<Response>.error(decoded.error());
-            body = decoded.unwrap();
+            decoded := unchunkWithTrailers(body); if (decoded.hasError()) return Result<Response>.error(decoded.error());
+            cr := decoded.unwrap();
+            body = cr.body;
+            trailers = cr.trailers;
         } else if (length != "") {
             n := decimal(length); if (n.hasError()) return Result<Response>.error(n.error());
             if (n.unwrap() != len(body)) return Result<Response>.error("http: body length mismatch");
         }
     }
-    return Result<Response>.value(Response{line[9:], code, h, body});
+    resp: Response;
+    resp.Status = line[9:];
+    resp.StatusCode = code;
+    resp.Header = h;
+    resp.Trailer = trailers;
+    resp.Body = body;
+    return Result<Response>.value(resp);
 }
