@@ -71,6 +71,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsODirectory: const i32 = 0x10000;
     fsONoFollow: const i32 = 0x20000;
     fsONonBlock: const i32 = 0x800;
+    fsOSearch: const i32 = 0x200000; // O_PATH
     fsEloop: const int = 40;
 }
 @target(aarch64/linux) {
@@ -79,6 +80,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsODirectory: const i32 = 0x4000;
     fsONoFollow: const i32 = 0x8000;
     fsONonBlock: const i32 = 0x800;
+    fsOSearch: const i32 = 0x200000; // O_PATH
     fsEloop: const int = 40;
 }
 @target(macos) {
@@ -87,6 +89,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     fsODirectory: const i32 = 0x100000;
     fsONoFollow: const i32 = 0x100;
     fsONonBlock: const i32 = 0x4;
+    fsOSearch: const i32 = 0x40000000; // O_SEARCH
     fsEloop: const int = 62;
 }
 
@@ -141,9 +144,15 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
             curDir := (*sp)[len(*sp) - 1];
             segC := native.CString(seg);
             flags := isLast
-                ? (fsONoFollow | fsOCloexec | fsONonBlock | (mustBeDir ? fsODirectory : 0))
-                : (fsODirectory | fsONoFollow | fsOCloexec);
+                ? (mustBeDir ? (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch) : (fsONoFollow | fsOCloexec | fsONonBlock))
+                : (fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
             fd := native.openat(curDir, segC.data, flags);
+            if (fd < 0 && isLast && !mustBeDir && native.Errno() == fsEacces) {
+                // Execute-only (search-only) directory without trailing slash:
+                // open with O_DIRECTORY | O_PATH/O_SEARCH so fstat can trigger the
+                // trailing-slash redirect without requiring directory read permission.
+                fd = native.openat(curDir, segC.data, fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+            }
             if (fd >= 0) {
                 if (isLast) return fd, 0;
                 (*sp).append(fd);
@@ -189,7 +198,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
             return -1, StatusNotFound;
         }
         dot := native.CString(".");
-        fd := native.openat((*sp)[len(*sp) - 1], dot.data, fsODirectory | fsOCloexec);
+        fd := native.openat((*sp)[len(*sp) - 1], dot.data, fsODirectory | fsOCloexec | fsOSearch);
         if (fd < 0) return -1, StatusNotFound;
         return fd, 0;
     }
@@ -214,7 +223,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         if (rootRealRes.hasError()) { NotFound(w, r); return; }
         rootReal := rootRealRes.unwrap();
         rootC := native.CString(rootDir);
-        rootFd := native.openat(fsAtFdCwd, rootC.data, fsODirectory | fsOCloexec);
+        rootFd := native.openat(fsAtFdCwd, rootC.data, fsODirectory | fsOCloexec | fsOSearch);
         if (rootFd < 0) { NotFound(w, r); return; }
         defer native.close(rootFd);
 
@@ -272,6 +281,7 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     }
 
     func openWindowsConfinedHandle(path string, access u32) (*void, int) {
+        if (path == "" || index(path, "\0") >= 0) return zero(*void), StatusNotFound;
         wideRes := native.Wide(path);
         if (wideRes.hasError()) return zero(*void), StatusNotFound;
         wide := wideRes.unwrap();
@@ -315,6 +325,29 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         return root + winRel;
     }
 
+    func windowsSameFileIdentity(a native.ByHandleFileInformation, b native.ByHandleFileInformation) bool {
+        return a.VolumeSerialNumber == b.VolumeSerialNumber &&
+            a.IndexHigh == b.IndexHigh &&
+            a.IndexLow == b.IndexLow;
+    }
+
+    // windowsPathWithinRoot verifies that targetFinal is inside rootFinal AND
+    // that the matched root-length ancestor has the same kernel file identity
+    // as rootInfo (preventing case-collision escapes on case-sensitive NTFS dirs).
+    func windowsPathWithinRoot(targetFinal string, targetInfo native.ByHandleFileInformation, rootFinal string, rootInfo native.ByHandleFileInformation) bool {
+        if (!isWithinRoot(targetFinal, rootFinal)) return false;
+        if (lower(targetFinal) == lower(rootFinal)) {
+            return windowsSameFileIdentity(targetInfo, rootInfo);
+        }
+        ancPath := targetFinal[:len(rootFinal)];
+        ancH, ancStatus := openWindowsConfinedHandle(ancPath, 0x80); // FILE_READ_ATTRIBUTES
+        if (ancStatus != 0) return false;
+        defer native.CloseHandle(ancH);
+        ancInfo: native.ByHandleFileInformation;
+        if (extern.GetFileInformationByHandle(ancH, &ancInfo) == 0) return false;
+        return windowsSameFileIdentity(ancInfo, rootInfo);
+    }
+
     func serveConfinedWindows(w ResponseWriter, r *Request, rootDir string, rel string) {
         rootForRes := rootDir;
         if (len(rootForRes) == 2 && rootForRes[1] == ':' &&
@@ -324,8 +357,10 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         rootH, rootStatus := openWindowsConfinedHandle(rootForRes, 0x80); // FILE_READ_ATTRIBUTES
         if (rootStatus != 0) { NotFound(w, r); return; }
         rootFinalRes := windowsFinalPath(rootH);
+        rootInfo: native.ByHandleFileInformation;
+        rootInfoOk := extern.GetFileInformationByHandle(rootH, &rootInfo) != 0;
         native.CloseHandle(rootH);
-        if (rootFinalRes.hasError()) { NotFound(w, r); return; }
+        if (rootFinalRes.hasError() || !rootInfoOk) { NotFound(w, r); return; }
         rootFinal := rootFinalRes.unwrap();
 
         full := windowsJoinRootRel(rootForRes, rel);
@@ -343,13 +378,13 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
         targetFinalRes := windowsFinalPath(*hPtr);
         if (targetFinalRes.hasError()) { NotFound(w, r); return; }
         targetFinal := targetFinalRes.unwrap();
-        if (!isWithinRoot(targetFinal, rootFinal)) {
+        info: native.ByHandleFileInformation;
+        if (extern.GetFileInformationByHandle(*hPtr, &info) == 0) { NotFound(w, r); return; }
+        if (!windowsPathWithinRoot(targetFinal, info, rootFinal, rootInfo)) {
             Error(w, "403 forbidden", StatusForbidden);
             return;
         }
 
-        info: native.ByHandleFileInformation;
-        if (extern.GetFileInformationByHandle(*hPtr, &info) == 0) { NotFound(w, r); return; }
         logicalName := rel;
         if ((info.Attributes & 0x10) != 0) { // FILE_ATTRIBUTE_DIRECTORY
             if (maybeRedirectDirectory(w, r)) return;
@@ -366,11 +401,12 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
             if (extern.GetFileType(*hPtr) != 1) { NotFound(w, r); return; }
             idxFinalRes := windowsFinalPath(*hPtr);
             if (idxFinalRes.hasError()) { NotFound(w, r); return; }
-            if (!isWithinRoot(idxFinalRes.unwrap(), rootFinal)) {
+            if (extern.GetFileInformationByHandle(*hPtr, &info) == 0) { NotFound(w, r); return; }
+            if (!windowsPathWithinRoot(idxFinalRes.unwrap(), info, rootFinal, rootInfo)) {
                 Error(w, "403 forbidden", StatusForbidden);
                 return;
             }
-            if (extern.GetFileInformationByHandle(*hPtr, &info) == 0 || (info.Attributes & 0x10) != 0) {
+            if ((info.Attributes & 0x10) != 0) {
                 NotFound(w, r);
                 return;
             }

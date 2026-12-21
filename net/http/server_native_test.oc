@@ -748,5 +748,17 @@ func TestURLAndFileServerEdgeCases(t *testing.T) {
         fs.ServeHTTP(&rwFileSlash, &rFileSlash);
         if (rwFileSlash.statusCode != StatusNotFound)
             t.Fatalf("trailing slash on regular file was not 404: {}", rwFileSlash.statusCode);
+
+        // Execute-only (0111) directory traversal still serves readable files inside it
+        execOnly := os.MkdirTemp("ocean-http-execonly-").unwrap();
+        os.WriteFile(execOnly + "/hello.txt", "searchable").unwrap();
+        os.Chmod(execOnly, 0x49).unwrap(); // 0111
+        defer func() { os.Chmod(execOnly, 0x1ed); os.RemoveAll(execOnly); }();
+        fsExec := FileServer(execOnly);
+        rExec: Request; rExec.Method = MethodGet; rExec.Path = "/hello.txt";
+        rwExec: bufferedResponseWriter;
+        fsExec.ServeHTTP(&rwExec, &rExec);
+        if (rwExec.statusCode != StatusOK || (rwExec.body -> string) != "searchable")
+            t.Fatalf("search-only root dir failed to serve readable file: {} {}", rwExec.statusCode, rwExec.body -> string);
     }
 }
