@@ -301,7 +301,11 @@ func maybeRedirectDirectory(w ResponseWriter, r *Request) bool {
     func windowsJoinRootRel(root string, rel string) string {
         out := []i8{};
         for (i := 0; i < len(rel); i++) {
-            out.append(rel[i] == '/' ? ('\\' -> i8) : (rel[i] -> i8));
+            if (rel[i] == '/') {
+                if (len(out) == 0 || out[len(out) - 1] != ('\\' -> i8)) out.append('\\' -> i8);
+            } else {
+                out.append(rel[i] -> i8);
+            }
         }
         winRel := out -> string;
         if (root == "/" || root == "\\") return winRel;
