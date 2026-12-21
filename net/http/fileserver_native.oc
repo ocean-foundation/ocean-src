@@ -49,8 +49,13 @@ func serveFileConfined(w ResponseWriter, r *Request, filePath string, rootReal s
     }
     if (info.unwrap().IsDir()) {
         // Redirect directory requests missing a trailing slash so relative links work.
+        // Collapse leading slashes so Location never becomes a scheme-relative "//host/".
         publicPath := r.origPath != "" ? r.origPath : requestPath(r);
-        if (len(publicPath) == 0 || publicPath[len(publicPath) - 1] != '/') {
+        for (len(publicPath) >= 2 && publicPath[0] == '/' && publicPath[1] == '/') {
+            publicPath = publicPath[1:];
+        }
+        if (len(publicPath) == 0 || publicPath[0] != '/') publicPath = "/" + publicPath;
+        if (publicPath[len(publicPath) - 1] != '/') {
             loc := publicPath + "/";
             rawQuery := r.RawQuery;
             if (rawQuery == "") {

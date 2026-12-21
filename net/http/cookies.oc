@@ -279,7 +279,7 @@ func parseHTTPDate(raw string) Optional<int> {
     year := yearRes.unwrap();
     if (year < 70) year += 2000;
     else if (year < 100) year += 1900;
-    if (day < 1 || day > 31 || year < 1970) return .none;
+    if (day < 1 || day > 31 || year < 1601) return .none;
     tpart := parts[3];
     c1 := index(tpart, ":");
     if (c1 <= 0) return .none;
