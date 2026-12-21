@@ -1,0 +1,55 @@
+package pty;
+
+import "os";
+import "os/exec";
+import "strings";
+import "testing";
+import "time";
+
+func windows() bool { return os.OS() == "windows"; }
+
+@test
+func TestPTYOpenAndResize(t *testing.T) {
+    if (windows()) { t.Skip("POSIX PTY pair test"); return; }
+    pair := Open(24, 80).unwrap();
+    defer pair.Master.Close();
+    defer pair.Slave.Close();
+    pair.Slave.Write("hello-pty\n").unwrap();
+    chunk := pair.Master.Readchunk(64).unwrap() -> string;
+    if (!strings.Contains(chunk, "hello-pty")) t.Fatalf("unexpected PTY output: {}", chunk);
+}
+
+@test
+func TestPTYStartInteractive(t *testing.T) {
+    if (windows()) { t.Skip("POSIX shell fixture"); return; }
+    // Verify child sees a real TTY on stdin/stdout and can exchange lines.
+    cmd := exec.Command("/bin/sh", "-c", "test -t 0 && test -t 1 && stty -echo && read line && printf 'GOT:%s\\n' \"$line\"");
+    session := Start(&cmd, 24, 80).unwrap();
+    defer session.Close();
+    if (session.Pid <= 0) t.Fatal("Pid");
+    session.Resize(40, 120).unwrap();
+    session.Write("ping-pty\n").unwrap();
+
+    buf := "";
+    deadline := time.Monotonic() + 5 * time.Second;
+    for (!strings.Contains(buf, "GOT:ping-pty") && time.Monotonic() < deadline) {
+        ready := os.PollFiles([]os.File{session.Reader()}, 50 * time.Millisecond).unwrap();
+        if (len(ready) == 0) continue;
+        chunk := session.Readchunk(256);
+        if (chunk.hasError() || len(chunk.unwrap()) == 0) break;
+        buf = buf + (chunk.unwrap() -> string);
+    }
+    if (!strings.Contains(buf, "GOT:ping-pty")) t.Fatalf("expected GOT:ping-pty, got {:?}", buf);
+    if (session.Wait().unwrap() != 0 || session.ExitCode != 0) t.Fatalf("exit = {}", session.ExitCode);
+}
+
+@test
+func TestPTYStartCommandAndTerminate(t *testing.T) {
+    if (windows()) { t.Skip("POSIX shell fixture"); return; }
+    session := StartCommand("sleep", 24, 80, "30").unwrap();
+    defer session.Close();
+    if (session.Poll().unwrap()) t.Fatal("sleep exited immediately");
+    session.Terminate().unwrap();
+    waited := session.WaitTimeout(5 * time.Second);
+    if (!waited.hasError()) t.Fatal("expected error after Terminate");
+}

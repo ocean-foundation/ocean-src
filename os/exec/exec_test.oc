@@ -220,8 +220,13 @@ func TestTimeoutAndCancel(t *testing.T) {
 
     captured := Command("printf", "x");
     captured.Timeout = time.Second;
-    if (!captured.Output().hasError()) t.Fatal("Output with Timeout should report that it is unsupported");
+    if (captured.Output().unwrap() != "x" || captured.ExitCode != 0) t.Fatal("Output with Timeout should succeed");
     expectPanic(t, "exec: command already started", func() { captured.Output(); });
+
+    slowCaptured := Command("sleep", "30");
+    slowCaptured.Timeout = 100 * time.Millisecond;
+    slowRes := slowCaptured.Output();
+    if (!slowRes.hasError() || slowRes.error() != "exec: command timed out") t.Fatalf("Output timeout: {}", slowRes.hasError() ? slowRes.error() : "no error");
 }
 
 @test
@@ -276,16 +281,138 @@ func TestPipeline(t *testing.T) {
     if (!Pipeline(&head, &fed).hasError()) t.Fatal("stdin on a later command");
     if (!Pipeline().hasError()) t.Fatal("empty pipeline");
 
-    marker := "/tmp/ocean-exec-pipeline-preflight";
-    cleanup := Command("rm", "-f", marker);
-    cleanup.Run();
-    writer := Command("/bin/sh", "-c", "touch " + marker);
     bounded := Command("cat");
     bounded.Timeout = time.Second;
-    rejected := Pipeline(&writer, &bounded);
-    if (!rejected.hasError() || !hasPrefix(rejected.error(), "exec: pipeline command 2: ")) t.Fatal("bounded stage accepted");
-    check := Command("test", "-e", marker);
-    if (!check.Run().hasError()) t.Fatal("an earlier stage ran before the bounded stage was rejected");
+    producer := Command("printf", "hello");
+    if (Pipeline(&producer, &bounded).unwrap() != "hello") t.Fatal("Pipeline with Timeout should succeed");
+
+    slowStage := Command("sleep", "30");
+    slowStage.Timeout = 100 * time.Millisecond;
+    catStage := Command("cat");
+    timedOut := Pipeline(&slowStage, &catStage);
+    if (!timedOut.hasError() || !hasPrefix(timedOut.error(), "exec: pipeline command 1: ")) t.Fatalf("Pipeline timeout: {}", timedOut.hasError() ? timedOut.error() : "no error");
+}
+
+@test
+func TestStreamingPipesInteractive(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    // Simulate an interactive NDJSON / LSP / ACP server exchanging messages over stdin/stdout
+    // while emitting diagnostics to stderr.
+    c := Command("/bin/sh", "-c", "printf 'ready\\n' >&2; while IFS= read -r line; do printf 'reply:%s\\n' \"$line\"; done");
+    stdin := c.StdinPipe().unwrap();
+    stdout := c.StdoutPipe().unwrap();
+    stderr := c.StderrPipe().unwrap();
+    defer stdin.Close();
+    defer stdout.Close();
+    defer stderr.Close();
+
+    proc := c.Start().unwrap();
+    if (!proc.IsRunning()) t.Fatal("expected running process");
+
+    // Read diagnostic line from stderr.
+    errChunk := stderr.Readchunk(64).unwrap() -> string;
+    if (errChunk != "ready\n") t.Fatalf("stderr = {}", errChunk);
+
+    // Exchange two interactive request/response messages.
+    stdin.Write("req1\n").unwrap();
+    r1 := stdout.Readchunk(64).unwrap() -> string;
+    if (r1 != "reply:req1\n") t.Fatalf("r1 = {}", r1);
+
+    stdin.Write("req2\n").unwrap();
+    r2 := stdout.Readchunk(64).unwrap() -> string;
+    if (r2 != "reply:req2\n") t.Fatalf("r2 = {}", r2);
+
+    // Close stdin to signal EOF -> server exits cleanly.
+    stdin.Close();
+    if (proc.Wait().unwrap() != 0 || proc.ExitCode != 0) t.Fatalf("exit = {}", proc.ExitCode);
+    if (proc.IsRunning()) t.Fatal("process should no longer be running");
+}
+
+@test
+func TestCombinedPipeAndNullStdio(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    c := Command("/bin/sh", "-c", "printf out; printf err >&2");
+    pipe := c.CombinedPipe().unwrap();
+    defer pipe.Close();
+    proc := c.Start().unwrap();
+    got := pipe.Readend().unwrap() -> string;
+    proc.Wait().unwrap();
+    if (got != "outerr") t.Fatalf("combined pipe = {}", got);
+
+    n := Command("/bin/sh", "-c", "cat; printf ignored; printf err >&2");
+    n.NullStdin();
+    n.NullStdout();
+    n.NullStderr();
+    if (n.Run().unwrap() != 0) t.Fatal("null stdio Run failed");
+}
+
+@test
+func TestRunCapturedAndMaxOutputBytes(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    c := Command("/bin/sh", "-c", "printf out-data; printf err-data >&2; exit 5");
+    res := c.RunCaptured().unwrap();
+    if (res.Stdout != "out-data" || res.Stderr != "err-data" || res.ExitCode != 5 || res.Signal != 0)
+        t.Fatalf("RunCaptured: stdout={} stderr={} code={} sig={}", res.Stdout, res.Stderr, res.ExitCode, res.Signal);
+
+    capped := Command("head", "-c", "10000", "/dev/zero");
+    capped.MaxOutputBytes = 1024;
+    over := capped.Output();
+    if (!over.hasError() || over.error() != "exec: output exceeded MaxOutputBytes")
+        t.Fatalf("MaxOutputBytes: {}", over.hasError() ? over.error() : "no error");
+}
+
+@test
+func TestClearEnvAndSetUnsetEnv(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    cleared := Command("/usr/bin/env");
+    cleared.ClearEnv = true;
+    out := cleared.Output().unwrap();
+    if (out != "") t.Fatalf("ClearEnv expected empty env, got: {}", out);
+
+    os.Setenv("OCEAN_EXEC_INHERITED", "yes").unwrap();
+    defer os.Unsetenv("OCEAN_EXEC_INHERITED");
+    c := Command("/bin/sh", "-c", "printf '%s|%s' \"$OCEAN_EXEC_ADDED\" \"$OCEAN_EXEC_INHERITED\"");
+    c.SetEnv("OCEAN_EXEC_ADDED", "ok");
+    c.UnsetEnv("OCEAN_EXEC_INHERITED");
+    if (c.Output().unwrap() != "ok|") t.Fatal("SetEnv/UnsetEnv");
+}
+
+@test
+func TestSignalTerminateStopAndProcessGroup(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    // Graceful Stop with SIGTERM.
+    c := Command("/bin/sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait");
+    proc := c.Start().unwrap();
+    time.Sleep(50 * time.Millisecond);
+    res := proc.Stop(2 * time.Second);
+    if (res.hasError() || proc.ExitCode != 0) t.Fatalf("Stop graceful exit: code={} err={}", proc.ExitCode, res.hasError() ? res.error() : "");
+
+    // Process group KillTree.
+    pg := Command("/bin/sh", "-c", "sleep 30 & wait");
+    pg.NewProcessGroup = true;
+    p := pg.Start().unwrap();
+    time.Sleep(50 * time.Millisecond);
+    p.KillTree().unwrap();
+    if (!p.Wait().hasError() || p.Signal != 9) t.Fatalf("KillTree: code={} sig={}", p.ExitCode, p.Signal);
+}
+
+@test
+func TestStartPipelineConcurrent(t *testing.T) {
+    if (windows()) { t.Skip("POSIX utility fixture"); return; }
+    // Two-stage live pipeline: caller writes to stage 1 stdin and reads from stage 2 stdout.
+    s1 := Command("tr", "a-z", "A-Z");
+    s2 := Command("tr", "A", "Z");
+    inPipe := s1.StdinPipe().unwrap();
+    outPipe := s2.StdoutPipe().unwrap();
+    defer inPipe.Close();
+    defer outPipe.Close();
+
+    pp := StartPipeline(&s1, &s2).unwrap();
+    inPipe.Write("abac\n").unwrap();
+    inPipe.Close();
+    got := outPipe.Readend().unwrap() -> string;
+    pp.Wait().unwrap();
+    if (got != "ZBZC\n") t.Fatalf("StartPipeline got {}", got);
 }
 
 func hasPrefix(text string, prefix string) bool { return len(text) >= len(prefix) && text[:len(prefix)] == prefix; }

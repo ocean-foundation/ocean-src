@@ -1,0 +1,45 @@
+package io_test;
+
+import "io";
+import "os";
+import "testing";
+
+@test
+func TestCopyAndReadAll(t *testing.T) {
+    src := os.Pipe().unwrap();
+    dst := os.Pipe().unwrap();
+    defer src.Reader.Close();
+    defer dst.Reader.Close();
+
+    src.Writer.Write("abcdefghij").unwrap();
+    src.Writer.Close();
+
+    n := io.Copy(dst.Writer, src.Reader).unwrap();
+    dst.Writer.Close();
+    if (n != 10) t.Fatalf("Copy = {}", n);
+
+    all := io.ReadAll(dst.Reader).unwrap() -> string;
+    if (all != "abcdefghij") t.Fatalf("ReadAll = {}", all);
+}
+
+@test
+func TestCopyNAndReadAllLimited(t *testing.T) {
+    src := os.Pipe().unwrap();
+    dst := os.Pipe().unwrap();
+    defer src.Reader.Close();
+    defer dst.Reader.Close();
+
+    src.Writer.Write("0123456789").unwrap();
+    src.Writer.Close();
+
+    n := io.CopyN(dst.Writer, src.Reader, 4).unwrap();
+    dst.Writer.Close();
+    if (n != 4) t.Fatalf("CopyN = {}", n);
+
+    got := io.ReadAllLimited(dst.Reader, 4).unwrap() -> string;
+    if (got != "0123") t.Fatalf("got = {}", got);
+
+    // Remaining 6 bytes exceed limit of 3.
+    over := io.ReadAllLimited(src.Reader, 3);
+    if (!over.hasError()) t.Fatal("ReadAllLimited should error when limit exceeded");
+}

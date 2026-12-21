@@ -42,6 +42,9 @@ package native;
 @target(linux) { struct Sigset { Bits buffer<u64, 16>; } }
 @target(macos) { struct Sigset { Bits u32; } }
 
+// struct pollfd on POSIX targets.
+@target(linux, macos) { struct PollFd { Fd i32; Events i16; Revents i16; } }
+
 // struct _stat64 from the Windows C runtime.
 struct Stat64 {
     Dev u32; Ino u16; Mode u16; Nlink i16; Uid i16; Gid i16;
@@ -115,6 +118,17 @@ struct Win32FindData {
     @export extern i32 getpid();
     @export extern buffer<i8> getcwd(buffer<i8> buf, uint size);
     @export extern i32 chdir(buffer<const i8> path);
+    @export extern i32 pipe(buffer<i32> fds);
+    @export extern i32 fcntl(i32 fd, i32 cmd, ...);
+}
+@target(linux) {
+    @export extern i32 pipe2(buffer<i32> fds, i32 flags);
+    @export extern i32 poll(buffer<PollFd> fds, u64 nfds, i32 timeout);
+    @export extern buffer<buffer<i8>> environ;
+}
+@target(macos) {
+    @export extern i32 poll(buffer<PollFd> fds, u32 nfds, i32 timeout);
+    @export extern *buffer<buffer<i8>> _NSGetEnviron();
 }
 
 // POSIX: files and directories. On x86-64 macOS the SDK headers select the
@@ -182,6 +196,10 @@ struct Win32FindData {
     @export extern void SetLastError(u32 code);
     @export extern u32 GetEnvironmentVariableW(buffer<const u16> name, buffer<u16> value, u32 size);
     @export extern i32 SetEnvironmentVariableW(buffer<const u16> name, buffer<const u16> value);
+    @export extern buffer<u16> GetEnvironmentStringsW();
+    @export extern i32 FreeEnvironmentStringsW(buffer<u16> env);
+    @export extern i32 CreatePipe(**void readPipe, **void writePipe, *SecurityAttributes sa, u32 size);
+    @export extern i32 SetHandleInformation(*void handle, u32 mask, u32 flags);
     @export extern u32 GetCurrentProcessId();
     @export extern u32 GetCurrentDirectoryW(u32 size, buffer<u16> buf);
     @export extern i32 SetCurrentDirectoryW(buffer<const u16> path);

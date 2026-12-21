@@ -1,0 +1,318 @@
+package pty;
+
+import "internal/native" as libc;
+import "os";
+import "os/exec";
+import "sync";
+import "time";
+
+struct nativeCommand {
+    path buffer<const i8>;
+    argv *const void;
+    directory buffer<const i8>;
+    environment *const void;
+    capture int;
+    combined int;
+    exitCode int;
+    output buffer<i8>;
+    outputSize int;
+    error buffer<const i8>;
+}
+
+extern i32 ocean_pty_open(int rows, int cols, *int masterFd, *int slaveFd);
+extern i32 ocean_pty_start(*nativeCommand command, int rows, int cols, int clearEnv,
+                           *int readHandle, *int writeHandle, *int ptyHandle,
+                           *int procHandle, *int pid);
+extern i32 ocean_pty_resize(int fdOrPty, int rows, int cols);
+extern void ocean_pty_close(int ptyHandle);
+extern i32 ocean_process_wait(int handle, int block, *int exitCode, *int signal);
+extern i32 ocean_process_kill(int handle);
+extern i32 ocean_process_signal(int handle, int sig);
+extern i32 ocean_process_terminate(int handle, int pid, int newPgroup);
+
+// Pair holds the master and slave ends of a POSIX pseudo-terminal.
+struct Pair {
+    Master os.File;
+    Slave os.File;
+}
+
+// Open allocates a new POSIX pseudo-terminal pair with the given window size
+// (rows x cols). Unsupported on Windows (use Start for ConPTY) and Wasm.
+func Open(rows int, cols int) Result<Pair> {
+    if (rows <= 0 || cols <= 0) return Result<Pair>.error("pty: invalid window size");
+    master := -1;
+    slave := -1;
+    if (extern.ocean_pty_open(rows, cols, &master, &slave) != 0 || master < 0 || slave < 0)
+        return Result<Pair>.error("pty: cannot open pseudo-terminal");
+    return Result<Pair>.value(Pair{
+        os.FromDescriptor(master, true, true),
+        os.FromDescriptor(slave, true, true),
+    });
+}
+
+struct ptyState {
+    mutex sync.Mutex;
+    procHandle int;
+    ptyHandle int;
+    pid int;
+    exitCode int;
+    signal int;
+    finished bool;
+    waitFailed bool;
+    deadline int;
+    cancel *exec.Cancellation;
+    interrupted string;
+    closed bool;
+}
+
+// PTY is a child process attached to a pseudo-terminal (POSIX PTY on Linux/macOS,
+// ConPTY on Windows). It satisfies io.Reader (Readchunk) and io.Writer (Write),
+// and exposes Reader()/Writer() os.File handles for io.NewScanner or os.PollFiles.
+struct PTY {
+    Pid int;
+    ExitCode int;
+    Signal int;
+    @private reader os.File;
+    @private writer os.File;
+    @private sameFile bool;
+    @private state Optional<*ptyState>;
+}
+
+func clean(text string) bool {
+    for (_, c := range text) { if (c == 0) return false; }
+    return true;
+}
+
+func copyCString(raw buffer<const i8>) string {
+    bytes := []i8{};
+    if ((raw -> int) != 0) { for (i := 0; raw[i] != 0; i++) bytes.append(raw[i]); }
+    return bytes -> string;
+}
+
+func deadlineFor(timeout int) int {
+    if (timeout <= 0) return 0;
+    start := time.Monotonic();
+    return timeout > 9223372036854775807 - start ? 9223372036854775807 : start + timeout;
+}
+
+func decimal(n int) string {
+    if (n == 0) return "0";
+    digits := []i8{};
+    for (n > 0) { digits.prepend(('0' + n % 10) -> i8); n = n / 10; }
+    return digits -> string;
+}
+
+// Start launches cmd attached to a new pseudo-terminal with the given initial
+// size (rows x cols). Uses POSIX PTY on Linux/macOS and ConPTY on Windows.
+func Start(cmd *exec.Cmd, rows int, cols int) Result<PTY> {
+    if (rows <= 0 || cols <= 0) return Result<PTY>.error("pty: invalid window size");
+    if (cmd.Path == "" || !clean(cmd.Path)) return Result<PTY>.error("pty: invalid executable");
+    if (!clean(cmd.Dir)) return Result<PTY>.error("pty: directory contains NUL");
+    storage := [][]i8{(cmd.Path + "\0") -> []i8};
+    for (_, arg := range cmd.Args) {
+        if (!clean(arg)) return Result<PTY>.error("pty: argument contains NUL");
+        storage.append((arg + "\0") -> []i8);
+    }
+    argv := []int{};
+    for (i := 0; i < len(storage); i++) argv.append(storage[i].data -> int);
+    argv.append(0);
+    envStorage := [][]i8{};
+    for (_, entry := range cmd.Env) {
+        if (!clean(entry)) return Result<PTY>.error("pty: environment contains NUL");
+        if (len(entry) == 0 || entry[0] == '=') return Result<PTY>.error("pty: environment name is empty");
+        equals := false;
+        for (i := 1; i < len(entry); i++) { if (entry[i] == '=') equals = true; }
+        if (!equals) return Result<PTY>.error("pty: environment entry requires NAME=value");
+        envStorage.append((entry + "\0") -> []i8);
+    }
+    envPointers := []int{};
+    for (i := 0; i < len(envStorage); i++) envPointers.append(envStorage[i].data -> int);
+    envPointers.append(0);
+    directory := (cmd.Dir + "\0") -> []i8;
+
+    native: nativeCommand;
+    native.path = storage[0].data;
+    native.argv = argv.data -> (*void);
+    native.directory = directory.data;
+    native.environment = len(cmd.Env) == 0 ? zero(*void) : envPointers.data -> (*void);
+    native.output = zero(buffer<i8>);
+    native.error = zero(buffer<i8>);
+    native.exitCode = -1;
+
+    @target(linux, macos) {
+        if (len(cmd.Path) > 0 && cmd.Path[0] == '/') {
+            st: libc.StatBuf;
+            if (libc.stat(storage[0].data, &st) != 0 || ((st.Mode -> int) & 0xf000) == 0x4000)
+                return Result<PTY>.error("pty: executable could not be started");
+        }
+    }
+
+    readHandle := -1;
+    writeHandle := -1;
+    ptyHandle := 0;
+    procHandle := 0;
+    pid := -1;
+    code := extern.ocean_pty_start(&native, rows, cols, cmd.ClearEnv ? 1 : 0,
+        &readHandle, &writeHandle, &ptyHandle, &procHandle, &pid);
+    if (code != 0) return Result<PTY>.error(copyCString(native.error));
+
+    same := readHandle == writeHandle;
+    reader := os.FromDescriptor(readHandle, true, same);
+    writer := same ? reader : os.FromDescriptor(writeHandle, false, true);
+    st := new(ptyState);
+    st.procHandle = procHandle;
+    st.ptyHandle = ptyHandle;
+    st.pid = pid;
+    st.deadline = deadlineFor(cmd.Timeout);
+    st.cancel = cmd.Cancel;
+    return Result<PTY>.value(PTY{pid, -1, 0, reader, writer, same, Optional<*ptyState>.value(st)});
+}
+
+// StartCommand is a shorthand for exec.Command followed by pty.Start.
+func StartCommand(name string, rows int, cols int, args ...string) Result<PTY> {
+    cmd := exec.Command(name, args...);
+    return Start(&cmd, rows, cols);
+}
+
+// Reader returns the readable os.File for the PTY output.
+func (p *PTY) Reader() os.File { return p.reader; }
+
+// Writer returns the writable os.File for sending input to the PTY.
+func (p *PTY) Writer() os.File { return p.writer; }
+
+// Readchunk reads up to n bytes from the PTY output.
+func (p *PTY) Readchunk(n int) Result<[]i8> { return p.reader.Readchunk(n); }
+
+// Write writes text to the PTY input.
+func (p *PTY) Write(text string) Result<int> { return p.writer.Write(text); }
+
+// PollRead reports whether PTY output is ready to read without blocking.
+func (p *PTY) PollRead() Result<int> { return p.reader.PollRead(); }
+
+// Resize updates the PTY window dimensions (rows x cols) and notifies the
+// child (SIGWINCH on POSIX, ResizePseudoConsole on Windows).
+func (p *PTY) Resize(rows int, cols int) Result<bool> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    if (rows <= 0 || cols <= 0) return Result<bool>.error("pty: invalid window size");
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (state.closed) return Result<bool>.error("pty: already closed");
+    target := state.ptyHandle != 0 ? state.ptyHandle : p.reader.NativeHandle();
+    if (extern.ocean_pty_resize(target, rows, cols) != 0) return Result<bool>.error("pty: resize failed");
+    return Result<bool>.value(true);
+}
+
+// Close closes the PTY master handles. Repeated calls are safe no-ops.
+func (p *PTY) Close() {
+    if (!p.state.hasValue()) return;
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    if (state.closed) { state.mutex.Unlock(); return; }
+    state.closed = true;
+    ptyHandle := state.ptyHandle;
+    state.ptyHandle = 0;
+    state.mutex.Unlock();
+    if (!p.sameFile && p.writer.IsOpen()) p.writer.Close();
+    if (ptyHandle != 0) extern.ocean_pty_close(ptyHandle);
+    if (p.reader.IsOpen()) p.reader.Close();
+}
+
+func (p *PTY) collect() Result<bool> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (!state.finished) {
+        status := extern.ocean_process_wait(state.procHandle, 0, &state.exitCode, &state.signal);
+        if (status == 0) return Result<bool>.value(false);
+        state.finished = true;
+        state.waitFailed = status < 0;
+        state.procHandle = 0;
+    }
+    if (state.waitFailed) return Result<bool>.error("pty: wait failed");
+    p.ExitCode = state.exitCode;
+    p.Signal = state.signal;
+    return Result<bool>.value(true);
+}
+
+func (p *PTY) interrupt(deadline int) string {
+    state := p.state.unwrap();
+    reason := "";
+    if (state.cancel != zero(*exec.Cancellation) && state.cancel.Canceled()) reason = "pty: command canceled";
+    else if (deadline > 0 && time.Monotonic() >= deadline) reason = "pty: command timed out";
+    if (reason == "") return "";
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (state.finished || state.interrupted != "") return "";
+    if (extern.ocean_process_kill(state.procHandle) != 0) return reason + ", and the process could not be killed";
+    state.interrupted = reason;
+    return "";
+}
+
+func (p *PTY) waitUntil(limit int) Result<int> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    deadline := p.state.unwrap().deadline;
+    if (limit > 0 && (deadline == 0 || limit < deadline)) deadline = limit;
+    for (;;) {
+        forward panic collected := p.collect();
+        if (collected.hasError()) return Result<int>.error(collected.error());
+        if (collected.unwrap()) break;
+        failure := p.interrupt(deadline);
+        if (failure != "") {
+            forward panic again := p.collect();
+            if (!again.hasError() && again.unwrap()) break;
+            return Result<int>.error(failure);
+        }
+        time.Sleep(2 * time.Millisecond);
+    }
+    state := p.state.unwrap();
+    if (state.interrupted != "") return Result<int>.error(state.interrupted);
+    if (state.signal != 0) return Result<int>.error("pty: process ended by signal " + decimal(state.signal));
+    if (state.exitCode != 0) return Result<int>.error("pty: process exited unsuccessfully");
+    return Result<int>.value(0);
+}
+
+// Wait blocks until the child exits and returns 0 on success.
+func (p *PTY) Wait() Result<int> { forward panic return p.waitUntil(0); }
+
+// WaitTimeout waits up to timeout nanoseconds, killing the child if it expires.
+func (p *PTY) WaitTimeout(timeout int) Result<int> {
+    forward panic return p.waitUntil(timeout <= 0 ? 0 : deadlineFor(timeout));
+}
+
+// Poll reports whether the child has exited without blocking.
+func (p *PTY) Poll() Result<bool> { forward panic return p.collect(); }
+
+// Kill immediately terminates the child process.
+func (p *PTY) Kill() Result<bool> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (state.finished) return Result<bool>.error("pty: process already finished");
+    if (extern.ocean_process_kill(state.procHandle) != 0) return Result<bool>.error("pty: kill failed");
+    return Result<bool>.value(true);
+}
+
+// Terminate requests graceful termination of the child process.
+func (p *PTY) Terminate() Result<bool> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (state.finished) return Result<bool>.error("pty: process already finished");
+    if (extern.ocean_process_terminate(state.procHandle, state.pid, 0) != 0) return Result<bool>.error("pty: terminate failed");
+    return Result<bool>.value(true);
+}
+
+// SendSignal sends a POSIX signal to the child process. Unsupported on Windows.
+func (p *PTY) SendSignal(sig int) Result<bool> {
+    if (!p.state.hasValue()) return panic "pty: not started";
+    state := p.state.unwrap();
+    state.mutex.Lock();
+    defer state.mutex.Unlock();
+    if (state.finished) return Result<bool>.error("pty: process already finished");
+    if (extern.ocean_process_signal(state.procHandle, sig) != 0) return Result<bool>.error("pty: signal failed");
+    return Result<bool>.value(true);
+}
