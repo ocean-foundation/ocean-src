@@ -76,11 +76,8 @@ func PollFiles(files []File, timeout int) Result<[]int> {
             } else if (timeout > 0) {
                 rem := deadline - time.Monotonic();
                 if (rem <= 0) waitMs = 0;
-                else {
-                    ms := (rem + 999999) / 1000000;
-                    if (ms > 2147483647) ms = 2147483647;
-                    waitMs = ms;
-                }
+                else if (rem >= 2147483647 * 1000000) waitMs = 2147483647;
+                else waitMs = (rem + 999999) / 1000000;
             }
             @target(linux) { n := native.poll(pfds.data, len(pfds) -> u64, waitMs -> i32) -> int; }
             @target(macos) { n := native.poll(pfds.data, len(pfds) -> u32, waitMs -> i32) -> int; }
@@ -92,7 +89,10 @@ func PollFiles(files []File, timeout int) Result<[]int> {
                 return Result<[]int>.error(nativeError("poll", ""));
             }
             ready := []int{};
-            if (n == 0) return Result<[]int>.value(ready);
+            if (n == 0) {
+                if (timeout > 0 && time.Monotonic() < deadline) continue;
+                return Result<[]int>.value(ready);
+            }
             for (i := 0; i < len(pfds); i++) {
                 rev := pfds[i].Revents -> int;
                 if ((rev & 32) != 0) return Result<[]int>.error("os: poll: invalid stream descriptor");

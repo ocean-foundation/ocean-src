@@ -60,7 +60,7 @@ func ReadAllLimited(src Reader, limit int) Result<[]i8> {
     for (;;) {
         want := 4096;
         remaining := limit - len(out);
-        if (remaining + 1 < want) want = remaining + 1;
+        if (remaining < want - 1) want = remaining + 1;
         chunk := try src.Readchunk(want);
         if (len(chunk) == 0) return Result<[]i8>.value(out);
         if (len(out) + len(chunk) > limit) return Result<[]i8>.error("io: read exceeded limit");

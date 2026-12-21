@@ -291,6 +291,12 @@ func TestPipeline(t *testing.T) {
     catStage := Command("cat");
     timedOut := Pipeline(&slowStage, &catStage);
     if (!timedOut.hasError() || !hasPrefix(timedOut.error(), "exec: pipeline command 1: ")) t.Fatalf("Pipeline timeout: {}", timedOut.hasError() ? timedOut.error() : "no error");
+
+    // Early stage with short Timeout exiting cleanly must not trigger false timeout while stage 2 runs.
+    quickBounded := Command("printf", "early-done");
+    quickBounded.Timeout = 50 * time.Millisecond;
+    slowerConsumer := Command("/bin/sh", "-c", "sleep 0.15; cat");
+    if (Pipeline(&quickBounded, &slowerConsumer).unwrap() != "early-done") t.Fatal("spurious timeout on finished stage 1");
 }
 
 @test
@@ -380,18 +386,23 @@ func TestClearEnvAndSetUnsetEnv(t *testing.T) {
 @test
 func TestSignalTerminateStopAndProcessGroup(t *testing.T) {
     if (windows()) { t.Skip("POSIX utility fixture"); return; }
-    // Graceful Stop with SIGTERM.
-    c := Command("/bin/sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait");
+    // Graceful Stop with SIGTERM; synchronize on readiness so the trap is installed first.
+    c := Command("/bin/sh", "-c", "trap 'exit 0' TERM; printf 'ready\\n'; sleep 30 & wait");
+    out := c.StdoutPipe().unwrap();
+    defer out.Close();
     proc := c.Start().unwrap();
-    time.Sleep(50 * time.Millisecond);
+    ready := out.Readchunk(16).unwrap() -> string;
+    if (ready != "ready\n") t.Fatalf("expected ready, got {}", ready);
     res := proc.Stop(2 * time.Second);
     if (res.hasError() || proc.ExitCode != 0) t.Fatalf("Stop graceful exit: code={} err={}", proc.ExitCode, res.hasError() ? res.error() : "");
 
     // Process group KillTree.
-    pg := Command("/bin/sh", "-c", "sleep 30 & wait");
+    pg := Command("/bin/sh", "-c", "printf 'ready\\n'; sleep 30 & wait");
     pg.NewProcessGroup = true;
+    pgOut := pg.StdoutPipe().unwrap();
+    defer pgOut.Close();
     p := pg.Start().unwrap();
-    time.Sleep(50 * time.Millisecond);
+    _ = pgOut.Readchunk(16).unwrap();
     p.KillTree().unwrap();
     if (!p.Wait().hasError() || p.Signal != 9) t.Fatalf("KillTree: code={} sig={}", p.ExitCode, p.Signal);
 }

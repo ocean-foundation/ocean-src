@@ -52,4 +52,26 @@ func TestPTYStartCommandAndTerminate(t *testing.T) {
     session.Terminate().unwrap();
     waited := session.WaitTimeout(5 * time.Second);
     if (!waited.hasError()) t.Fatal("expected error after Terminate");
+    if (waited.error() == "pty: command timed out") t.Fatal("Terminate did not stop child before timeout");
+    if (session.Signal != 15) t.Fatalf("expected SIGTERM (15), got signal {}", session.Signal);
+}
+
+@test
+func TestPTYReadAllEOFAndResizeBounds(t *testing.T) {
+    if (windows()) { t.Skip("POSIX shell fixture"); return; }
+    if (!Open(0, 80).hasError() || !Open(40000, 80).hasError()) t.Fatal("Open accepted out-of-range size");
+    session := StartCommand("/bin/sh", 24, 80, "-c", "printf 'eof-ok\\n'").unwrap();
+    out := []i8{};
+    for (;;) {
+        chunk := session.Readchunk(256).unwrap();
+        if (len(chunk) == 0) break;
+        out.append(chunk...);
+    }
+    session.Wait().unwrap();
+    if (!strings.Contains(out -> string, "eof-ok")) t.Fatalf("expected eof-ok, got {:?}", out -> string);
+    // Closing Reader() directly should make Resize return an error, not panic.
+    session.Reader().Close();
+    if (!session.Resize(24, 80).hasError()) t.Fatal("Resize should fail after Reader closed");
+    session.Close();
+    session.Close(); // double-close is a safe no-op
 }

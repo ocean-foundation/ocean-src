@@ -42,4 +42,12 @@ func TestCopyNAndReadAllLimited(t *testing.T) {
     // Remaining 6 bytes exceed limit of 3.
     over := io.ReadAllLimited(src.Reader, 3);
     if (!over.hasError()) t.Fatal("ReadAllLimited should error when limit exceeded");
+
+    // INT64_MAX limit must not overflow.
+    p := os.Pipe().unwrap();
+    p.Writer.Write("ok").unwrap();
+    p.Writer.Close();
+    maxGot := io.ReadAllLimited(p.Reader, 9223372036854775807).unwrap() -> string;
+    p.Reader.Close();
+    if (maxGot != "ok") t.Fatalf("INT64_MAX limit got {}", maxGot);
 }

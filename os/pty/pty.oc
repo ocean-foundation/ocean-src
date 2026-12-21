@@ -39,7 +39,7 @@ struct Pair {
 // Open allocates a new POSIX pseudo-terminal pair with the given window size
 // (rows x cols). Unsupported on Windows (use Start for ConPTY) and Wasm.
 func Open(rows int, cols int) Result<Pair> {
-    if (rows <= 0 || cols <= 0) return Result<Pair>.error("pty: invalid window size");
+    if (rows <= 0 || rows > 32767 || cols <= 0 || cols > 32767) return Result<Pair>.error("pty: invalid window size");
     master := -1;
     slave := -1;
     if (extern.ocean_pty_open(rows, cols, &master, &slave) != 0 || master < 0 || slave < 0)
@@ -50,8 +50,11 @@ func Open(rows int, cols int) Result<Pair> {
     });
 }
 
+// Package-level mutex protects ptyState transitions without allocating one
+// native OS mutex per PTY session.
+ptyLock: sync.Mutex;
+
 struct ptyState {
-    mutex sync.Mutex;
     procHandle int;
     ptyHandle int;
     pid int;
@@ -105,7 +108,7 @@ func decimal(n int) string {
 // Start launches cmd attached to a new pseudo-terminal with the given initial
 // size (rows x cols). Uses POSIX PTY on Linux/macOS and ConPTY on Windows.
 func Start(cmd *exec.Cmd, rows int, cols int) Result<PTY> {
-    if (rows <= 0 || cols <= 0) return Result<PTY>.error("pty: invalid window size");
+    if (rows <= 0 || rows > 32767 || cols <= 0 || cols > 32767) return Result<PTY>.error("pty: invalid window size");
     if (cmd.Path == "" || !clean(cmd.Path)) return Result<PTY>.error("pty: invalid executable");
     if (!clean(cmd.Dir)) return Result<PTY>.error("pty: directory contains NUL");
     storage := [][]i8{(cmd.Path + "\0") -> []i8};
@@ -180,8 +183,30 @@ func (p *PTY) Reader() os.File { return p.reader; }
 // Writer returns the writable os.File for sending input to the PTY.
 func (p *PTY) Writer() os.File { return p.writer; }
 
-// Readchunk reads up to n bytes from the PTY output.
-func (p *PTY) Readchunk(n int) Result<[]i8> { return p.reader.Readchunk(n); }
+// Readchunk reads up to n bytes from the PTY output. On Linux, EIO when the
+// slave side closes is translated to EOF (an empty slice) so PTY satisfies io.Reader.
+func (p *PTY) Readchunk(n int) Result<[]i8> {
+    @target(linux) {
+        if (n < 0 || n > 2147483647) return panic "invalid read size";
+        if (!p.reader.CanRead()) return panic "stream is not readable";
+        if (n == 0) return Result<[]i8>.value([]i8{});
+        bytes := [n]i8;
+        fd := p.reader.NativeHandle() -> i32;
+        for (;;) {
+            got := libc.read(fd, bytes.data, n -> uint);
+            if (got < 0) {
+                err := libc.Errno();
+                if (err == 4) continue; // EINTR
+                if (err == 5) return Result<[]i8>.value([]i8{}); // EIO on slave close = EOF
+                return Result<[]i8>.error("stream read failed");
+            }
+            out := []i8{};
+            for (i := 0; i < got; i++) out.append(bytes[i]);
+            return Result<[]i8>.value(out);
+        }
+    }
+    return p.reader.Readchunk(n);
+}
 
 // Write writes text to the PTY input.
 func (p *PTY) Write(text string) Result<int> { return p.writer.Write(text); }
@@ -193,11 +218,12 @@ func (p *PTY) PollRead() Result<int> { return p.reader.PollRead(); }
 // child (SIGWINCH on POSIX, ResizePseudoConsole on Windows).
 func (p *PTY) Resize(rows int, cols int) Result<bool> {
     if (!p.state.hasValue()) return panic "pty: not started";
-    if (rows <= 0 || cols <= 0) return Result<bool>.error("pty: invalid window size");
+    if (rows <= 0 || rows > 32767 || cols <= 0 || cols > 32767) return Result<bool>.error("pty: invalid window size");
     state := p.state.unwrap();
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (state.closed) return Result<bool>.error("pty: already closed");
+    if (state.ptyHandle == 0 && !p.reader.IsOpen()) return Result<bool>.error("pty: already closed");
     target := state.ptyHandle != 0 ? state.ptyHandle : p.reader.NativeHandle();
     if (extern.ocean_pty_resize(target, rows, cols) != 0) return Result<bool>.error("pty: resize failed");
     return Result<bool>.value(true);
@@ -207,12 +233,12 @@ func (p *PTY) Resize(rows int, cols int) Result<bool> {
 func (p *PTY) Close() {
     if (!p.state.hasValue()) return;
     state := p.state.unwrap();
-    state.mutex.Lock();
-    if (state.closed) { state.mutex.Unlock(); return; }
+    ptyLock.Lock();
+    if (state.closed) { ptyLock.Unlock(); return; }
     state.closed = true;
     ptyHandle := state.ptyHandle;
     state.ptyHandle = 0;
-    state.mutex.Unlock();
+    ptyLock.Unlock();
     if (!p.sameFile && p.writer.IsOpen()) p.writer.Close();
     if (ptyHandle != 0) extern.ocean_pty_close(ptyHandle);
     if (p.reader.IsOpen()) p.reader.Close();
@@ -221,8 +247,8 @@ func (p *PTY) Close() {
 func (p *PTY) collect() Result<bool> {
     if (!p.state.hasValue()) return panic "pty: not started";
     state := p.state.unwrap();
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (!state.finished) {
         status := extern.ocean_process_wait(state.procHandle, 0, &state.exitCode, &state.signal);
         if (status == 0) return Result<bool>.value(false);
@@ -242,8 +268,8 @@ func (p *PTY) interrupt(deadline int) string {
     if (state.cancel != zero(*exec.Cancellation) && state.cancel.Canceled()) reason = "pty: command canceled";
     else if (deadline > 0 && time.Monotonic() >= deadline) reason = "pty: command timed out";
     if (reason == "") return "";
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (state.finished || state.interrupted != "") return "";
     if (extern.ocean_process_kill(state.procHandle) != 0) return reason + ", and the process could not be killed";
     state.interrupted = reason;
@@ -288,8 +314,8 @@ func (p *PTY) Poll() Result<bool> { forward panic return p.collect(); }
 func (p *PTY) Kill() Result<bool> {
     if (!p.state.hasValue()) return panic "pty: not started";
     state := p.state.unwrap();
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (state.finished) return Result<bool>.error("pty: process already finished");
     if (extern.ocean_process_kill(state.procHandle) != 0) return Result<bool>.error("pty: kill failed");
     return Result<bool>.value(true);
@@ -299,8 +325,8 @@ func (p *PTY) Kill() Result<bool> {
 func (p *PTY) Terminate() Result<bool> {
     if (!p.state.hasValue()) return panic "pty: not started";
     state := p.state.unwrap();
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (state.finished) return Result<bool>.error("pty: process already finished");
     if (extern.ocean_process_terminate(state.procHandle, state.pid, 0) != 0) return Result<bool>.error("pty: terminate failed");
     return Result<bool>.value(true);
@@ -310,8 +336,8 @@ func (p *PTY) Terminate() Result<bool> {
 func (p *PTY) SendSignal(sig int) Result<bool> {
     if (!p.state.hasValue()) return panic "pty: not started";
     state := p.state.unwrap();
-    state.mutex.Lock();
-    defer state.mutex.Unlock();
+    ptyLock.Lock();
+    defer ptyLock.Unlock();
     if (state.finished) return Result<bool>.error("pty: process already finished");
     if (extern.ocean_process_signal(state.procHandle, sig) != 0) return Result<bool>.error("pty: signal failed");
     return Result<bool>.value(true);

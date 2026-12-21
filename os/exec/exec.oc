@@ -254,13 +254,20 @@ func (c *Cmd) ensureEnvLoaded() {
 func (c *Cmd) SetEnv(key string, value string) {
     c.ensureEnvLoaded();
     entry := key + "=" + value;
-    for (i := 0; i < len(c.Env); i++) {
-        if (envKeyMatches(c.Env[i], key)) {
-            c.Env[i] = entry;
-            return;
+    kept := []string{};
+    replaced := false;
+    for (_, existing := range c.Env) {
+        if (envKeyMatches(existing, key)) {
+            if (!replaced) {
+                kept.append(entry);
+                replaced = true;
+            }
+        } else {
+            kept.append(existing);
         }
     }
-    c.Env.append(entry);
+    if (!replaced) kept.append(entry);
+    c.Env = kept;
 }
 
 // UnsetEnv removes an environment variable from the command's environment,
@@ -312,6 +319,14 @@ struct processState {
     deadline int;
     cancel *Cancellation;
     interrupted string;
+}
+
+func (s *processState) interruptedReason() string {
+    s.mutex.Lock(); defer s.mutex.Unlock(); return s.interrupted;
+}
+
+func (s *processState) didWaitFail() bool {
+    s.mutex.Lock(); defer s.mutex.Unlock(); return s.waitFailed;
 }
 
 // deadlineFor returns the monotonic deadline timeout nanoseconds from now,
@@ -687,7 +702,7 @@ func drainPipes(proc *Process, stdout os.File, stderr Optional<os.File>, maxByte
     for (outOpen || errOpen) {
         failure := proc.interrupt(deadline);
         if (failure != "") return "", "", failure;
-        if (proc.state.unwrap().interrupted != "") return "", "", proc.state.unwrap().interrupted;
+        if (proc.state.unwrap().interruptedReason() != "") return "", "", proc.state.unwrap().interruptedReason();
         active := []os.File{};
         isErr := []bool{};
         if (outOpen) { active.append(stdout); isErr.append(false); }
@@ -787,8 +802,8 @@ func (c *Cmd) RunCaptured() Result<OutputResult> {
     waited := proc.Wait();
     c.ExitCode = proc.ExitCode;
     if (drainErr != "") return Result<OutputResult>.error(drainErr);
-    if (waited.hasError() && proc.state.unwrap().interrupted != "") return Result<OutputResult>.error(waited.error());
-    if (waited.hasError() && proc.state.unwrap().waitFailed) return Result<OutputResult>.error(waited.error());
+    if (waited.hasError() && proc.state.unwrap().interruptedReason() != "") return Result<OutputResult>.error(waited.error());
+    if (waited.hasError() && proc.state.unwrap().didWaitFail()) return Result<OutputResult>.error(waited.error());
     return Result<OutputResult>.value(OutputResult{outText, errText, proc.ExitCode, proc.Signal});
 }
 
@@ -798,15 +813,59 @@ struct PipelineProcess {
     Processes []Process;
 }
 
-// Wait waits for every stage in the pipeline to exit. It returns 0 if all
-// stages succeed, or the first stage error prefixed with its 1-based position.
+// Wait waits for every stage in the pipeline to exit while continuing to monitor
+// every stage's Timeout and Cancel. If any stage times out or is canceled, all
+// remaining stages are killed and reaped. Returns 0 if all stages succeed, or
+// the first stage error prefixed with its 1-based position.
 func (pp *PipelineProcess) Wait() Result<int> {
+    n := len(pp.Processes);
+    if (n == 0) return Result<int>.value(0);
+    done := []bool{};
+    for (i := 0; i < n; i++) done.append(false);
+    interruptedStage := -1;
+    interruptedMsg := "";
+    for (;;) {
+        remaining := 0;
+        for (i := 0; i < n; i++) {
+            if (done[i]) continue;
+            collected := pp.Processes[i].collect();
+            if (collected.hasError() || collected.unwrap()) {
+                done[i] = true;
+                continue;
+            }
+            d := pp.Processes[i].state.unwrap().deadline;
+            fail := pp.Processes[i].interrupt(d);
+            if (fail != "") {
+                if (interruptedStage < 0) {
+                    interruptedStage = i;
+                    interruptedMsg = fail;
+                }
+                _ = pp.Kill();
+                done[i] = true;
+                continue;
+            }
+            reason := pp.Processes[i].state.unwrap().interruptedReason();
+            if (reason != "") {
+                if (interruptedStage < 0) {
+                    interruptedStage = i;
+                    interruptedMsg = reason;
+                }
+                _ = pp.Kill();
+            }
+            remaining++;
+        }
+        if (remaining == 0) break;
+        time.Sleep(2 * time.Millisecond);
+    }
     firstErr := "";
-    for (i := 0; i < len(pp.Processes); i++) {
+    for (i := 0; i < n; i++) {
         res := pp.Processes[i].Wait();
         if (res.hasError() && firstErr == "") {
             firstErr = "exec: pipeline command " + decimal(i + 1) + ": " + res.error();
         }
+    }
+    if (interruptedStage >= 0) {
+        return Result<int>.error("exec: pipeline command " + decimal(interruptedStage + 1) + ": " + interruptedMsg);
     }
     if (firstErr != "") return Result<int>.error(firstErr);
     return Result<int>.value(0);
@@ -879,20 +938,21 @@ func StartPipeline(commands ...*Cmd) Result<PipelineProcess> {
 // command's standard output. Only the first command may configure stdin.
 func Pipeline(commands ...*Cmd) Result<string> {
     if (len(commands) == 0) return Result<string>.error("exec: empty pipeline");
-    for (i := 1; i < len(commands); i++) {
-        if (commands[i].hasInput || commands[i].stdinMode != stdioInherit)
+    for (i, cmd := range commands) {
+        if (cmd.used) return panic "exec: command already started";
+        if (i > 0 && (cmd.hasInput || cmd.stdinMode != stdioInherit))
             return Result<string>.error("exec: only the first pipeline command may set stdin");
+        if (i < len(commands) - 1 && cmd.stdoutMode != stdioInherit)
+            return Result<string>.error("exec: only the last pipeline command may set stdout");
     }
     last := commands[len(commands) - 1];
-    if (last.used) return panic "exec: command already started";
     outPipe := last.StdoutPipe();
     if (outPipe.hasError()) return Result<string>.error("exec: pipeline command " + decimal(len(commands)) + ": " + outPipe.error());
     outReader := outPipe.unwrap();
-    // Temporarily clear stdoutMode check for StartPipeline on last stage:
-    // StartPipeline only checks stdoutMode on stages 0..n-2.
     forward panic started := StartPipeline(commands...);
     if (started.hasError()) {
         if (outReader.IsOpen()) outReader.Close();
+        last.closeChildPipes();
         return Result<string>.error(started.error());
     }
     pp := started.unwrap();
@@ -902,14 +962,18 @@ func Pipeline(commands ...*Cmd) Result<string> {
     drainErr := "";
     for (;;) {
         for (i := 0; i < len(pp.Processes); i++) {
+            // Reap finished stages first so an already-exited stage does not
+            // trigger a spurious timeout while downstream stages are still running.
+            _ = pp.Processes[i].collect();
             d := pp.Processes[i].state.unwrap().deadline;
             f := pp.Processes[i].interrupt(d);
             if (f != "") {
                 drainErr = "exec: pipeline command " + decimal(i + 1) + ": " + f;
                 break;
             }
-            if (pp.Processes[i].state.unwrap().interrupted != "") {
-                drainErr = "exec: pipeline command " + decimal(i + 1) + ": " + pp.Processes[i].state.unwrap().interrupted;
+            reason := pp.Processes[i].state.unwrap().interruptedReason();
+            if (reason != "") {
+                drainErr = "exec: pipeline command " + decimal(i + 1) + ": " + reason;
                 break;
             }
         }
