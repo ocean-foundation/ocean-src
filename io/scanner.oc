@@ -3,11 +3,11 @@ import "os";
 
 struct ScanResult { Bytes []i8; End bool; }
 struct Scanner {
-    source os.File;
-    bytes []i8;
-    position int;
-    ended bool;
-    version int;
+    @private source os.File;
+    @private bytes []i8;
+    @private position int;
+    @private ended bool;
+    @private version int;
 }
 
 // NewScanner panics unless source is an open, readable text file.
@@ -41,7 +41,7 @@ func whitespace(character i8) bool {
 func (scanner *Scanner) refill(count int) string {
     if (scanner.ended) return "";
     read := scanner.source.Readchunk(count);
-    if (read == Result<[]i8>.error) return read.(Result<[]i8>.error);
+    if (read.hasError()) return read.error();
     chunk := read.unwrap();
     if (len(chunk) == 0) { scanner.ended = true; return ""; }
     if (scanner.position == len(scanner.bytes)) {
@@ -118,10 +118,8 @@ func (scanner *Scanner) hasDelimiter(delimiter i8, spaces bool) Result<bool> {
             if ((spaces && whitespace(character)) || (!spaces && character == delimiter)) return Result<bool>.value(true);
         }
         if (scanner.ended) return Result<bool>.value(scanner.position < len(scanner.bytes));
-        ready := scanner.source.PollRead();
-        if (ready == Result<int>.error) return Result<bool>.error(ready.(Result<int>.error));
-        count := ready.unwrap();
-        if (count == 0) return Result<bool>.value(false);
+        count := try scanner.source.PollRead();
+        if (count == 0) return .value(false);
         oldPosition := scanner.position;
         failure := scanner.refill(count);
         if (failure != "") return Result<bool>.error(failure);
@@ -145,7 +143,7 @@ stdinInitialized := false;
 func stdinError() string {
     if (!stdinInitialized) {
         opened := os.Stdin();
-        if (opened == Result<os.File>.error) return opened.(Result<os.File>.error);
+        if (opened.hasError()) return opened.error();
         stdinScanner = NewScanner(opened.unwrap()); stdinInitialized = true;
     } else if (!stdinScanner.source.CanRead()) return "scanner source is closed";
     return "";

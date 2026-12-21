@@ -148,9 +148,8 @@ func leaveMouse(output os.File) { output.Write("\x1b[?1002l\x1b[?1006l").unwrap(
 func leaveMode(output os.File, sequence string) { output.Write(sequence).unwrap(); }
 // enterMode writes sequence to output to turn on a terminal mode.
 func enterMode(output os.File, sequence string) Result<bool> {
-    written := output.Write(sequence);
-    if (written == Result<int>.error) return Result<bool>.error(written.(Result<int>.error));
-    return Result<bool>.value(true);
+    _ = try output.Write(sequence);
+    return .value(true);
 }
 // leaveScreen shows the cursor and leaves the alternate screen, or moves
 // past the inline view.
@@ -175,51 +174,35 @@ func (program *Program) Run() Result<Model> {
     output: os.File;
     size: term.Size;
     if (!program.options.Headless) {
-        opened := os.Stdin();
-        if (opened == Result<os.File>.error) return Result<Model>.error(opened.(Result<os.File>.error));
-        input = opened.unwrap();
-        opened = os.Stdout();
-        if (opened == Result<os.File>.error) return Result<Model>.error(opened.(Result<os.File>.error));
-        output = opened.unwrap();
-        terminal := term.IsTerminal(output);
-        if (terminal == Result<bool>.error) return Result<Model>.error(terminal.(Result<bool>.error));
-        if (!terminal.unwrap()) return Result<Model>.error("tui output must be a terminal");
-        mode := outputMode(output.NativeHandle());
-        if (mode == Result<int>.error) return Result<Model>.error(mode.(Result<int>.error));
-        enabled := setOutputMode(output.NativeHandle(), mode.unwrap() | 5);
-        if (enabled == Result<bool>.error) return Result<Model>.error(enabled.(Result<bool>.error));
-        defer restoreOutputMode(output, mode.unwrap());
-        measured := term.GetSize(output);
-        if (measured == Result<term.Size>.error) return Result<Model>.error(measured.(Result<term.Size>.error));
-        size = measured.unwrap();
-        raw := term.MakeRaw(input);
-        if (raw == Result<bool>.error) return Result<Model>.error(raw.(Result<bool>.error));
+        input = try os.Stdin();
+        output = try os.Stdout();
+        if (!try term.IsTerminal(output)) return .error("tui output must be a terminal");
+        mode := try outputMode(output.NativeHandle());
+        _ = try setOutputMode(output.NativeHandle(), mode | 5);
+        defer restoreOutputMode(output, mode);
+        size = try term.GetSize(output);
+        _ = try term.MakeRaw(input);
         defer restore(input);
         defer leaveScreen(output, program.options.AltScreen);
-        entered := output.Write(program.options.AltScreen ? "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J" : "\x1b[?25l");
-        if (entered == Result<int>.error) return Result<Model>.error(entered.(Result<int>.error));
+        _ = try output.Write(program.options.AltScreen ? "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J" : "\x1b[?25l");
         if (program.options.Mouse) {
             defer leaveMouse(output);
-            enabledMouse := output.Write("\x1b[?1006h\x1b[?1002h");
-            if (enabledMouse == Result<int>.error) return Result<Model>.error(enabledMouse.(Result<int>.error));
+            _ = try output.Write("\x1b[?1006h\x1b[?1002h");
         }
         // Register each exit sequence only once its entry was written, so a
         // failed push never pops a keyboard mode another program pushed.
         if (program.options.Paste) {
-            entered := enterMode(output, "\x1b[?2004h");
-            if (entered.hasError()) return Result<Model>.error(entered.error());
+            _ = try enterMode(output, "\x1b[?2004h");
             defer leaveMode(output, "\x1b[?2004l");
         }
         if (program.options.Focus) {
-            entered := enterMode(output, "\x1b[?1004h");
-            if (entered.hasError()) return Result<Model>.error(entered.error());
+            _ = try enterMode(output, "\x1b[?1004h");
             defer leaveMode(output, "\x1b[?1004l");
         }
         if (program.options.KeyboardEnhancements) {
             // Push flags 1 (disambiguate escape codes) and 4 (report the
             // shifted key); pop them on exit.
-            entered := enterMode(output, "\x1b[>5u");
-            if (entered.hasError()) return Result<Model>.error(entered.error());
+            _ = try enterMode(output, "\x1b[>5u");
             defer leaveMode(output, "\x1b[<u");
         }
         program.Send(WindowSizeMsg{size.Width, size.Height});
@@ -255,9 +238,8 @@ func (program *Program) Run() Result<Model> {
         if (dirty && !program.options.Headless) {
             view := state[0].View();
             if (view != lastView[0] || forcePaint) {
-                painted := render(output, view, lastView[0], rows, program.options.AltScreen, size, forcePaint);
-                if (painted == Result<int>.error) return Result<Model>.error(painted.(Result<int>.error));
-                rows = painted.unwrap(); lastView[0] = view;
+                rows = try render(output, view, lastView[0], rows, program.options.AltScreen, size, forcePaint);
+                lastView[0] = view;
                 forcePaint = false;
             }
         }
@@ -265,12 +247,8 @@ func (program *Program) Run() Result<Model> {
         if (!program.options.Headless) {
             if (!ended) {
                 for (readCount := 0; readCount < 256; readCount++) {
-                    ready := input.PollRead();
-                    if (ready == Result<int>.error) return Result<Model>.error(ready.(Result<int>.error));
-                    if (ready.unwrap() == 0) break;
-                    read := input.Readchunk(1);
-                    if (read == Result<[]i8>.error) return Result<Model>.error(read.(Result<[]i8>.error));
-                    bytes := read.unwrap();
+                    if (try input.PollRead() == 0) break;
+                    bytes := try input.Readchunk(1);
                     if (len(bytes) == 0) { ended = true; break; }
                     else { decoder.pending.append(bytes[0]); decoder.idle = 0; }
                 }
@@ -278,9 +256,7 @@ func (program *Program) Run() Result<Model> {
                 if (ended) program.Send(EOFMsg{});
             }
             if (cycle % 20 == 0) {
-                measured := term.GetSize(output);
-                if (measured == Result<term.Size>.error) return Result<Model>.error(measured.(Result<term.Size>.error));
-                current := measured.unwrap();
+                current := try term.GetSize(output);
                 if (current.Width != size.Width || current.Height != size.Height) {
                     size = current; forcePaint = true; dirty = true;
                     program.Send(WindowSizeMsg{size.Width, size.Height});

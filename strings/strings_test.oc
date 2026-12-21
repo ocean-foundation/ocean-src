@@ -84,6 +84,18 @@ func TestBuilder(t *testing.T) {
 }
 
 @test
+func TestCutPrefixSuffix(t *testing.T) {
+    if (v := strings.CutPrefix("https://ocean.dev", "https://").value()) {
+        if (v != "ocean.dev") t.Error("CutPrefix value");
+    } else t.Error("CutPrefix missing");
+    if (strings.CutPrefix("http://ocean.dev", "https://").hasValue()) t.Error("CutPrefix should be none");
+    if (v := strings.CutSuffix("file.oc", ".oc").value()) {
+        if (v != "file") t.Error("CutSuffix value");
+    } else t.Error("CutSuffix missing");
+    if (strings.CutSuffix("file.txt", ".oc").hasValue()) t.Error("CutSuffix should be none");
+}
+
+@test
 func TestRepeatOverflow(t *testing.T) {
     message := "";
     func() {
