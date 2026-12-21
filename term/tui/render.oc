@@ -250,8 +250,7 @@ func paint(view string, previousView string, previousRows int, alternate bool, s
 func render(output os.File, view string, previousView string, previousRows int, alternate bool, size term.Size, force bool) Result<int> {
     text, rows := paint(view,previousView,previousRows,alternate,size,force);
     if (text != "") {
-        written := output.Write(text);
-        if (written == Result<int>.error) return Result<int>.error(written.(Result<int>.error));
+        _ = try output.Write(text);
     }
-    return Result<int>.value(rows);
+    return .value(rows);
 }

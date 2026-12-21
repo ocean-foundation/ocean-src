@@ -1,0 +1,615 @@
+@target(native)
+package http;
+import "sync";
+import "time";
+
+@target(linux, macos) {
+    extern *void dlopen(buffer<const i8> filename, i32 flags);
+    extern *void dlsym(*void handle, buffer<const i8> symbol);
+}
+@target(windows) {
+    extern *void LoadLibraryA(buffer<const i8> filename);
+    extern *void GetProcAddress(*void module, buffer<const i8> symbol);
+}
+
+// OpenSSL ABI constants.
+sslFiletypePEM: const i32 = 1;
+sslCtrlExtraChainCert: const i32 = 14;
+sslCtrlSetMinProtoVersion: const i32 = 123;
+sslCtrlSetMaxProtoVersion: const i32 = 124;
+sslVerifyPeer: const i32 = 1;
+sslVerifyFailIfNoPeerCert: const i32 = 2;
+sslErrorWantRead: const i32 = 2;
+sslErrorWantWrite: const i32 = 3;
+tlsExtNameTypeHostName: const i32 = 0;
+tls12ProtoVersion: const int = 0x0303;
+tls13ProtoVersion: const int = 0x0304;
+
+@target(!windows) { type cLong = int; type cULong = uint; }
+@target(windows) { type cLong = i32; type cULong = u32; }
+
+struct opensslAPI {
+    loaded bool;
+    tlsServerMethod extern func() *void;
+    ctxNew extern func(*void) *void;
+    ctxFree extern func(*void) void;
+    ctxUseCertChainFile extern func(*void, buffer<const i8>) i32;
+    ctxUsePrivateKeyFile extern func(*void, buffer<const i8>, i32) i32;
+    ctxUseCert extern func(*void, *void) i32;
+    ctxUsePrivateKey extern func(*void, *void) i32;
+    ctxCheckPrivateKey extern func(*void) i32;
+    ctxCtrl extern func(*void, i32, cLong, *void) cLong;
+    ctxLoadVerifyLocations extern func(*void, buffer<const i8>, buffer<const i8>) i32;
+    ctxGetCertStore extern func(*void) *void;
+    ctxSetVerify extern func(*void, i32, *void) void;
+    sslNew extern func(*void) *void;
+    sslFree extern func(*void) void;
+    sslSetFd extern func(*void, i32) i32;
+    sslAccept extern func(*void) i32;
+    sslRead extern func(*void, buffer<i8>, i32) i32;
+    sslWrite extern func(*void, buffer<const i8>, i32) i32;
+    sslShutdown extern func(*void) i32;
+    sslGetError extern func(*void, i32) i32;
+    sslVersion extern func(*void) i32;
+    sslGetServername extern func(*void, i32) buffer<const i8>;
+    sslGetCurrentCipher extern func(*void) *void;
+    sslCipherGetName extern func(*void) buffer<const i8>;
+    sslGetAlpnSelected extern func(*void, *buffer<const i8>, *u32) void;
+    sslGetVerifyResult extern func(*void) cLong;
+    sslGetPeerCert extern func(*void) *void;
+    peerCertOwned bool;
+    x509Free extern func(*void) void;
+    bioNewMemBuf extern func(buffer<const i8>, i32) *void;
+    bioFree extern func(*void) i32;
+    pemReadBioX509 extern func(*void, *void, *void, *void) *void;
+    pemReadBioPrivateKey extern func(*void, *void, *void, *void) *void;
+    evpPkeyFree extern func(*void) void;
+    x509StoreAddCert extern func(*void, *void) i32;
+    errPeekLastError extern func() cULong;
+    errClearError extern func() void;
+}
+
+sslInitMutex: sync.Mutex;
+sslProcs: opensslAPI;
+
+func openDynamicLib(name string) *void {
+    @target(linux, macos) {
+        if (name == "") return extern.dlopen(zero(buffer<const i8>), 1);
+        cstr := (name + "\0") -> []i8;
+        return extern.dlopen(cstr.data, 1);
+    }
+    @target(windows) {
+        if (name == "") return zero(*void);
+        cstr := (name + "\0") -> []i8;
+        return extern.LoadLibraryA(cstr.data);
+    }
+}
+
+func lookupSym(handle *void, name string) *void {
+    cstr := (name + "\0") -> []i8;
+    @target(linux, macos) { return extern.dlsym(handle, cstr.data); }
+    @target(windows) { return extern.GetProcAddress(handle, cstr.data); }
+}
+
+func sslLibCandidates() []string {
+    @target(linux) {
+        return []string{"", "libssl.so.4", "libssl.so.3", "libssl.so.1.1", "libssl.so"};
+    }
+    @target(macos) {
+        return []string{
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+            "libssl.4.dylib",
+            "libssl.3.dylib",
+            "",
+            "libssl.1.1.dylib",
+            "libssl.dylib"
+        };
+    }
+    @target(windows) {
+        return []string{
+            "libssl-4-x64.dll",
+            "libssl-4-arm64.dll",
+            "libssl-3-x64.dll",
+            "libssl-3-arm64.dll",
+            "libssl-3.dll",
+            "libssl-1_1-x64.dll",
+            "libssl-1_1.dll",
+            "libssl.dll"
+        };
+    }
+}
+
+func cryptoLibCandidates() []string {
+    @target(linux) {
+        return []string{"", "libcrypto.so.4", "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"};
+    }
+    @target(macos) {
+        return []string{
+            "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+            "libcrypto.4.dylib",
+            "libcrypto.3.dylib",
+            "",
+            "libcrypto.1.1.dylib",
+            "libcrypto.dylib"
+        };
+    }
+    @target(windows) {
+        return []string{
+            "libcrypto-4-x64.dll",
+            "libcrypto-4-arm64.dll",
+            "libcrypto-3-x64.dll",
+            "libcrypto-3-arm64.dll",
+            "libcrypto-3.dll",
+            "libcrypto-1_1-x64.dll",
+            "libcrypto-1_1.dll",
+            "libcrypto.dll"
+        };
+    }
+}
+
+func replaceSSLWithCrypto(name string) string {
+    at := index(name, "libssl");
+    if (at < 0) return "";
+    return name[:at] + "libcrypto" + name[at + 6:];
+}
+
+func openPairedCryptoLib(sslLibName string) *void {
+    if (sslLibName != "") {
+        paired := replaceSSLWithCrypto(sslLibName);
+        if (paired != "") {
+            h := openDynamicLib(paired);
+            if ((h -> int) != 0) return h;
+        }
+    }
+    for (_, lib := range cryptoLibCandidates()) {
+        h := openDynamicLib(lib);
+        if ((h -> int) != 0) return h;
+    }
+    return zero(*void);
+}
+
+func lookupCryptoSym(sslHandle *void, cryptoHandle *void, name string) *void {
+    if ((cryptoHandle -> int) != 0) {
+        p := lookupSym(cryptoHandle, name);
+        if ((p -> int) != 0) return p;
+    }
+    return lookupSym(sslHandle, name);
+}
+
+func loadOpenSSL() bool {
+    sslInitMutex.Lock(); defer sslInitMutex.Unlock();
+    if (sslProcs.loaded) return true;
+    candidates := sslLibCandidates();
+    for (_, name := range candidates) {
+        handle := openDynamicLib(name);
+        if ((handle -> int) == 0) continue;
+        pMethod := lookupSym(handle, "TLS_server_method");
+        pCtxNew := lookupSym(handle, "SSL_CTX_new");
+        pCtxFree := lookupSym(handle, "SSL_CTX_free");
+        pCert := lookupSym(handle, "SSL_CTX_use_certificate_chain_file");
+        pKey := lookupSym(handle, "SSL_CTX_use_PrivateKey_file");
+        pCheck := lookupSym(handle, "SSL_CTX_check_private_key");
+        pCtrl := lookupSym(handle, "SSL_CTX_ctrl");
+        pVerifyLoc := lookupSym(handle, "SSL_CTX_load_verify_locations");
+        pSetVerify := lookupSym(handle, "SSL_CTX_set_verify");
+        pSslNew := lookupSym(handle, "SSL_new");
+        pSslFree := lookupSym(handle, "SSL_free");
+        pSetFd := lookupSym(handle, "SSL_set_fd");
+        pAccept := lookupSym(handle, "SSL_accept");
+        pRead := lookupSym(handle, "SSL_read");
+        pWrite := lookupSym(handle, "SSL_write");
+        pShut := lookupSym(handle, "SSL_shutdown");
+        pErr := lookupSym(handle, "SSL_get_error");
+        pVer := lookupSym(handle, "SSL_version");
+        pSni := lookupSym(handle, "SSL_get_servername");
+        pVerRes := lookupSym(handle, "SSL_get_verify_result");
+        if ((pMethod -> int) == 0 || (pCtxNew -> int) == 0 || (pCtxFree -> int) == 0 ||
+            (pCert -> int) == 0 || (pKey -> int) == 0 || (pCheck -> int) == 0 ||
+            (pCtrl -> int) == 0 || (pVerifyLoc -> int) == 0 || (pSetVerify -> int) == 0 ||
+            (pSslNew -> int) == 0 || (pSslFree -> int) == 0 || (pSetFd -> int) == 0 ||
+            (pAccept -> int) == 0 || (pRead -> int) == 0 || (pWrite -> int) == 0 ||
+            (pShut -> int) == 0 || (pErr -> int) == 0 || (pVer -> int) == 0 ||
+            (pSni -> int) == 0 || (pVerRes -> int) == 0) {
+            continue;
+        }
+        pPeer := lookupSym(handle, "SSL_get0_peer_certificate");
+        peerOwned := false;
+        if ((pPeer -> int) == 0) {
+            pPeer = lookupSym(handle, "SSL_get1_peer_certificate");
+            if ((pPeer -> int) == 0) pPeer = lookupSym(handle, "SSL_get_peer_certificate");
+            peerOwned = (pPeer -> int) != 0;
+        }
+        sslProcs.tlsServerMethod = pMethod -> (extern func() *void);
+        sslProcs.ctxNew = pCtxNew -> (extern func(*void) *void);
+        sslProcs.ctxFree = pCtxFree -> (extern func(*void) void);
+        sslProcs.ctxUseCertChainFile = pCert -> (extern func(*void, buffer<const i8>) i32);
+        sslProcs.ctxUsePrivateKeyFile = pKey -> (extern func(*void, buffer<const i8>, i32) i32);
+        sslProcs.ctxCheckPrivateKey = pCheck -> (extern func(*void) i32);
+        sslProcs.ctxCtrl = pCtrl -> (extern func(*void, i32, cLong, *void) cLong);
+        sslProcs.ctxLoadVerifyLocations = pVerifyLoc -> (extern func(*void, buffer<const i8>, buffer<const i8>) i32);
+        sslProcs.ctxSetVerify = pSetVerify -> (extern func(*void, i32, *void) void);
+        sslProcs.sslNew = pSslNew -> (extern func(*void) *void);
+        sslProcs.sslFree = pSslFree -> (extern func(*void) void);
+        sslProcs.sslSetFd = pSetFd -> (extern func(*void, i32) i32);
+        sslProcs.sslAccept = pAccept -> (extern func(*void) i32);
+        sslProcs.sslRead = pRead -> (extern func(*void, buffer<i8>, i32) i32);
+        sslProcs.sslWrite = pWrite -> (extern func(*void, buffer<const i8>, i32) i32);
+        sslProcs.sslShutdown = pShut -> (extern func(*void) i32);
+        sslProcs.sslGetError = pErr -> (extern func(*void, i32) i32);
+        sslProcs.sslVersion = pVer -> (extern func(*void) i32);
+        sslProcs.sslGetServername = pSni -> (extern func(*void, i32) buffer<const i8>);
+        sslProcs.sslGetVerifyResult = pVerRes -> (extern func(*void) cLong);
+        if ((pPeer -> int) != 0) sslProcs.sslGetPeerCert = pPeer -> (extern func(*void) *void);
+        sslProcs.peerCertOwned = peerOwned;
+
+        pUseCert := lookupSym(handle, "SSL_CTX_use_certificate");
+        if ((pUseCert -> int) != 0) sslProcs.ctxUseCert = pUseCert -> (extern func(*void, *void) i32);
+        pUsePkey := lookupSym(handle, "SSL_CTX_use_PrivateKey");
+        if ((pUsePkey -> int) != 0) sslProcs.ctxUsePrivateKey = pUsePkey -> (extern func(*void, *void) i32);
+        pGetStore := lookupSym(handle, "SSL_CTX_get_cert_store");
+        if ((pGetStore -> int) != 0) sslProcs.ctxGetCertStore = pGetStore -> (extern func(*void) *void);
+        pCurCipher := lookupSym(handle, "SSL_get_current_cipher");
+        if ((pCurCipher -> int) != 0) sslProcs.sslGetCurrentCipher = pCurCipher -> (extern func(*void) *void);
+        pCipherName := lookupSym(handle, "SSL_CIPHER_get_name");
+        if ((pCipherName -> int) != 0) sslProcs.sslCipherGetName = pCipherName -> (extern func(*void) buffer<const i8>);
+        pAlpn := lookupSym(handle, "SSL_get0_alpn_selected");
+        if ((pAlpn -> int) != 0) sslProcs.sslGetAlpnSelected = pAlpn -> (extern func(*void, *buffer<const i8>, *u32) void);
+
+        cryptoHandle := openPairedCryptoLib(name);
+        pX509Free := lookupCryptoSym(handle, cryptoHandle, "X509_free");
+        if ((pX509Free -> int) != 0) sslProcs.x509Free = pX509Free -> (extern func(*void) void);
+        pBioNew := lookupCryptoSym(handle, cryptoHandle, "BIO_new_mem_buf");
+        if ((pBioNew -> int) != 0) sslProcs.bioNewMemBuf = pBioNew -> (extern func(buffer<const i8>, i32) *void);
+        pBioFree := lookupCryptoSym(handle, cryptoHandle, "BIO_free");
+        if ((pBioFree -> int) != 0) sslProcs.bioFree = pBioFree -> (extern func(*void) i32);
+        pPemX509 := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_X509");
+        if ((pPemX509 -> int) != 0) sslProcs.pemReadBioX509 = pPemX509 -> (extern func(*void, *void, *void, *void) *void);
+        pPemKey := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_PrivateKey");
+        if ((pPemKey -> int) != 0) sslProcs.pemReadBioPrivateKey = pPemKey -> (extern func(*void, *void, *void, *void) *void);
+        pPkeyFree := lookupCryptoSym(handle, cryptoHandle, "EVP_PKEY_free");
+        if ((pPkeyFree -> int) != 0) sslProcs.evpPkeyFree = pPkeyFree -> (extern func(*void) void);
+        pStoreAdd := lookupCryptoSym(handle, cryptoHandle, "X509_STORE_add_cert");
+        if ((pStoreAdd -> int) != 0) sslProcs.x509StoreAddCert = pStoreAdd -> (extern func(*void, *void) i32);
+        pErrPeek := lookupCryptoSym(handle, cryptoHandle, "ERR_peek_last_error");
+        if ((pErrPeek -> int) != 0) sslProcs.errPeekLastError = pErrPeek -> (extern func() cULong);
+        pErrClear := lookupCryptoSym(handle, cryptoHandle, "ERR_clear_error");
+        if ((pErrClear -> int) != 0) sslProcs.errClearError = pErrClear -> (extern func() void);
+
+        sslProcs.loaded = true;
+        return true;
+    }
+    return false;
+}
+
+func sslCtxCtrl(ctx *void, cmd i32, value int, parg *void) bool {
+    @target(!windows) { return sslProcs.ctxCtrl(ctx, cmd, value, parg) != 0; }
+    @target(windows) { return sslProcs.ctxCtrl(ctx, cmd, value -> i32, parg) != 0; }
+}
+
+func tlsVersionCode(v TLSVersion) int {
+    switch (v) {
+        case TLSVersion.TLS12: return tls12ProtoVersion;
+        case TLSVersion.TLS13: return tls13ProtoVersion;
+        default: return 0;
+    }
+}
+
+func tlsVersionFromWire(code i32) TLSVersion {
+    if (code == 0x0303) return TLSVersion.TLS12;
+    if (code == 0x0304) return TLSVersion.TLS13;
+    return TLSVersion.Default;
+}
+
+func clearSSLErrors() {
+    if ((sslProcs.errClearError -> int) != 0) sslProcs.errClearError();
+}
+
+// isPEMCleanEOF checks whether the last OpenSSL error is PEM_R_NO_START_LINE (reason 108)
+// or no error, clearing the thread-local error queue afterward.
+func isPEMCleanEOF() bool {
+    clean := true;
+    if ((sslProcs.errPeekLastError -> int) != 0) {
+        err := sslProcs.errPeekLastError() -> uint;
+        if (err != 0 && (err & 0xfff) != 108) clean = false;
+    }
+    clearSSLErrors();
+    return clean;
+}
+
+func loadCertChainPEM(ctx *void, pem string) bool {
+    if ((sslProcs.bioNewMemBuf -> int) == 0 || (sslProcs.bioFree -> int) == 0 ||
+        (sslProcs.pemReadBioX509 -> int) == 0 || (sslProcs.ctxUseCert -> int) == 0 ||
+        (sslProcs.x509Free -> int) == 0) return false;
+    bytes := pem -> []i8;
+    bio := sslProcs.bioNewMemBuf(bytes.data, len(bytes) -> i32);
+    if ((bio -> int) == 0) return false;
+    defer func() { sslProcs.bioFree(bio); }();
+    clearSSLErrors();
+    leaf := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
+    if ((leaf -> int) == 0) { clearSSLErrors(); return false; }
+    ok := sslProcs.ctxUseCert(ctx, leaf) == 1;
+    sslProcs.x509Free(leaf);
+    if (!ok) { clearSSLErrors(); return false; }
+    for (;;) {
+        clearSSLErrors();
+        ca := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
+        if ((ca -> int) == 0) {
+            return isPEMCleanEOF();
+        }
+        if (!sslCtxCtrl(ctx, sslCtrlExtraChainCert, 0, ca)) {
+            sslProcs.x509Free(ca);
+            clearSSLErrors();
+            return false;
+        }
+    }
+}
+
+func loadPrivateKeyPEM(ctx *void, pem string) bool {
+    if ((sslProcs.bioNewMemBuf -> int) == 0 || (sslProcs.bioFree -> int) == 0 ||
+        (sslProcs.pemReadBioPrivateKey -> int) == 0 || (sslProcs.ctxUsePrivateKey -> int) == 0 ||
+        (sslProcs.evpPkeyFree -> int) == 0) return false;
+    bytes := pem -> []i8;
+    bio := sslProcs.bioNewMemBuf(bytes.data, len(bytes) -> i32);
+    if ((bio -> int) == 0) return false;
+    defer func() { sslProcs.bioFree(bio); }();
+    clearSSLErrors();
+    pkey := sslProcs.pemReadBioPrivateKey(bio, zero(*void), zero(*void), zero(*void));
+    if ((pkey -> int) == 0) { clearSSLErrors(); return false; }
+    ok := sslProcs.ctxUsePrivateKey(ctx, pkey) == 1;
+    sslProcs.evpPkeyFree(pkey);
+    clearSSLErrors();
+    return ok;
+}
+
+func loadClientCAPEM(ctx *void, pem string) bool {
+    if ((sslProcs.bioNewMemBuf -> int) == 0 || (sslProcs.bioFree -> int) == 0 ||
+        (sslProcs.pemReadBioX509 -> int) == 0 || (sslProcs.ctxGetCertStore -> int) == 0 ||
+        (sslProcs.x509StoreAddCert -> int) == 0 || (sslProcs.x509Free -> int) == 0) return false;
+    store := sslProcs.ctxGetCertStore(ctx);
+    if ((store -> int) == 0) return false;
+    bytes := pem -> []i8;
+    bio := sslProcs.bioNewMemBuf(bytes.data, len(bytes) -> i32);
+    if ((bio -> int) == 0) return false;
+    defer func() { sslProcs.bioFree(bio); }();
+    added := 0;
+    for (;;) {
+        clearSSLErrors();
+        cert := sslProcs.pemReadBioX509(bio, zero(*void), zero(*void), zero(*void));
+        if ((cert -> int) == 0) {
+            if (!isPEMCleanEOF()) return false;
+            break;
+        }
+        addOk := sslProcs.x509StoreAddCert(store, cert) == 1;
+        sslProcs.x509Free(cert);
+        if (!addOk) { clearSSLErrors(); return false; }
+        added++;
+    }
+    return added > 0;
+}
+
+struct tlsServerContext {
+    ctx *void;
+    verifyClient bool;
+}
+
+func newTLSServerContext(cfg TLSConfig, certFile string, keyFile string) Result<*tlsServerContext> {
+    if (!loadOpenSSL()) return Result<*tlsServerContext>.error("http: OpenSSL libssl library not available for TLS server");
+    cert := certFile != "" ? certFile : cfg.CertFile;
+    key := keyFile != "" ? keyFile : cfg.KeyFile;
+    useMemCert := cert == "" && cfg.CertPEM != "";
+    useMemKey := key == "" && cfg.KeyPEM != "";
+    if ((!useMemCert && cert == "") || (!useMemKey && key == ""))
+        return Result<*tlsServerContext>.error("http: TLS server requires certificate and key (file or PEM)");
+    if (index(cert, "\0") >= 0 || index(key, "\0") >= 0) return Result<*tlsServerContext>.error("http: TLS path contains NUL");
+    if (index(cfg.ClientCAFile, "\0") >= 0) return Result<*tlsServerContext>.error("http: client CA path contains NUL");
+    if (cfg.MinVersion == TLSVersion.TLS13 && cfg.MaxVersion == TLSVersion.TLS12)
+        return Result<*tlsServerContext>.error("http: TLS min version exceeds max version");
+    method := sslProcs.tlsServerMethod();
+    if ((method -> int) == 0) return Result<*tlsServerContext>.error("http: TLS_server_method failed");
+    ctx := sslProcs.ctxNew(method);
+    if ((ctx -> int) == 0) return Result<*tlsServerContext>.error("http: SSL_CTX_new failed");
+    minVer := cfg.MinVersion != TLSVersion.Default ? tlsVersionCode(cfg.MinVersion) : tls12ProtoVersion;
+    if (!sslCtxCtrl(ctx, sslCtrlSetMinProtoVersion, minVer, zero(*void))) {
+        sslProcs.ctxFree(ctx);
+        return Result<*tlsServerContext>.error("http: failed to set TLS minimum version");
+    }
+    if (cfg.MaxVersion != TLSVersion.Default && !sslCtxCtrl(ctx, sslCtrlSetMaxProtoVersion, tlsVersionCode(cfg.MaxVersion), zero(*void))) {
+        sslProcs.ctxFree(ctx);
+        return Result<*tlsServerContext>.error("http: failed to set TLS maximum version");
+    }
+    if (useMemCert) {
+        if (!loadCertChainPEM(ctx, cfg.CertPEM)) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load TLS certificate PEM");
+        }
+    } else {
+        certBuf := (cert + "\0") -> []i8;
+        if (sslProcs.ctxUseCertChainFile(ctx, certBuf.data) != 1) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load TLS certificate file");
+        }
+    }
+    if (useMemKey) {
+        if (!loadPrivateKeyPEM(ctx, cfg.KeyPEM)) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load TLS private key PEM");
+        }
+    } else {
+        keyBuf := (key + "\0") -> []i8;
+        if (sslProcs.ctxUsePrivateKeyFile(ctx, keyBuf.data, sslFiletypePEM) != 1) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load TLS private key file");
+        }
+    }
+    if (sslProcs.ctxCheckPrivateKey(ctx) != 1) {
+        sslProcs.ctxFree(ctx);
+        return Result<*tlsServerContext>.error("http: TLS private key does not match certificate");
+    }
+    if (cfg.ClientCAFile != "") {
+        caBuf := (cfg.ClientCAFile + "\0") -> []i8;
+        if (sslProcs.ctxLoadVerifyLocations(ctx, caBuf.data, zero(buffer<const i8>)) != 1) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load client CA file");
+        }
+    }
+    if (cfg.ClientCAPEM != "") {
+        if (!loadClientCAPEM(ctx, cfg.ClientCAPEM)) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load client CA PEM");
+        }
+    }
+    verifyClient := cfg.ClientAuth != ClientAuth.None || cfg.ClientCAFile != "" || cfg.ClientCAPEM != "";
+    switch (cfg.ClientAuth) {
+        case ClientAuth.RequireAndVerify:
+            sslProcs.ctxSetVerify(ctx, sslVerifyPeer | sslVerifyFailIfNoPeerCert, zero(*void));
+        case ClientAuth.VerifyIfGiven:
+            sslProcs.ctxSetVerify(ctx, sslVerifyPeer, zero(*void));
+        default: {
+            if (cfg.ClientCAFile != "" || cfg.ClientCAPEM != "") {
+                sslProcs.ctxSetVerify(ctx, sslVerifyPeer, zero(*void));
+            }
+        }
+    }
+    out := new(tlsServerContext);
+    out.ctx = ctx;
+    out.verifyClient = verifyClient;
+    return Result<*tlsServerContext>.value(out);
+}
+
+func (c *tlsServerContext) close() {
+    if (c == zero(*tlsServerContext)) return;
+    if ((c.ctx -> int) != 0) {
+        sslProcs.ctxFree(c.ctx);
+        c.ctx = zero(*void);
+    }
+}
+
+struct tlsConn {
+    ssl *void;
+    fd i64;
+    state ConnectionState;
+}
+
+func cStringToOcean(raw buffer<const i8>) string {
+    if ((raw -> int) == 0) return "";
+    bytes := []i8{};
+    for (i := 0; raw[i] != 0; i++) bytes.append(raw[i]);
+    return bytes -> string;
+}
+
+func tlsAcceptConn(ctx *tlsServerContext, fd i64, deadline int, state *serverState) Result<*tlsConn> {
+    ssl := sslProcs.sslNew(ctx.ctx);
+    if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
+    if (sslProcs.sslSetFd(ssl, fd -> i32) != 1) {
+        sslProcs.sslFree(ssl);
+        return Result<*tlsConn>.error("http: SSL_set_fd failed");
+    }
+    for (;;) {
+        if (state.isClosed()) {
+            sslProcs.sslFree(ssl);
+            return Result<*tlsConn>.error(ErrServerClosed);
+        }
+        if (deadline > 0 && time.Monotonic() >= deadline) {
+            sslProcs.sslFree(ssl);
+            return Result<*tlsConn>.error("http: TLS handshake timeout");
+        }
+        rc := sslProcs.sslAccept(ssl);
+        if (rc == 1) break;
+        err := sslProcs.sslGetError(ssl, rc);
+        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
+            waitMs := pollWaitMs(deadline, 20);
+            wantWrite := err == sslErrorWantWrite;
+            ready := sockPoll(fd, !wantWrite, wantWrite, waitMs);
+            if (ready < 0) {
+                if (isRetryableSockError(lastSockError())) continue;
+                sslProcs.sslFree(ssl);
+                return Result<*tlsConn>.error("http: TLS handshake poll failed");
+            }
+            continue;
+        }
+        sslProcs.sslFree(ssl);
+        return Result<*tlsConn>.error("http: TLS handshake failed");
+    }
+    conn := new(tlsConn);
+    conn.ssl = ssl;
+    conn.fd = fd;
+    conn.state.HandshakeComplete = true;
+    conn.state.Version = tlsVersionFromWire(sslProcs.sslVersion(ssl));
+    conn.state.ServerName = cStringToOcean(sslProcs.sslGetServername(ssl, tlsExtNameTypeHostName));
+    if ((sslProcs.sslGetCurrentCipher -> int) != 0 && (sslProcs.sslCipherGetName -> int) != 0) {
+        cipher := sslProcs.sslGetCurrentCipher(ssl);
+        if ((cipher -> int) != 0) conn.state.CipherSuite = cStringToOcean(sslProcs.sslCipherGetName(cipher));
+    }
+    if ((sslProcs.sslGetAlpnSelected -> int) != 0) {
+        alpnPtr := zero(buffer<const i8>);
+        alpnLen: u32 = 0;
+        sslProcs.sslGetAlpnSelected(ssl, &alpnPtr, &alpnLen);
+        if ((alpnPtr -> int) != 0 && alpnLen > 0) {
+            ab := []i8{};
+            for (i: u32 = 0; i < alpnLen; i++) ab.append(alpnPtr[i -> int]);
+            conn.state.NegotiatedProtocol = ab -> string;
+        }
+    }
+    if ((sslProcs.sslGetPeerCert -> int) != 0) {
+        peer := sslProcs.sslGetPeerCert(ssl);
+        if ((peer -> int) != 0) {
+            ver := sslProcs.sslGetVerifyResult(ssl);
+            conn.state.PeerCertificateVerified = ver == 0;
+            if (sslProcs.peerCertOwned && (sslProcs.x509Free -> int) != 0) sslProcs.x509Free(peer);
+        }
+    }
+    return Result<*tlsConn>.value(conn);
+}
+
+func (c *tlsConn) read(buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
+    for (;;) {
+        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
+        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
+        n := sslProcs.sslRead(c.ssl, buf, size -> i32);
+        if (n > 0) return n -> int;
+        err := sslProcs.sslGetError(c.ssl, n);
+        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
+            waitMs := pollWaitMs(deadline, 20);
+            wantWrite := err == sslErrorWantWrite;
+            ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
+            if (ready < 0 && !isRetryableSockError(lastSockError())) return -1;
+            continue;
+        }
+        if (n == 0) return 0;
+        return -1;
+    }
+}
+
+func (c *tlsConn) writeAll(data []i8, deadline int, state *serverState) bool {
+    sent := 0;
+    for (sent < len(data)) {
+        if (state.isClosed()) return false;
+        if (deadline > 0 && time.Monotonic() >= deadline) return false;
+        chunk := len(data) - sent;
+        if (chunk > 65536) chunk = 65536;
+        ptr := (&data[sent]) -> (buffer<const i8>);
+        n := sslProcs.sslWrite(c.ssl, ptr, chunk -> i32);
+        if (n > 0) { sent += n -> int; continue; }
+        err := sslProcs.sslGetError(c.ssl, n);
+        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
+            waitMs := pollWaitMs(deadline, 20);
+            wantWrite := err == sslErrorWantWrite;
+            ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
+            if (ready < 0 && !isRetryableSockError(lastSockError())) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+func (c *tlsConn) close() {
+    if (c == zero(*tlsConn)) return;
+    if ((c.ssl -> int) != 0) {
+        sslProcs.sslShutdown(c.ssl);
+        sslProcs.sslFree(c.ssl);
+        c.ssl = zero(*void);
+    }
+}

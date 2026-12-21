@@ -134,9 +134,7 @@ func Open(path string, mode FileMode) Result<File> {
     access |= 128; // FILE_READ_ATTRIBUTES permits Size() on writable Windows handles.
     bytes := path -> []i8;
     if (nativeWindows()) {
-        converted := widePath(path);
-        if (converted == Result<[]i8>.error) return Result<File>.error(converted.(Result<[]i8>.error));
-        bytes = converted.unwrap();
+        bytes = try widePath(path);
     }
     else bytes.append(0);
     data: *void = bytes.data;

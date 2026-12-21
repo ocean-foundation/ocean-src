@@ -1,0 +1,249 @@
+package http;
+import "io";
+
+// DetectContentType inspects the beginning of data and returns a MIME type.
+func DetectContentType(data string) string {
+    if (len(data) == 0) return "text/plain; charset=utf-8";
+    n := len(data);
+    if (n >= 8 && (data[0] -> u8) == 0x89 && data[1:4] == "PNG" &&
+        (data[4] -> u8) == 0x0d && (data[5] -> u8) == 0x0a && (data[6] -> u8) == 0x1a && (data[7] -> u8) == 0x0a) {
+        return "image/png";
+    }
+    if (n >= 3 && (data[0] -> u8) == 0xff && (data[1] -> u8) == 0xd8 && (data[2] -> u8) == 0xff) {
+        return "image/jpeg";
+    }
+    if (n >= 6 && (data[:6] == "GIF87a" || data[:6] == "GIF89a")) {
+        return "image/gif";
+    }
+    if (n >= 12 && data[:4] == "RIFF" && data[8:12] == "WEBP") {
+        return "image/webp";
+    }
+    if (n >= 5 && data[:5] == "%PDF-") {
+        return "application/pdf";
+    }
+    if (n >= 4 && (data[0] -> u8) == 0x50 && (data[1] -> u8) == 0x4b && (data[2] -> u8) == 0x03 && (data[3] -> u8) == 0x04) {
+        return "application/zip";
+    }
+    // Skip leading ASCII whitespace for text/HTML/JSON/XML sniffing
+    start := 0;
+    for (start < n && (data[start] == ' ' || data[start] == '\t' || data[start] == '\r' || data[start] == '\n')) start++;
+    trimmed := data[start:];
+    head := lower(len(trimmed) > 32 ? trimmed[:32] : trimmed);
+    if ((len(head) >= 14 && head[:14] == "<!doctype html") ||
+        (len(head) >= 5 && head[:5] == "<html") ||
+        (len(head) >= 5 && head[:5] == "<head") ||
+        (len(head) >= 5 && head[:5] == "<body")) {
+        return "text/html; charset=utf-8";
+    }
+    if (len(head) >= 5 && head[:5] == "<?xml") {
+        return "text/xml; charset=utf-8";
+    }
+    if (len(trimmed) >= 2 && ((trimmed[0] == '{' && trimmed[len(trimmed) - 1] == '}') ||
+        (trimmed[0] == '[' && trimmed[len(trimmed) - 1] == ']'))) {
+        // Check that sample bytes are printable text
+        isText := true;
+        sample := n > 512 ? 512 : n;
+        for (i := 0; i < sample; i++) {
+            b := data[i] -> u8;
+            if (b == 0 || (b < 32 && b != '\t' && b != '\n' && b != '\r')) { isText = false; break; }
+        }
+        if (isText) return "application/json; charset=utf-8";
+    }
+    sample := n > 512 ? 512 : n;
+    for (i := 0; i < sample; i++) {
+        b := data[i] -> u8;
+        if (b == 0 || (b < 32 && b != '\t' && b != '\n' && b != '\r' && b != 0x0c && b != 0x1b)) {
+            return "application/octet-stream";
+        }
+    }
+    return "text/plain; charset=utf-8";
+}
+
+func mimeTypeByExtension(filePath string) string {
+    dot := -1;
+    slash := -1;
+    for (i := 0; i < len(filePath); i++) {
+        if (filePath[i] == '/' || filePath[i] == '\\') slash = i;
+        else if (filePath[i] == '.') dot = i;
+    }
+    if (dot <= slash) return "";
+    ext := lower(filePath[dot:]);
+    switch (ext) {
+        case ".html", ".htm": return "text/html; charset=utf-8";
+        case ".css": return "text/css; charset=utf-8";
+        case ".js", ".mjs": return "text/javascript; charset=utf-8";
+        case ".json": return "application/json; charset=utf-8";
+        case ".xml": return "application/xml; charset=utf-8";
+        case ".txt", ".md", ".oc": return "text/plain; charset=utf-8";
+        case ".svg": return "image/svg+xml";
+        case ".png": return "image/png";
+        case ".jpg", ".jpeg": return "image/jpeg";
+        case ".gif": return "image/gif";
+        case ".webp": return "image/webp";
+        case ".ico": return "image/x-icon";
+        case ".pdf": return "application/pdf";
+        case ".wasm": return "application/wasm";
+        case ".zip": return "application/zip";
+        default: return "";
+    }
+}
+
+// StripPrefix returns a Handler that serves HTTP requests by removing the
+// given prefix from the request's Path (and URL) and invoking handler h.
+// Requests whose Path does not begin with prefix receive 404 Not Found.
+func StripPrefix(prefix string, h Handler) Handler {
+    if (prefix == "") return h;
+    pfx := prefix;
+    next := h;
+    fn := func(w ResponseWriter, r *Request) {
+        p := requestPath(r);
+        if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
+            NotFound(w, r);
+            return;
+        }
+        stripped := p[len(pfx):];
+        if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
+        rawQuery := r.RawQuery;
+        if (rawQuery == "") {
+            q := index(r.URL, "?");
+            if (q >= 0) rawQuery = r.URL[q + 1:];
+        }
+        r2 := *r;
+        if (r2.origPath == "") r2.origPath = p;
+        r2.Path = stripped;
+        r2.RawQuery = rawQuery;
+        r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
+        next.ServeHTTP(w, &r2);
+    };
+    return fn -> HandlerFunc;
+}
+
+// MaxBytesHandler returns a Handler that rejects requests whose body exceeds
+// maxBytes with 413 Payload Too Large before invoking h. Negative values disable the limit.
+func MaxBytesHandler(h Handler, maxBytes int) Handler {
+    limit := maxBytes;
+    next := h;
+    fn := func(w ResponseWriter, r *Request) {
+        if (limit >= 0 && len(r.Body) > limit) {
+            Error(w, "413 payload too large", StatusRequestEntityTooLarge);
+            return;
+        }
+        next.ServeHTTP(w, r);
+    };
+    return fn -> HandlerFunc;
+}
+
+func fnv1aHex(data string) string {
+    hash: u64 = 14695981039346656037;
+    for (_, c := range data) {
+        hash = hash ^ ((c -> u8) -> u64);
+        hash = hash * 1099511628211;
+    }
+    digits := "0123456789abcdef";
+    out := []i8{};
+    for (shift := 60; shift >= 0; shift -= 4) {
+        out.append(digits[((hash >> (shift -> u64)) & 15) -> int]);
+    }
+    return out -> string;
+}
+
+struct byteRange {
+    start int;
+    end int;
+}
+
+// parseSingleByteRange parses "bytes=start-end", "bytes=start-", or "bytes=-suffix".
+func parseSingleByteRange(header string, total int) Optional<byteRange> {
+    if (total <= 0) return .none;
+    raw := trim(header);
+    if (len(raw) < 7 || lower(raw[:6]) != "bytes=") return .none;
+    spec := trim(raw[6:]);
+    if (index(spec, ",") >= 0) return .none;
+    dash := index(spec, "-");
+    if (dash < 0) return .none;
+    left := trim(spec[:dash]);
+    right := trim(spec[dash + 1:]);
+    if (left == "" && right == "") return .none;
+    if (left == "") {
+        n := decimal(right);
+        if (n.hasError()) return .none;
+        suffix := n.unwrap();
+        if (suffix <= 0) return .none;
+        start := suffix >= total ? 0 : total - suffix;
+        return .value(byteRange{start: start, end: total - 1});
+    }
+    sRes := decimal(left);
+    if (sRes.hasError()) return .none;
+    start := sRes.unwrap();
+    if (start >= total) return .none;
+    end := total - 1;
+    if (right != "") {
+        eRes := decimal(right);
+        if (eRes.hasError()) return .none;
+        end = eRes.unwrap();
+        if (end < start) return .none;
+        if (end >= total) end = total - 1;
+    }
+    return .value(byteRange{start: start, end: end});
+}
+
+func weakETagMatches(ifNoneMatch string, etag string) bool {
+    raw := trim(ifNoneMatch);
+    if (raw == "") return false;
+    if (raw == "*") return true;
+    pos := 0;
+    for (pos <= len(raw)) {
+        comma := index(raw[pos:], ",");
+        part := trim(comma >= 0 ? raw[pos:pos + comma] : raw[pos:]);
+        if (part == "*") return true;
+        if (len(part) >= 2 && (part[:2] == "W/" || part[:2] == "w/")) part = trim(part[2:]);
+        if (part == etag) return true;
+        if (comma < 0) break;
+        pos += comma + 1;
+    }
+    return false;
+}
+
+// ServeContent writes static bytes with MIME type, ETag/If-None-Match (304),
+// and single byte-range (206 Partial Content) support.
+func ServeContent(w ResponseWriter, r *Request, name string, data string) {
+    if (r.Method != MethodGet && r.Method != MethodHead) {
+        w.Header().Set("Allow", "GET, HEAD");
+        Error(w, "405 method not allowed", StatusMethodNotAllowed);
+        return;
+    }
+    ct := w.Header().Get("Content-Type");
+    if (ct == "") {
+        ct = mimeTypeByExtension(name);
+        if (ct == "") ct = DetectContentType(data);
+        w.Header().Set("Content-Type", ct);
+    }
+    etag := "\"" + fnv1aHex(data) + "\"";
+    w.Header().Set("ETag", etag);
+    w.Header().Set("Accept-Ranges", "bytes");
+    for (_, inm := range r.Header.Values("If-None-Match")) {
+        if (weakETagMatches(inm, etag)) {
+            w.WriteHeader(StatusNotModified);
+            return;
+        }
+    }
+    rangeHdr := r.Header.Get("Range");
+    if (r.Method == MethodGet && rangeHdr != "") {
+        rng := parseSingleByteRange(rangeHdr, len(data));
+        if (!rng.hasValue()) {
+            w.Header().Set("Content-Range", "bytes */" + io.Sprint(len(data)));
+            Error(w, "416 range not satisfiable", 416);
+            return;
+        }
+        br := rng.unwrap();
+        slice := data[br.start:br.end + 1];
+        w.Header().Set("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)));
+        w.Header().Set("Content-Length", io.Sprint(len(slice)));
+        w.WriteHeader(StatusPartialContent);
+        w.Write(slice);
+        return;
+    }
+    w.Header().Set("Content-Length", io.Sprint(len(data)));
+    w.WriteHeader(StatusOK);
+    if (r.Method != MethodHead) w.Write(data);
+}

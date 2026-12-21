@@ -3,7 +3,7 @@ package strings;
 // Builder accumulates bytes efficiently. Strings are immutable, so repeated
 // concatenation copies; append to a Builder and convert once with String().
 // The zero value is an empty builder ready to use.
-struct Builder { bytes []i8; }
+struct Builder { @private bytes []i8; }
 
 // WriteString appends text.
 func (b *Builder) WriteString(text string) { b.bytes.append(text...); }

@@ -1,0 +1,385 @@
+package http;
+import "io";
+import "time";
+
+func nowUnixSeconds() int { return time.Now() / time.Second; }
+
+// SameSite controls cross-site cookie delivery.
+enum SameSite {
+    Default,
+    Lax,
+    Strict,
+    None
+}
+
+// Cookie represents an HTTP cookie as sent in a Set-Cookie response header
+// or a Cookie request header.
+struct Cookie {
+    Name string;
+    Value string;
+    Path string;
+    Domain string;
+    Expires string;
+    MaxAge int;
+    Secure bool;
+    HttpOnly bool;
+    SameSite SameSite;
+}
+
+// String formats c for use in a Set-Cookie response header.
+func (c Cookie) String() string {
+    if (c.Name == "") return "";
+    out := c.Name + "=" + c.Value;
+    if (c.Path != "") out += "; Path=" + c.Path;
+    if (c.Domain != "") out += "; Domain=" + c.Domain;
+    if (c.Expires != "") out += "; Expires=" + c.Expires;
+    if (c.MaxAge > 0) out += "; Max-Age=" + io.Sprint(c.MaxAge);
+    else if (c.MaxAge < 0) out += "; Max-Age=0";
+    if (c.HttpOnly) out += "; HttpOnly";
+    if (c.Secure) out += "; Secure";
+    switch (c.SameSite) {
+        case SameSite.Lax: out += "; SameSite=Lax";
+        case SameSite.Strict: out += "; SameSite=Strict";
+        case SameSite.None: out += "; SameSite=None";
+        default: {}
+    }
+    return out;
+}
+
+// SetCookie adds a Set-Cookie header to the provided ResponseWriter.
+func SetCookie(w ResponseWriter, cookie Cookie) {
+    val := cookie.String();
+    if (val != "") w.Header().Add("Set-Cookie", val);
+}
+
+// ParseCookies parses a Cookie request header into individual cookies.
+func ParseCookies(header string) []Cookie {
+    out := []Cookie{};
+    if (header == "") return out;
+    pos := 0;
+    for (pos <= len(header)) {
+        semi := index(header[pos:], ";");
+        part := trim(semi >= 0 ? header[pos:pos + semi] : header[pos:]);
+        if (part != "") {
+            eq := index(part, "=");
+            if (eq > 0) {
+                name := trim(part[:eq]);
+                val := trim(part[eq + 1:]);
+                if (len(val) >= 2 && val[0] == '"' && val[len(val) - 1] == '"') {
+                    val = val[1:len(val) - 1];
+                }
+                if (token(name)) {
+                    c: Cookie;
+                    c.Name = name;
+                    c.Value = val;
+                    out.append(c);
+                }
+            }
+        }
+        if (semi < 0) break;
+        pos += semi + 1;
+    }
+    return out;
+}
+
+// ParseSetCookie parses a single Set-Cookie response header value.
+func ParseSetCookie(header string) Result<Cookie> {
+    if (trim(header) == "") return Result<Cookie>.error("http: empty Set-Cookie header");
+    semi := index(header, ";");
+    first := trim(semi >= 0 ? header[:semi] : header);
+    eq := index(first, "=");
+    if (eq <= 0) return Result<Cookie>.error("http: invalid Set-Cookie header");
+    name := trim(first[:eq]);
+    if (!token(name)) return Result<Cookie>.error("http: invalid cookie name");
+    val := trim(first[eq + 1:]);
+    if (len(val) >= 2 && val[0] == '"' && val[len(val) - 1] == '"') {
+        val = val[1:len(val) - 1];
+    }
+    c: Cookie;
+    c.Name = name;
+    c.Value = val;
+    if (semi < 0) return Result<Cookie>.value(c);
+    pos := semi + 1;
+    for (pos <= len(header)) {
+        next := index(header[pos:], ";");
+        attr := trim(next >= 0 ? header[pos:pos + next] : header[pos:]);
+        if (attr != "") {
+            aeq := index(attr, "=");
+            akey := lower(trim(aeq >= 0 ? attr[:aeq] : attr));
+            aval := aeq >= 0 ? trim(attr[aeq + 1:]) : "";
+            switch (akey) {
+                case "path": c.Path = aval;
+                case "domain": {
+                    d := lower(aval);
+                    if (len(d) > 0 && d[0] == '.') d = d[1:];
+                    c.Domain = d;
+                }
+                case "expires": c.Expires = aval;
+                case "max-age": {
+                    parsed := io.ParseInt(aval);
+                    if (!parsed.hasError()) {
+                        n := parsed.unwrap();
+                        c.MaxAge = n <= 0 ? -1 : n;
+                    }
+                }
+                case "secure": c.Secure = true;
+                case "httponly": c.HttpOnly = true;
+                case "samesite": {
+                    lv := lower(aval);
+                    if (lv == "lax") c.SameSite = SameSite.Lax;
+                    else if (lv == "strict") c.SameSite = SameSite.Strict;
+                    else if (lv == "none") c.SameSite = SameSite.None;
+                }
+                default: {}
+            }
+        }
+        if (next < 0) break;
+        pos += next + 1;
+    }
+    return Result<Cookie>.value(c);
+}
+
+// CookieJar manages storage and retrieval of cookies for HTTP clients.
+interface CookieJar {
+    func SetCookies(url string, cookies []Cookie);
+    func Cookies(url string) []Cookie;
+}
+
+struct jarEntry {
+    host string;
+    domainMatch bool;
+    path string;
+    expiresAt int; // Unix seconds; 0 means session cookie
+    cookie Cookie;
+}
+
+// MemoryCookieJar is a thread-safe in-memory CookieJar implementation.
+struct MemoryCookieJar {
+    @private lock muxLock;
+    @private entries []jarEntry;
+}
+
+// NewCookieJar allocates and returns a new in-memory CookieJar.
+func NewCookieJar() *MemoryCookieJar { return new(MemoryCookieJar); }
+
+func defaultCookiePath(urlPath string) string {
+    q := index(urlPath, "?");
+    p := q >= 0 ? urlPath[:q] : urlPath;
+    if (len(p) == 0 || p[0] != '/') return "/";
+    lastSlash := 0;
+    for (i := 0; i < len(p); i++) { if (p[i] == '/') lastSlash = i; }
+    if (lastSlash == 0) return "/";
+    return p[:lastSlash];
+}
+
+func isIPv4Literal(host string) bool {
+    parts := 0; pos := 0;
+    for (parts < 4) {
+        dot := index(host[pos:], ".");
+        seg := dot >= 0 ? host[pos:pos + dot] : host[pos:];
+        if ((parts < 3 && dot < 0) || (parts == 3 && dot >= 0)) return false;
+        n := decimal(seg);
+        if (n.hasError()) return false;
+        v := n.unwrap();
+        if (v < 0 || v > 255) return false;
+        parts++;
+        if (dot >= 0) pos += dot + 1;
+    }
+    return true;
+}
+
+func isIPLiteral(host string) bool {
+    return isIPv4Literal(host) || isValidIPv6(host);
+}
+
+func isPublicSuffix(domain string) bool {
+    // Reject single-label domains (e.g. "com", "org", "localhost") as Domain attributes.
+    dot := index(domain, ".");
+    if (dot < 0) return true;
+    // Reject common multi-label public suffixes.
+    if (index(domain[dot + 1:], ".") < 0) {
+        switch (domain) {
+            case "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+                 "co.jp", "ne.jp", "or.jp", "go.jp", "com.br", "com.cn", "co.in",
+                 "co.nz", "co.za", "com.mx", "com.tr", "com.tw", "com.hk", "com.sg",
+                 "github.io", "pages.dev", "herokuapp.com", "appspot.com":
+                return true;
+            default: {}
+        }
+    }
+    return false;
+}
+
+func domainMatches(reqHost string, cookieDomain string, domainMatch bool) bool {
+    rh := lower(reqHost);
+    cd := lower(cookieDomain);
+    if (rh == cd) return true;
+    if (!domainMatch || isIPLiteral(rh)) return false;
+    if (len(rh) <= len(cd)) return false;
+    suffix := "." + cd;
+    return len(rh) > len(suffix) && rh[len(rh) - len(suffix):] == suffix;
+}
+
+func cookiePathMatches(reqPath string, cookiePath string) bool {
+    q := index(reqPath, "?");
+    p := q >= 0 ? reqPath[:q] : reqPath;
+    if (p == "") p = "/";
+    if (cookiePath == "" || cookiePath == "/") return true;
+    if (p == cookiePath) return true;
+    if (len(p) < len(cookiePath)) return false;
+    if (p[:len(cookiePath)] != cookiePath) return false;
+    return cookiePath[len(cookiePath) - 1] == '/' || p[len(cookiePath)] == '/';
+}
+
+func monthNumber(mon string) int {
+    switch (lower(mon)) {
+        case "jan": return 1;
+        case "feb": return 2;
+        case "mar": return 3;
+        case "apr": return 4;
+        case "may": return 5;
+        case "jun": return 6;
+        case "jul": return 7;
+        case "aug": return 8;
+        case "sep": return 9;
+        case "oct": return 10;
+        case "nov": return 11;
+        case "dec": return 12;
+        default: return 0;
+    }
+}
+
+func daysFromCivil(y int, m int, d int) int {
+    yr := m <= 2 ? y - 1 : y;
+    era := yr >= 0 ? yr / 400 : (yr - 399) / 400;
+    yoe := yr - era * 400;
+    doy := (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+// parseHTTPDate parses IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") into Unix seconds.
+func parseHTTPDate(raw string) Optional<int> {
+    s := trim(raw);
+    comma := index(s, ",");
+    if (comma >= 0) s = trim(s[comma + 1:]);
+    // Expect "DD Mon YYYY HH:MM:SS GMT" (or DD-Mon-YYYY)
+    parts := []string{};
+    pos := 0;
+    for (pos < len(s)) {
+        for (pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '-')) pos++;
+        if (pos >= len(s)) break;
+        start := pos;
+        for (pos < len(s) && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '-') pos++;
+        parts.append(s[start:pos]);
+    }
+    if (len(parts) < 4) return .none;
+    dayRes := decimal(parts[0]);
+    mon := monthNumber(parts[1]);
+    yearRes := decimal(parts[2]);
+    if (dayRes.hasError() || mon == 0 || yearRes.hasError()) return .none;
+    day := dayRes.unwrap();
+    year := yearRes.unwrap();
+    if (year < 70) year += 2000;
+    else if (year < 100) year += 1900;
+    if (day < 1 || day > 31 || year < 1601) return .none;
+    tpart := parts[3];
+    c1 := index(tpart, ":");
+    if (c1 <= 0) return .none;
+    c2 := index(tpart[c1 + 1:], ":");
+    if (c2 <= 0) return .none;
+    hRes := decimal(tpart[:c1]);
+    mRes := decimal(tpart[c1 + 1:c1 + 1 + c2]);
+    sRes := decimal(tpart[c1 + 2 + c2:]);
+    if (hRes.hasError() || mRes.hasError() || sRes.hasError()) return .none;
+    hh := hRes.unwrap(); mm := mRes.unwrap(); ss := sRes.unwrap();
+    if (hh > 23 || mm > 59 || ss > 60) return .none;
+    days := daysFromCivil(year, mon, day);
+    return .value(days * 86400 + hh * 3600 + mm * 60 + ss);
+}
+
+// SetCookies stores cookies received from url.
+func (j *MemoryCookieJar) SetCookies(url string, cookies []Cookie) {
+    parsed := parseURL(url);
+    if (parsed.hasError()) return;
+    t := parsed.unwrap();
+    reqHost := lower(t.host);
+    now := nowUnixSeconds();
+    j.lock.lock(); defer j.lock.unlock();
+    for (_, raw := range cookies) {
+        if (raw.Name == "") continue;
+        c := raw;
+        host := reqHost;
+        domainMatch := false;
+        if (c.Domain != "") {
+            d := lower(c.Domain);
+            if (len(d) > 0 && d[0] == '.') d = d[1:];
+            if (isIPLiteral(reqHost)) {
+                if (d != reqHost) continue;
+            } else {
+                if (isPublicSuffix(d) || !domainMatches(reqHost, d, true)) continue;
+                domainMatch = true;
+            }
+            host = d;
+        }
+        p := len(c.Path) > 0 && c.Path[0] == '/' ? c.Path : defaultCookiePath(t.path);
+        // Remove existing cookie with same (host, path, name)
+        i := 0;
+        for (i < len(j.entries)) {
+            e := j.entries[i];
+            if (e.host == host && e.path == p && e.cookie.Name == c.Name) {
+                j.entries.remove(i);
+            } else {
+                i++;
+            }
+        }
+        if (c.MaxAge < 0) continue; // deleted
+        expiresAt := 0;
+        if (c.MaxAge > 0) {
+            expiresAt = now > 0 ? now + c.MaxAge : 0;
+        } else if (c.Expires != "") {
+            if (exp := parseHTTPDate(c.Expires).value()) {
+                if (now > 0 && exp <= now) continue; // already expired
+                expiresAt = exp;
+            }
+        }
+        j.entries.append(jarEntry{host: host, domainMatch: domainMatch, path: p, expiresAt: expiresAt, cookie: c});
+    }
+}
+
+// Cookies returns the non-expired cookies matching url, ordered by descending path specificity.
+func (j *MemoryCookieJar) Cookies(url string) []Cookie {
+    parsed := parseURL(url);
+    if (parsed.hasError()) return []Cookie{};
+    t := parsed.unwrap();
+    isHTTPS := t.scheme == "https";
+    now := nowUnixSeconds();
+    matched := []jarEntry{};
+    j.lock.lock(); defer j.lock.unlock();
+    i := 0;
+    for (i < len(j.entries)) {
+        e := j.entries[i];
+        if (e.expiresAt > 0 && now > 0 && now >= e.expiresAt) {
+            j.entries.remove(i);
+            continue;
+        }
+        i++;
+        if (e.cookie.Secure && !isHTTPS) continue;
+        if (!domainMatches(t.host, e.host, e.domainMatch)) continue;
+        if (!cookiePathMatches(t.path, e.path)) continue;
+        matched.append(e);
+    }
+    // Stable insertion sort by descending path length (RFC 6265 §5.4).
+    for (a := 1; a < len(matched); a++) {
+        cur := matched[a];
+        b := a - 1;
+        for (b >= 0 && len(matched[b].path) < len(cur.path)) {
+            matched[b + 1] = matched[b];
+            b--;
+        }
+        matched[b + 1] = cur;
+    }
+    out := []Cookie{};
+    for (_, e := range matched) out.append(e.cookie);
+    return out;
+}

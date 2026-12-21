@@ -8,10 +8,10 @@ interface Writer { Write(text string) Result<int>; }
 interface Reader { Readchunk(count int) Result<[]i8>; }
 
 // EndOfInput is the error Decode returns when only whitespace remains.
-EndOfInput: string = "json: end of input";
+EndOfInput: const string = "json: end of input";
 
 // Encoder writes a stream of JSON documents, one per line.
-struct Encoder { out Writer; prefix string; indent string; }
+struct Encoder { @private out Writer; @private prefix string; @private indent string; }
 
 // NewEncoder returns an Encoder that writes compact documents to out.
 func NewEncoder(out Writer) Encoder { e: Encoder; e.out = out; return e; }
@@ -22,19 +22,17 @@ func (e *Encoder) SetIndent(prefix string, indent string) { e.prefix = prefix; e
 
 // Encode marshals value and writes it followed by a newline.
 func (e *Encoder) Encode(value any) Result<bool> {
-    encoded := e.prefix == "" && e.indent == "" ? Marshal(value) : MarshalIndent(value, e.prefix, e.indent);
-    if (encoded.hasError()) return Result<bool>.error(encoded.error());
-    text := encoded.unwrap() + "\n";
-    written := e.out.Write(text);
-    if (written.hasError()) return Result<bool>.error(written.error());
-    if (written.unwrap() != len(text)) return Result<bool>.error("json: short write");
-    return Result<bool>.value(true);
+    encoded := try (e.prefix == "" && e.indent == "" ? Marshal(value) : MarshalIndent(value, e.prefix, e.indent));
+    text := encoded + "\n";
+    written := try e.out.Write(text);
+    if (written != len(text)) return .error("json: short write");
+    return .value(true);
 }
 
 // Decoder reads a stream of JSON documents separated by optional whitespace,
 // such as newline-delimited JSON. It reads its source in chunks and buffers
 // only the document being decoded.
-struct Decoder { in Reader; buffer []i8; pos int; eof bool; failure string; reported bool; }
+struct Decoder { @private in Reader; @private buffer []i8; @private pos int; @private eof bool; @private failure string; @private reported bool; }
 
 // NewDecoder returns a Decoder that reads documents from in.
 func NewDecoder(in Reader) Decoder { d: Decoder; d.in = in; return d; }

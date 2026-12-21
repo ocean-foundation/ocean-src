@@ -29,11 +29,11 @@ extern buffer<i8> ocean_process_lookpath(buffer<const i8> name);
 // started Process's Wait may take; on expiry the process is killed. Process
 // is set once the command starts in the background (Start, or Run with a
 // Timeout or Cancel); it shares state with the Process that Start returns.
-struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; Timeout int; Cancel *Cancellation; Process Optional<Process>; used bool; input string; hasInput bool; }
+struct Cmd { Path string; Args []string; Dir string; Env []string; ExitCode int; Timeout int; Cancel *Cancellation; Process Optional<Process>; @private used bool; @private input string; @private hasInput bool; }
 
 // Cancellation stops commands that use it from another thread. Keep it at a
 // stable address and never copy it after first use. Cancellation is permanent.
-struct Cancellation { mutex sync.Mutex; canceled bool; }
+struct Cancellation { @private mutex sync.Mutex; @private canceled bool; }
 // Cancel requests cancellation, which Run, Wait, and WaitTimeout observe. It is
 // safe to call from any thread.
 func (c *Cancellation) Cancel() { c.mutex.Lock(); c.canceled = true; c.mutex.Unlock(); }
@@ -65,7 +65,7 @@ func copyCString(raw buffer<const i8>) string {
 // the exit status, or -1 if the process was ended by a signal, whose number is
 // then in Signal (POSIX only). Copies share the native process and its result;
 // each copy's ExitCode and Signal are populated by its own Wait or Poll.
-struct Process { Pid int; ExitCode int; Signal int; state Optional<*processState>; }
+struct Process { Pid int; ExitCode int; Signal int; @private state Optional<*processState>; }
 
 struct processState {
     mutex sync.Mutex;

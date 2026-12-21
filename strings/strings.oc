@@ -222,6 +222,18 @@ func Cut(text string, sep string) (string, string, bool) {
     return text[:at], text[at + len(sep):], true;
 }
 
+// CutPrefix removes a leading prefix from text if present.
+func CutPrefix(text string, prefix string) Optional<string> {
+    if (!HasPrefix(text, prefix)) return .none;
+    return .value(text[len(prefix):]);
+}
+
+// CutSuffix removes a trailing suffix from text if present.
+func CutSuffix(text string, suffix string) Optional<string> {
+    if (!HasSuffix(text, suffix)) return .none;
+    return .value(text[:len(text) - len(suffix)]);
+}
+
 // Join concatenates parts with sep between neighbors.
 func Join(parts []string, sep string) string {
     builder: Builder;

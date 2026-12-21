@@ -11,7 +11,7 @@ func Read(file os.File, count int) Cmd {
     if (count <= 0) panic "tui.Read requires a positive byte count";
     return func() Msg {
         read := file.Readchunk(count);
-        if (read == Result<[]i8>.error) return ErrorMsg{read.(Result<[]i8>.error)};
+        if (read.hasError()) return ErrorMsg{read.error()};
         bytes := read.unwrap();
         return ReadMsg{bytes, len(bytes) == 0};
     };
@@ -22,7 +22,7 @@ func Read(file os.File, count int) Cmd {
 func Write(file os.File, text string) Cmd {
     return func() Msg {
         written := file.Write(text);
-        if (written == Result<int>.error) return ErrorMsg{written.(Result<int>.error)};
+        if (written.hasError()) return ErrorMsg{written.error()};
         return WriteMsg{written.unwrap()};
     };
 }

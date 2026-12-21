@@ -186,8 +186,8 @@ Assigning `null` selects `none`, which compares equal to `null`.
 
 `hasValue() bool` returns true for `value` and false for `none`.
 `unwrap() T` returns the present payload and panics on `none`, attributed to
-the caller. Payloads follow ordinary value-copy and ownership rules. Extraction
-(`optional.(Optional.value)`), matching (`Optional.value(v)` /
+the caller. Payloads follow ordinary value-copy and ownership rules. Conditional
+unpacking (`if (v := optional.value())`), matching (`Optional.value(v)` /
 `Optional.none`), and enum comparisons also work. The lowercase variants and
 methods are public built-ins regardless of package capitalization rules.
 A user declaration can shadow `Optional`.
