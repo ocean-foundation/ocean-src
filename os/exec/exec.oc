@@ -329,6 +329,10 @@ func (s *processState) didWaitFail() bool {
     s.mutex.Lock(); defer s.mutex.Unlock(); return s.waitFailed;
 }
 
+func (s *processState) isFinished() bool {
+    s.mutex.Lock(); defer s.mutex.Unlock(); return s.finished;
+}
+
 // deadlineFor returns the monotonic deadline timeout nanoseconds from now,
 // or 0 when timeout is not positive.
 func deadlineFor(timeout int) int {
@@ -802,8 +806,9 @@ func (c *Cmd) RunCaptured() Result<OutputResult> {
     waited := proc.Wait();
     c.ExitCode = proc.ExitCode;
     if (drainErr != "") return Result<OutputResult>.error(drainErr);
-    if (waited.hasError() && proc.state.unwrap().interruptedReason() != "") return Result<OutputResult>.error(waited.error());
-    if (waited.hasError() && proc.state.unwrap().didWaitFail()) return Result<OutputResult>.error(waited.error());
+    if (waited.hasError() && (proc.state.unwrap().interruptedReason() != "" || proc.state.unwrap().didWaitFail() || !proc.state.unwrap().isFinished())) {
+        return Result<OutputResult>.error(waited.error());
+    }
     return Result<OutputResult>.value(OutputResult{outText, errText, proc.ExitCode, proc.Signal});
 }
 
@@ -831,6 +836,14 @@ func (pp *PipelineProcess) Wait() Result<int> {
             collected := pp.Processes[i].collect();
             if (collected.hasError() || collected.unwrap()) {
                 done[i] = true;
+                reason := pp.Processes[i].state.unwrap().interruptedReason();
+                if (reason != "") {
+                    if (interruptedStage < 0) {
+                        interruptedStage = i;
+                        interruptedMsg = reason;
+                    }
+                    _ = pp.Kill();
+                }
                 continue;
             }
             d := pp.Processes[i].state.unwrap().deadline;
@@ -978,6 +991,19 @@ func Pipeline(commands ...*Cmd) Result<string> {
             }
         }
         if (drainErr != "") {
+            _ = pp.Kill();
+            break;
+        }
+        // Keep the final capture bounded even if the last stage exited while
+        // a descendant still holds its stdout write end open.
+        lastState := pp.Processes[len(pp.Processes) - 1].state.unwrap();
+        if (lastState.cancel != zero(*Cancellation) && lastState.cancel.Canceled()) {
+            drainErr = "exec: pipeline command " + decimal(len(pp.Processes)) + ": exec: command canceled";
+            _ = pp.Kill();
+            break;
+        }
+        if (lastState.deadline > 0 && time.Monotonic() >= lastState.deadline) {
+            drainErr = "exec: pipeline command " + decimal(len(pp.Processes)) + ": exec: command timed out";
             _ = pp.Kill();
             break;
         }

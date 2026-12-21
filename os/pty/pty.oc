@@ -69,8 +69,12 @@ struct ptyState {
 }
 
 // PTY is a child process attached to a pseudo-terminal (POSIX PTY on Linux/macOS,
-// ConPTY on Windows). It satisfies io.Reader (Readchunk) and io.Writer (Write),
-// and exposes Reader()/Writer() os.File handles for io.NewScanner or os.PollFiles.
+// ConPTY on Windows). It satisfies io.Reader (Readchunk, mapping Linux EIO on
+// slave close to EOF) and io.Writer (Write), and exposes Reader()/Writer()
+// os.File handles for os.PollFiles or raw descriptor access. Note: on Linux,
+// reading directly from Reader() (including via io.NewScanner) reports EIO as
+// "stream read failed" when the child closes the slave PTY; prefer PTY.Readchunk
+// (or io.ReadAll/io.Copy on *PTY) for clean EOF handling.
 struct PTY {
     Pid int;
     ExitCode int;
@@ -177,7 +181,9 @@ func StartCommand(name string, rows int, cols int, args ...string) Result<PTY> {
     return Start(&cmd, rows, cols);
 }
 
-// Reader returns the readable os.File for the PTY output.
+// Reader returns the underlying readable os.File for the PTY output (for example
+// to pass to os.PollFiles). On Linux, direct reads on this os.File report EIO as
+// an error rather than EOF when the child exits; use PTY.Readchunk for EOF mapping.
 func (p *PTY) Reader() os.File { return p.reader; }
 
 // Writer returns the writable os.File for sending input to the PTY.
