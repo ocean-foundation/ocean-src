@@ -152,6 +152,84 @@ func TestSpecializedEdgeCases(t *testing.T) {
         if (eq[i] != 7) t.Fatalf("Ints all-equal mismatch at {}", i);
     }
 
+    // Large all-equal (> 128 to exercise Tukey's ninther + partitionEqualInts).
+    eqBig := [300]int;
+    for (i := 0; i < 300; i++) eqBig[i] = 42;
+    sort.Ints(&eqBig);
+    for (i := 0; i < 300; i++) {
+        if (eqBig[i] != 42) t.Fatalf("Ints all-equal big mismatch at {}", i);
+    }
+
+    // High-duplicate 2-valued and 3-valued slices (n = 512).
+    for (mods := 2; mods <= 3; mods++) {
+        dups := [512]int;
+        s2 := 17;
+        for (i := 0; i < 512; i++) {
+            s2 = (s2 * 1103515245 + 12345) % 2147483648;
+            dups[i] = s2 % mods;
+        }
+        expD := dups[:];
+        sort.Slice<int>(&expD, func(a int, b int) bool { return a < b; });
+        sort.Ints(&dups);
+        for (i := 0; i < 512; i++) {
+            if (dups[i] != expD[i]) t.Fatalf("Ints dups({}) mismatch at {}", mods, i);
+        }
+    }
+
+    // Already sorted, organ-pipe, and sawtooth patterns (> 128).
+    sortedBig := [300]int;
+    organ := [300]int;
+    saw := [300]int;
+    for (i := 0; i < 300; i++) {
+        sortedBig[i] = i;
+        organ[i] = i < 150 ? i : 299 - i;
+        saw[i] = i % 37;
+    }
+    for (_, arr := range [][]int{sortedBig, organ, saw}) {
+        expA := arr[:];
+        sort.Slice<int>(&expA, func(a int, b int) bool { return a < b; });
+        gotA := arr[:];
+        sort.Ints(&gotA);
+        for (i := 0; i < len(gotA); i++) {
+            if (gotA[i] != expA[i]) t.Fatalf("Ints pattern mismatch at {}", i);
+        }
+    }
+
+    // Boundary lengths around block threshold 128 and 256.
+    for (_, sz := range []int{127, 128, 129, 130, 255, 256, 257}) {
+        b := [sz]int;
+        sb := 99 + sz;
+        for (i := 0; i < sz; i++) {
+            sb = (sb * 1103515245 + 12345) % 2147483648;
+            b[i] = sb;
+        }
+        expB := b[:];
+        sort.Slice<int>(&expB, func(a int, b int) bool { return a < b; });
+        sort.Ints(&b);
+        for (i := 0; i < sz; i++) {
+            if (b[i] != expB[i]) t.Fatalf("Ints boundary size {} mismatch at {}", sz, i);
+        }
+    }
+
+    // int64 min/max extremes (n = 200).
+    minI64 := -9223372036854775807 - 1;
+    maxI64 := 9223372036854775807;
+    extremes := [200]int;
+    for (i := 0; i < 200; i++) {
+        r := i % 5;
+        if (r == 0) extremes[i] = maxI64;
+        else if (r == 1) extremes[i] = minI64;
+        else if (r == 2) extremes[i] = 0;
+        else if (r == 3) extremes[i] = -1;
+        else extremes[i] = 1;
+    }
+    expE := extremes[:];
+    sort.Slice<int>(&expE, func(a int, b int) bool { return a < b; });
+    sort.Ints(&extremes);
+    for (i := 0; i < 200; i++) {
+        if (extremes[i] != expE[i]) t.Fatalf("Ints extremes mismatch at {}", i);
+    }
+
     zero := 0.0;
     nan := zero / zero;
     posInf := 1.0 / zero;
