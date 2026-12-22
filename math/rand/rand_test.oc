@@ -278,6 +278,7 @@ func TestZipf(t *testing.T) {
     if (rand.NewZipf(r, 2.0, math.Inf(1), 100).hasValue()) t.Error("Zipf Inf v should be none");
     if (rand.NewZipf(r, 1e300, 2.0, 10).hasValue()) t.Error("Zipf extreme finite s should be none");
     if (rand.NewZipf(r, 2.0, 1e20, 10).hasValue()) t.Error("Zipf collapsed rounding interval should be none");
+    if (rand.NewZipf(r, 2.0, 1e16, 10).hasValue()) t.Error("Zipf large v=1e16 losing inversion precision should be none");
 
     // Near-1 s with Float() == 0 must not return > imax.
     zeroFirst := new(zeroFirstSource);

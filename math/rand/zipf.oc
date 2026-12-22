@@ -44,10 +44,24 @@ func NewZipf(r *Rand, s float, v float, imax uint) Optional<*Zipf> {
     if (imax == 0) {
         return Optional<*Zipf>.value(z);
     }
+    if (v + 0.5 == v) {
+        return Optional<*Zipf>.none;
+    }
+    h05 := z.h(0.5);
+    h15 := z.h(1.5);
     z.hxm = z.h(z.imax + 0.5);
-    z.hx0minusHxm = z.h(0.5) - math.Exp(math.Log(v) * (-s)) - z.hxm;
-    z.s = 1.0 - z.hinv(z.h(1.5) - math.Exp(-s * math.Log(v + 1.0)));
-    if (!math.IsFinite(z.hxm) || !math.IsFinite(z.hx0minusHxm) || !math.IsFinite(z.s) || z.hx0minusHxm >= 0.0) {
+    z.hx0minusHxm = h05 - math.Exp(math.Log(v) * (-s)) - z.hxm;
+    z.s = 1.0 - z.hinv(h15 - math.Exp(-s * math.Log(v + 1.0)));
+    if (!math.IsFinite(h05) || !math.IsFinite(h15) ||
+        !math.IsFinite(z.hxm) || !math.IsFinite(z.hx0minusHxm) || !math.IsFinite(z.s) ||
+        z.hxm <= h05 || h15 <= h05 || z.hx0minusHxm >= 0.0 ||
+        z.s <= 0.0 || z.s >= 1.0) {
+        return Optional<*Zipf>.none;
+    }
+    // Verify that the k=0 inversion endpoint stays within [-0.5, 0.5) under
+    // binary64 rounding so Uint() is guaranteed to reach accepted candidates.
+    x0 := z.hinv(z.hxm + z.hx0minusHxm);
+    if (!math.IsFinite(x0) || x0 < -0.5 || x0 >= 0.5) {
         return Optional<*Zipf>.none;
     }
     return Optional<*Zipf>.value(z);
