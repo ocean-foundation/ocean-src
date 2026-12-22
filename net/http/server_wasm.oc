@@ -1,10 +1,16 @@
 @target(wasm)
 package http;
 
-// WebAssembly is single-threaded; ServeMux lock is a no-op.
+// WebAssembly is single-threaded; locks are no-ops.
 struct muxLock {}
 func (l *muxLock) lock() {}
 func (l *muxLock) unlock() {}
+
+struct stripedRWLock {}
+func (l *stripedRWLock) rlock() int { return 0; }
+func (l *stripedRWLock) runlock(stripe int) {}
+func (l *stripedRWLock) wlock() {}
+func (l *stripedRWLock) wunlock() {}
 
 struct serverState {}
 
