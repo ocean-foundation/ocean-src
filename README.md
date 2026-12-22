@@ -326,8 +326,9 @@ logarithms, roots, rounding, and IEEE helpers without C extern functions.
 `math.Pow(x float, y float) float` accepts fractional exponents. Native assembly
 accelerates fractional powers on x86-64 and square roots on supported native
 architectures; portable Ocean routines cover the remaining paths. It also
-converts the other float types to and from their bits, and
-[`math/cmplx`](math/cmplx/README.md) provides complex128 functions.
+converts the other float types to and from their bits,
+[`math/cmplx`](math/cmplx/README.md) provides complex128 functions, and
+[`math/rand`](math/rand/README.md) provides pseudo-random number generation.
 
 ## HTTP, JSON, and processes
 
