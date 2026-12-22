@@ -5,10 +5,29 @@ import "sync";
 import "threads";
 import "time";
 
-// Native ServeMux lock backed by sync.Mutex.
+// Native mutex wrapper used by CookieJar.
 struct muxLock { m sync.Mutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
+
+// Cache-line-padded striped reader-writer lock backed by sync.Mutex.
+// Readers lock a single thread-indexed stripe (eliminating cross-core contention
+// on read-mostly paths); writers acquire all stripes in ascending order.
+@align(64) struct paddedMutex { m sync.Mutex; }
+rwLockStripes: const int = 64;
+struct stripedRWLock { stripes [64]paddedMutex; }
+func (l *stripedRWLock) rlock() int {
+    stripe := threads.CurrentID() & (rwLockStripes - 1);
+    l.stripes[stripe].m.Lock();
+    return stripe;
+}
+func (l *stripedRWLock) runlock(stripe int) { l.stripes[stripe].m.Unlock(); }
+func (l *stripedRWLock) wlock() {
+    for (i := 0; i < rwLockStripes; i++) l.stripes[i].m.Lock();
+}
+func (l *stripedRWLock) wunlock() {
+    for (i := rwLockStripes - 1; i >= 0; i--) l.stripes[i].m.Unlock();
+}
 
 @target(linux, macos) {
     struct pollFd { fd i32; events i16; revents i16; }
@@ -370,7 +389,7 @@ func sockSetNoDelay(fd i64) {
 
 func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
     for (;;) {
-        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
+        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
         @target(linux, macos) {
             n := extern.recv(fd -> i32, buf, size -> uint, 0);
             if (n >= 0) return n;
@@ -381,6 +400,7 @@ func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState
             if (n >= 0) return n -> int;
             if (!isRetryableSockError(lastSockError())) return -1;
         }
+        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
         if (deadline > 0 && time.Monotonic() >= deadline) return -2;
         waitMs := pollWaitMs(deadline, 20);
         ready := sockPoll(fd, true, false, waitMs);
@@ -395,20 +415,21 @@ func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
     sent := 0;
     total := len(data);
     for (sent < total) {
-        if (state.isClosed()) return false;
+        if (deadline > 0 && time.Monotonic() >= deadline) return false;
         chunk := total - sent;
         if (chunk > 65536) chunk = 65536;
         ptr := (&data[sent]) -> (buffer<const i8>);
         @target(linux, macos) {
             n := extern.send(fd -> i32, ptr, chunk -> uint, sendFlags);
             if (n > 0) { sent += n; continue; }
-            if (n < 0 && !isRetryableSockError(lastSockError())) return false;
+            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
         }
         @target(windows) {
             n := ws2.send(fd -> u64, ptr, chunk -> i32, 0);
             if (n > 0) { sent += n -> int; continue; }
-            if (n < 0 && !isRetryableSockError(lastSockError())) return false;
+            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
         }
+        if (state.isClosed()) return false;
         if (deadline > 0 && time.Monotonic() >= deadline) return false;
         waitMs := pollWaitMs(deadline, 20);
         ready := sockPoll(fd, false, true, waitMs);
@@ -422,6 +443,7 @@ func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
 
 struct serverState {
     mutex sync.Mutex;
+    flagLock stripedRWLock;
     fd i64;
     isIPv6 bool;
     boundAddr string;
@@ -436,11 +458,30 @@ struct serverState {
 serverStateInitMutex: sync.Mutex;
 
 func (st *serverState) isClosed() bool {
-    return st.closed;
+    stripe := st.flagLock.rlock();
+    v := st.closed;
+    st.flagLock.runlock(stripe);
+    return v;
 }
 
 func (st *serverState) isShuttingDown() bool {
-    return st.shuttingDown || st.closed;
+    stripe := st.flagLock.rlock();
+    v := st.shuttingDown || st.closed;
+    st.flagLock.runlock(stripe);
+    return v;
+}
+
+func (st *serverState) setClosedLocked() {
+    st.flagLock.wlock();
+    st.closed = true;
+    st.shuttingDown = true;
+    st.flagLock.wunlock();
+}
+
+func (st *serverState) setShuttingDownLocked() {
+    st.flagLock.wlock();
+    st.shuttingDown = true;
+    st.flagLock.wunlock();
 }
 
 func (st *serverState) addConn(delta int) {
@@ -549,7 +590,7 @@ func serverListen(s *Server) Result<string> {
                 return Result<string>.error("http: bind failed");
             }
         }
-        if (ws2.listen(raw, 128) != 0) {
+        if (ws2.listen(raw, 4096) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
@@ -995,8 +1036,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
 func serverClose(s *Server) Result<bool> {
     st := ensureServerState(s);
     st.mutex.Lock();
-    st.closed = true;
-    st.shuttingDown = true;
+    st.setClosedLocked();
     lfd: i64 = -1;
     if (!st.serving && st.fd >= 0) {
         lfd = st.fd;
@@ -1019,7 +1059,7 @@ func serverClose(s *Server) Result<bool> {
 func serverShutdown(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
     st.mutex.Lock();
-    st.shuttingDown = true;
+    st.setShuttingDownLocked();
     lfd: i64 = -1;
     if (!st.serving && st.fd >= 0) {
         lfd = st.fd;
@@ -1037,14 +1077,14 @@ func serverShutdown(s *Server, timeout int) Result<bool> {
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
             st.mutex.Lock();
-            st.closed = true;
+            st.setClosedLocked();
             st.mutex.Unlock();
             return Result<bool>.error("http: shutdown timeout exceeded");
         }
         time.Sleep(5 * time.Millisecond);
     }
     st.mutex.Lock();
-    st.closed = true;
+    st.setClosedLocked();
     st.mutex.Unlock();
     return Result<bool>.value(true);
 }

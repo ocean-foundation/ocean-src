@@ -160,21 +160,16 @@ struct muxEntry {
     handler Handler;
 }
 
-struct muxSnapshot {
-    entries []muxEntry;
-    exactMethod map[string]int;
-    exactAny map[string]int;
-    hasHostRules bool;
-}
-
 // ServeMux is an HTTP request multiplexer that matches incoming request URLs
 // against registered patterns using longest-prefix routing, optional HTTP
 // method prefixes ("GET /items"), optional host prefixes ("example.com/"),
 // and named path parameters ("/users/{id}", "/files/{path...}").
 struct ServeMux {
-    @private lock muxLock;
+    @private lock stripedRWLock;
     @private entries []muxEntry;
-    @private snap *muxSnapshot;
+    @private exactMethod map[string]int;
+    @private exactAny map[string]int;
+    @private hasHostRules bool;
 }
 
 // NewServeMux allocates and returns a new ServeMux.
@@ -199,23 +194,21 @@ func splitPattern(pattern string) (string, string, string) {
     return method, host, path;
 }
 
-func buildMuxSnapshot(entries []muxEntry) *muxSnapshot {
-    s := new(muxSnapshot);
-    s.entries = entries;
-    s.exactMethod = make(map[string]int);
-    s.exactAny = make(map[string]int);
-    for (i := 0; i < len(entries); i++) {
-        e := entries[i];
-        if (e.host != "") s.hasHostRules = true;
+func (m *ServeMux) rebuildIndexLocked() {
+    m.exactMethod = make(map[string]int);
+    m.exactAny = make(map[string]int);
+    m.hasHostRules = false;
+    for (i := 0; i < len(m.entries); i++) {
+        e := m.entries[i];
+        if (e.host != "") m.hasHostRules = true;
         if (e.host == "" && !e.hasWildcard && e.exactPath) {
             if (e.method != "") {
-                s.exactMethod[e.method + " " + e.pattern] = i;
+                m.exactMethod[e.method + " " + e.pattern] = i;
             } else {
-                s.exactAny[e.pattern] = i;
+                m.exactAny[e.pattern] = i;
             }
         }
     }
-    return s;
 }
 
 // Handle registers the handler for the given pattern.
@@ -242,7 +235,7 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
         segments: segs,
         handler: handler
     };
-    m.lock.lock(); defer m.lock.unlock();
+    m.lock.wlock(); defer m.lock.wunlock();
     replaced := false;
     for (i := 0; i < len(m.entries); i++) {
         if (m.entries[i].method == method && m.entries[i].host == host && m.entries[i].pattern == path) {
@@ -252,7 +245,7 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
         }
     }
     if (!replaced) m.entries.append(entry);
-    m.snap = buildMuxSnapshot(m.entries);
+    m.rebuildIndexLocked();
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -279,6 +272,7 @@ func splitSegments(p string) []string {
 // matchWildcardSegments matches pre-split pattern segments containing {name} or
 // trailing {name...} against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
 func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, map[string]string) {
+    empty: map[string]string;
     rSegs := splitSegments(path);
     literals := 0;
     // Fast pre-check before allocating params map.
@@ -286,7 +280,7 @@ func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, m
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
             if (len(ps) > 5 && ps[len(ps) - 4:len(ps) - 1] == "...") {
-                if (i != len(pSegs) - 1) return false, 0, 0, false, make(map[string]string);
+                if (i != len(pSegs) - 1) return false, 0, 0, false, empty;
                 params := make(map[string]string);
                 for (k := 0; k < i; k++) {
                     ks := pSegs[k];
@@ -302,13 +296,13 @@ func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, m
                 params[ps[1:len(ps) - 4]] = rest;
                 return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, make(map[string]string);
+            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, empty;
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, make(map[string]string);
+        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, empty;
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, make(map[string]string);
+    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, empty;
     params := make(map[string]string);
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
@@ -388,29 +382,39 @@ func appendUnique(list *[]string, item string) {
 
 func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string) {
     emptyParams: map[string]string;
-    snap := m.snap;
-    if (snap == zero(*muxSnapshot)) {
-        return NotFoundHandler(), "", emptyParams;
-    }
     path := requestPath(r);
     method := r.Method;
+    stripe := m.lock.rlock();
+    if (len(m.entries) == 0) {
+        m.lock.runlock(stripe);
+        return NotFoundHandler(), "", emptyParams;
+    }
 
-    // Lock-free O(1) fast path for exact routes when no host-specific rules exist.
+    // O(1) fast path for exact routes when no host-specific rules exist.
     // Exact path matches always outrank wildcard and subtree prefix patterns.
-    if (!snap.hasHostRules) {
-        idx, ok := snap.exactMethod[method + " " + path];
+    if (!m.hasHostRules) {
+        idx, ok := m.exactMethod[method + " " + path];
         if (ok) {
-            return snap.entries[idx].handler, snap.entries[idx].pattern, emptyParams;
+            h := m.entries[idx].handler;
+            pat := m.entries[idx].pattern;
+            m.lock.runlock(stripe);
+            return h, pat, emptyParams;
         }
         if (method == MethodHead) {
-            idx2, ok2 := snap.exactMethod["GET " + path];
+            idx2, ok2 := m.exactMethod["GET " + path];
             if (ok2) {
-                return snap.entries[idx2].handler, snap.entries[idx2].pattern, emptyParams;
+                h := m.entries[idx2].handler;
+                pat := m.entries[idx2].pattern;
+                m.lock.runlock(stripe);
+                return h, pat, emptyParams;
             }
         }
-        idxAny, okAny := snap.exactAny[path];
+        idxAny, okAny := m.exactAny[path];
         if (okAny) {
-            return snap.entries[idxAny].handler, snap.entries[idxAny].pattern, emptyParams;
+            h := m.entries[idxAny].handler;
+            pat := m.entries[idxAny].pattern;
+            m.lock.runlock(stripe);
+            return h, pat, emptyParams;
         }
     }
 
@@ -424,8 +428,8 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     bestRank := -1;
     bestParams: map[string]string;
     allowed := []string{};
-    for (i := 0; i < len(snap.entries); i++) {
-        e := snap.entries[i];
+    for (i := 0; i < len(m.entries); i++) {
+        e := m.entries[i];
         if (!hostMatches(e.host, reqHost)) continue;
         exactPath := false;
         literals := 0;
@@ -483,8 +487,12 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
         }
     }
     if (bestIdx >= 0) {
-        return snap.entries[bestIdx].handler, snap.entries[bestIdx].pattern, bestParams;
+        h := m.entries[bestIdx].handler;
+        pat := m.entries[bestIdx].pattern;
+        m.lock.runlock(stripe);
+        return h, pat, bestParams;
     }
+    m.lock.runlock(stripe);
     if (len(allowed) > 0) {
         allowHeader := "";
         for (i, a := range allowed) {

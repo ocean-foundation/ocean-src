@@ -762,3 +762,142 @@ func TestURLAndFileServerEdgeCases(t *testing.T) {
             t.Fatalf("search-only root dir failed to serve readable file: {} {}", rwExec.statusCode, rwExec.body -> string);
     }
 }
+
+@test
+func TestIndexFromEdgeCases(t *testing.T) {
+    if (indexFrom("abc", "", -5) != 0) t.Fatal("empty needle with negative start should return 0");
+    if (indexFrom("abc", "", 2) != 2) t.Fatal("empty needle with valid start");
+    if (indexFrom("abc", "", 3) != 3) t.Fatal("empty needle at end of string");
+    if (indexFrom("abc", "", 4) != -1) t.Fatal("empty needle past end should return -1");
+    if (indexFrom("abcabc", "bc", 0) != 1) t.Fatal("first occurrence");
+    if (indexFrom("abcabc", "bc", 2) != 4) t.Fatal("second occurrence from offset");
+    if (indexFrom("abcabc", "bc", 5) != -1) t.Fatal("not found past offset");
+    if (indexFrom("abc", "a", -10) != 0) t.Fatal("negative start clamps to 0");
+}
+
+@test
+func TestServeMuxFastPathAndEdgeCases(t *testing.T) {
+    // Empty ServeMux returns 404
+    empty := NewServeMux();
+    reqEmpty: Request; reqEmpty.Method = MethodGet; reqEmpty.Path = "/anything";
+    rwEmpty: bufferedResponseWriter;
+    empty.ServeHTTP(&rwEmpty, &reqEmpty);
+    if (rwEmpty.statusCode != StatusNotFound) t.Fatal("empty mux should return 404");
+
+    // Exact-path fast path: method-specific, HEAD->GET fallback, explicit HEAD, methodless exactAny
+    mux := NewServeMux();
+    mux.HandleFunc("GET /item", func(w ResponseWriter, r *Request) { w.Write("get-v1"); });
+    mux.HandleFunc("/item", func(w ResponseWriter, r *Request) { w.Write("any-item"); });
+
+    rGet: Request; rGet.Method = MethodGet; rGet.Path = "/item";
+    rwGet: bufferedResponseWriter;
+    mux.ServeHTTP(&rwGet, &rGet);
+    if ((rwGet.body -> string) != "get-v1") t.Fatal("GET /item should beat methodless /item");
+
+    rHead: Request; rHead.Method = MethodHead; rHead.Path = "/item";
+    rwHead: bufferedResponseWriter;
+    mux.ServeHTTP(&rwHead, &rHead);
+    if ((rwHead.body -> string) != "get-v1") t.Fatal("HEAD /item should fall back to GET /item");
+
+    rPost: Request; rPost.Method = MethodPost; rPost.Path = "/item";
+    rwPost: bufferedResponseWriter;
+    mux.ServeHTTP(&rwPost, &rPost);
+    if ((rwPost.body -> string) != "any-item") t.Fatal("POST /item should hit exactAny /item");
+
+    // Dynamic replacement via Handle() updates exactMethod index
+    mux.HandleFunc("GET /item", func(w ResponseWriter, r *Request) { w.Write("get-v2"); });
+    rwGet2: bufferedResponseWriter;
+    mux.ServeHTTP(&rwGet2, &rGet);
+    if ((rwGet2.body -> string) != "get-v2") t.Fatal("replaced GET /item handler not served");
+
+    // Explicit HEAD beats GET fallback
+    mux.HandleFunc("HEAD /item", func(w ResponseWriter, r *Request) { w.Header().Set("X-Head", "yes"); w.WriteHeader(StatusNoContent); });
+    rwHead2: bufferedResponseWriter;
+    mux.ServeHTTP(&rwHead2, &rHead);
+    if (rwHead2.statusCode != StatusNoContent || rwHead2.header.Get("X-Head") != "yes")
+        t.Fatal("explicit HEAD did not beat GET fallback");
+
+    // Adding a host rule disables hostless fast path and honors host precedence
+    mux.HandleFunc("api.example.com/item", func(w ResponseWriter, r *Request) { w.Write("host-item"); });
+    rHost: Request; rHost.Method = MethodGet; rHost.Path = "/item"; rHost.Host = "api.example.com";
+    rwHost: bufferedResponseWriter;
+    mux.ServeHTTP(&rwHost, &rHost);
+    if ((rwHost.body -> string) != "host-item") t.Fatal("host rule did not take precedence after registration");
+
+    rOther: Request; rOther.Method = MethodGet; rOther.Path = "/item"; rOther.Host = "other.example.com";
+    rwOther: bufferedResponseWriter;
+    mux.ServeHTTP(&rwOther, &rOther);
+    if ((rwOther.body -> string) != "get-v2") t.Fatal("non-matching host should fall back to hostless route");
+}
+
+@target(linux, macos) {
+    extern i32 connect(i32 fd, *const void addr, u32 addrlen);
+
+    func rawHTTPExchange(addr string, payload string) string {
+        lt := parseListenAddr(addr).unwrap();
+        sa := lt.sa4;
+        fd := extern.socket(2, 1, 0);
+        if (fd < 0) return "";
+        defer extern.close(fd);
+        if (extern.connect(fd, (&sa) -> (*const void), 16) != 0) return "";
+        bytes := payload -> []i8;
+        sent := 0;
+        for (sent < len(bytes)) {
+            ptr := (&bytes[sent]) -> (buffer<const i8>);
+            n := extern.send(fd, ptr, (len(bytes) - sent) -> uint, sendFlags);
+            if (n <= 0) break;
+            sent += n;
+        }
+        out := []i8{};
+        buf: [4096]i8;
+        for (;;) {
+            n := extern.recv(fd, buf.data, 4096, 0);
+            if (n <= 0) break;
+            for (i := 0; i < n; i++) out.append(buf[i]);
+        }
+        return out -> string;
+    }
+
+    @test
+    func TestSinglePassPipelinedAndChunked(t *testing.T) {
+        mux := NewServeMux();
+        mux.HandleFunc("GET /one", func(w ResponseWriter, r *Request) { w.Write("first"); });
+        mux.HandleFunc("GET /two", func(w ResponseWriter, r *Request) { w.Write("second"); });
+        mux.HandleFunc("POST /echo", func(w ResponseWriter, r *Request) { w.Write(r.Body); });
+
+        srv: Server;
+        srv.Addr = "127.0.0.1:0";
+        srv.Handler = mux;
+        srv.MaxBodyBytes = 16;
+        srv.ReadTimeout = 5 * time.Second;
+        srv.WriteTimeout = 5 * time.Second;
+        addr := srv.Listen().unwrap();
+        srvp := &srv;
+        worker := threads.Spawn(func() { srvp.Serve(); });
+        defer func() { srvp.Close(); threads.Await(worker); }();
+
+        // Two pipelined HTTP/1.1 requests sent in one write
+        pipeReq := "GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        pipeResp := rawHTTPExchange(addr, pipeReq);
+        if (index(pipeResp, "first") < 0 || index(pipeResp, "second") < 0)
+            t.Fatalf("pipelined responses missing: {}", pipeResp);
+
+        // Chunked POST within MaxBodyBytes
+        chunkOk := "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        chunkOkResp := rawHTTPExchange(addr, chunkOk);
+        if (index(chunkOkResp, "200 OK") < 0 || index(chunkOkResp, "\r\n\r\nhello") < 0)
+            t.Fatalf("chunked POST failed: {}", chunkOkResp);
+
+        // Chunked POST exceeding MaxBodyBytes (16) returns 413
+        chunkBig := "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n15\r\n012345678901234567890\r\n0\r\n\r\n";
+        chunkBigResp := rawHTTPExchange(addr, chunkBig);
+        if (index(chunkBigResp, "413 Payload Too Large") < 0)
+            t.Fatalf("oversized chunked POST expected 413, got: {}", chunkBigResp);
+
+        // Expect: 100-continue over the wire
+        contReq := "POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping";
+        contResp := rawHTTPExchange(addr, contReq);
+        if (index(contResp, "100 Continue") < 0 || index(contResp, "200 OK") < 0 || index(contResp, "\r\n\r\nping") < 0)
+            t.Fatalf("100-continue exchange failed: {}", contResp);
+    }
+}
