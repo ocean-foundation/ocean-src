@@ -1,6 +1,7 @@
 // Compiler-owned frontend. Test execution stays in a separate process so user
 // output and panics cannot interfere with term/tui's ownership of the terminal.
 package main;
+
 import "term/tui";
 import "time";
 import "io";
