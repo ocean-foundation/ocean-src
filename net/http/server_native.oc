@@ -626,6 +626,171 @@ struct connConfig {
     errorLog Optional<func(string)>;
 }
 
+func nativeStreamWrite(fd i64, tlsPtr *void, data []i8, writeTimeout int, statePtr *void) bool {
+    tls := tlsPtr -> (*tlsConn);
+    state := statePtr -> (*serverState);
+    return connWriteAll(fd, tls, data, deadlineFor(writeTimeout), state);
+}
+
+func serveOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
+    req.RemoteAddr = remoteAddr;
+    req.Cancel = connCancel;
+    if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
+
+    reqClose := headerHasTokenPtr(&req.Header, "connection", "close");
+    reqKeepAlive := headerHasTokenPtr(&req.Header, "connection", "keep-alive");
+    keepAlive := req.Proto == "HTTP/1.1" ? !reqClose : (reqKeepAlive && !reqClose);
+    if (state.isShuttingDown()) keepAlive = false;
+
+    rw: bufferedResponseWriter;
+    rw.isHead = req.Method == MethodHead;
+    rw.isHTTP10 = req.Proto == "HTTP/1.0";
+    rw.streamKeepAlive = keepAlive;
+    rw.streamFd = fd;
+    rw.streamWriteTimeout = cfg.writeTimeout;
+    rw.streamTLS = tls -> (*void);
+    rw.streamState = state -> (*void);
+    rw.streamWriteFn = Optional<func(i64, *void, []i8, int, *void) bool>.value(nativeStreamWrite);
+
+    ok := runHandlerSafely(cfg.handler, &rw, req);
+    if (!ok) {
+        if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
+        keepAlive = false;
+        if (!rw.streamed) {
+            rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
+            Error(&rw, "500 internal server error", StatusInternalServerError);
+        }
+    } else if (headerHasTokenPtr(&rw.header, "connection", "close")) {
+        keepAlive = false;
+    }
+    if (rw.streamed) {
+        if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
+        if (!ok || !rw.finishStream()) return false;
+    } else {
+        respBytes := rw.serializeBytes(keepAlive);
+        writeDeadline := deadlineFor(cfg.writeTimeout);
+        if (!connWriteAll(fd, tls, respBytes, writeDeadline, state)) return false;
+    }
+    return keepAlive;
+}
+
+func handleOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *[]i8, chunk buffer<i8>, firstReq bool) bool {
+    if (state.isShuttingDown()) return false;
+    timeout := firstReq ? cfg.readTimeout : (cfg.idleTimeout > 0 ? cfg.idleTimeout : cfg.readTimeout);
+    readDeadline := deadlineFor(timeout);
+    headersChecked := false;
+    hdrEnd := -1;
+    expectedLen := -1;
+    isChunked := false;
+    reqLen := -1;
+    reqErr := "";
+    req: Request;
+    for (;;) {
+        if (len(*buf) > 0) {
+            if (!headersChecked) {
+                hdrEnd = findHeaderEnd(*buf);
+                if (hdrEnd < 0) {
+                    if (len(*buf) > cfg.maxHeaderBytes + 4) {
+                        reqErr = "http: request headers exceed size limit";
+                        break;
+                    }
+                } else {
+                    headersChecked = true;
+                    if (hdrEnd > cfg.maxHeaderBytes) {
+                        reqErr = "http: request headers exceed size limit";
+                        break;
+                    }
+                    hdrParsed := parseRequestHeaders((*buf)[:hdrEnd + 4] -> string);
+                    if (hdrParsed.hasError()) { reqErr = hdrParsed.error(); break; }
+                    req = hdrParsed.unwrap();
+                    transfer := lower(headerGet(&req.Header, "transfer-encoding"));
+                    length := headerGet(&req.Header, "content-length");
+                    if (transfer != "") {
+                        if (transfer != "chunked" || length != "") {
+                            reqErr = "http: unsupported or conflicting transfer encoding";
+                            break;
+                        }
+                        isChunked = true;
+                    } else if (length != "") {
+                        cnt := decimal(length);
+                        if (cnt.hasError()) { reqErr = cnt.error(); break; }
+                        n := cnt.unwrap();
+                        if (n > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                        expectedLen = hdrEnd + 4 + n;
+                    } else {
+                        expectedLen = hdrEnd + 4;
+                    }
+                    // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
+                    if (req.Proto == "HTTP/1.1" && lower(headerGet(&req.Header, "expect")) == "100-continue") {
+                        contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
+                        if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return false;
+                    }
+                }
+            }
+            if (headersChecked) {
+                if (!isChunked) {
+                    if (len(*buf) >= expectedLen) { reqLen = expectedLen; break; }
+                } else {
+                    offset := hdrEnd + 4;
+                    chunks := chunkEnd((*buf)[offset:] -> string);
+                    if (chunks.hasError()) { reqErr = chunks.error(); break; }
+                    n := chunks.unwrap();
+                    if (n < 0) {
+                        if (len(*buf) - offset > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                    } else {
+                        if (n > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                        reqLen = offset + n;
+                        break;
+                    }
+                }
+            }
+        }
+        idle := len(*buf) == 0;
+        n := connRead(fd, tls, chunk, 16384, readDeadline, state, idle);
+        if (n <= 0) return false;
+        for (k := 0; k < n; k++) (*buf).append(chunk[k]);
+    }
+    if (reqErr != "") {
+        status := index(reqErr, "exceeds size limit") >= 0 ? StatusRequestEntityTooLarge : StatusBadRequest;
+        errWire := "HTTP/1.1 " + io.Sprint(status) + " " + StatusText(status) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+        return false;
+    }
+    bodyStart := hdrEnd + 4;
+    if (isChunked) {
+        decoded := unchunk((*buf)[bodyStart:reqLen] -> string);
+        if (decoded.hasError()) {
+            errWire := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+            return false;
+        }
+        req.Body = decoded.unwrap();
+        if (len(req.Body) > cfg.maxBodyBytes) {
+            errWire := "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+            return false;
+        }
+    } else if (reqLen > bodyStart) {
+        req.Body = (*buf)[bodyStart:reqLen] -> string;
+    }
+    if (reqLen < len(*buf)) {
+        *buf = (*buf)[reqLen:];
+    } else {
+        *buf = []i8{};
+    }
+
+    return serveOneRequest(fd, tls, remoteAddr, connCancel, cfg, state, &req);
+}
+
 func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverState) {
     defer state.addConn(-1);
     defer sockClose(fd);
@@ -650,143 +815,8 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
     chunk: [16384]i8;
     firstReq := true;
     for (;;) {
-        if (state.isShuttingDown()) return;
-        timeout := firstReq ? cfg.readTimeout : (cfg.idleTimeout > 0 ? cfg.idleTimeout : cfg.readTimeout);
-        readDeadline := deadlineFor(timeout);
-        headersChecked := false;
-        hdrEnd := -1;
-        expectedLen := -1;
-        isChunked := false;
-        reqLen := -1;
-        reqErr := "";
-        for (;;) {
-            if (len(buf) > 0) {
-                if (!headersChecked) {
-                    hdrEnd = findHeaderEnd(buf);
-                    if (hdrEnd < 0) {
-                        if (len(buf) > cfg.maxHeaderBytes + 4) {
-                            reqErr = "http: request headers exceed size limit";
-                            break;
-                        }
-                    } else {
-                        headersChecked = true;
-                        if (hdrEnd > cfg.maxHeaderBytes) {
-                            reqErr = "http: request headers exceed size limit";
-                            break;
-                        }
-                        hdrParsed := parseRequestHeaders(buf[:hdrEnd + 4] -> string);
-                        if (hdrParsed.hasError()) { reqErr = hdrParsed.error(); break; }
-                        hreq := hdrParsed.unwrap();
-                        transfer := lower(hreq.Header.Get("Transfer-Encoding"));
-                        length := hreq.Header.Get("Content-Length");
-                        if (transfer != "") {
-                            if (transfer != "chunked" || length != "") {
-                                reqErr = "http: unsupported or conflicting transfer encoding";
-                                break;
-                            }
-                            isChunked = true;
-                        } else if (length != "") {
-                            cnt := decimal(length);
-                            if (cnt.hasError()) { reqErr = cnt.error(); break; }
-                            n := cnt.unwrap();
-                            if (n > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                            expectedLen = hdrEnd + 4 + n;
-                        } else {
-                            expectedLen = hdrEnd + 4;
-                        }
-                        // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
-                        if (hreq.Proto == "HTTP/1.1" && lower(hreq.Header.Get("Expect")) == "100-continue") {
-                            contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
-                            if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return;
-                        }
-                    }
-                }
-                if (headersChecked) {
-                    if (!isChunked) {
-                        if (len(buf) >= expectedLen) { reqLen = expectedLen; break; }
-                    } else {
-                        offset := hdrEnd + 4;
-                        chunks := chunkEnd(buf[offset:] -> string);
-                        if (chunks.hasError()) { reqErr = chunks.error(); break; }
-                        n := chunks.unwrap();
-                        if (n < 0) {
-                            if (len(buf) - offset > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                        } else {
-                            if (n > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                            reqLen = offset + n;
-                            break;
-                        }
-                    }
-                }
-            }
-            idle := len(buf) == 0;
-            n := connRead(fd, tls, chunk.data, 16384, readDeadline, state, idle);
-            if (n <= 0) return;
-            buf.append(chunk[:n]...);
-        }
-        if (reqErr != "") {
-            status := index(reqErr, "exceeds size limit") >= 0 ? StatusRequestEntityTooLarge : StatusBadRequest;
-            errWire := "HTTP/1.1 " + io.Sprint(status) + " " + StatusText(status) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return;
-        }
-        rawReq := buf[:reqLen] -> string;
-        buf = reqLen < len(buf) ? buf[reqLen:] : []i8{};
-        parsed := parseRequest(rawReq, cfg.maxHeaderBytes, cfg.maxBodyBytes);
-        if (parsed.hasError()) {
-            errWire := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return;
-        }
-        req := parsed.unwrap();
-        req.RemoteAddr = remoteAddr;
-        req.Cancel = &connCancel;
-        if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
-
-        reqClose := headerHasToken(req.Header, "connection", "close");
-        reqKeepAlive := headerHasToken(req.Header, "connection", "keep-alive");
-        keepAlive := req.Proto == "HTTP/1.1" ? !reqClose : (reqKeepAlive && !reqClose);
-        if (state.isShuttingDown()) keepAlive = false;
-
-        rw: bufferedResponseWriter;
-        rw.isHead = req.Method == MethodHead;
-        rw.isHTTP10 = req.Proto == "HTTP/1.0";
-        rw.streamKeepAlive = keepAlive;
-        writeTimeout := cfg.writeTimeout;
-        tlsLocal := tls;
-        rw.streamWriter = Optional<func(string) bool>.value(func(chunk string) bool {
-            return connWriteAll(fd, tlsLocal, chunk -> []i8, deadlineFor(writeTimeout), state);
-        });
-        ok := runHandlerSafely(cfg.handler, &rw, &req);
-        if (!ok) {
-            if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
-            keepAlive = false;
-            if (!rw.streamed) {
-                rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
-                Error(&rw, "500 internal server error", StatusInternalServerError);
-            }
-        } else if (headerHasToken(rw.header, "connection", "close")) {
-            keepAlive = false;
-        }
-        if (rw.streamed) {
-            if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
-            if (!ok || !rw.finishStream()) return;
-        } else {
-            respWire := rw.serialize(keepAlive);
-            writeDeadline := deadlineFor(cfg.writeTimeout);
-            if (!connWriteAll(fd, tls, respWire -> []i8, writeDeadline, state)) return;
-        }
+        if (!handleOneRequest(fd, tls, remoteAddr, &connCancel, &cfg, state, &buf, chunk.data, firstReq)) return;
         firstReq = false;
-        if (!keepAlive) return;
     }
 }
 
