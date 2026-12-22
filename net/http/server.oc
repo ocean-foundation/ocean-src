@@ -385,8 +385,8 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     path := requestPath(r);
     method := r.Method;
     stripe := m.lock.rlock();
+    defer m.lock.runlock(stripe);
     if (len(m.entries) == 0) {
-        m.lock.runlock(stripe);
         return NotFoundHandler(), "", emptyParams;
     }
 
@@ -395,26 +395,17 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     if (!m.hasHostRules) {
         idx, ok := m.exactMethod[method + " " + path];
         if (ok) {
-            h := m.entries[idx].handler;
-            pat := m.entries[idx].pattern;
-            m.lock.runlock(stripe);
-            return h, pat, emptyParams;
+            return m.entries[idx].handler, m.entries[idx].pattern, emptyParams;
         }
         if (method == MethodHead) {
             idx2, ok2 := m.exactMethod["GET " + path];
             if (ok2) {
-                h := m.entries[idx2].handler;
-                pat := m.entries[idx2].pattern;
-                m.lock.runlock(stripe);
-                return h, pat, emptyParams;
+                return m.entries[idx2].handler, m.entries[idx2].pattern, emptyParams;
             }
         }
         idxAny, okAny := m.exactAny[path];
         if (okAny) {
-            h := m.entries[idxAny].handler;
-            pat := m.entries[idxAny].pattern;
-            m.lock.runlock(stripe);
-            return h, pat, emptyParams;
+            return m.entries[idxAny].handler, m.entries[idxAny].pattern, emptyParams;
         }
     }
 
@@ -487,12 +478,8 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
         }
     }
     if (bestIdx >= 0) {
-        h := m.entries[bestIdx].handler;
-        pat := m.entries[bestIdx].pattern;
-        m.lock.runlock(stripe);
-        return h, pat, bestParams;
+        return m.entries[bestIdx].handler, m.entries[bestIdx].pattern, bestParams;
     }
-    m.lock.runlock(stripe);
     if (len(allowed) > 0) {
         allowHeader := "";
         for (i, a := range allowed) {

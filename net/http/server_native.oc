@@ -476,29 +476,27 @@ serverStateInitMutex: sync.Mutex;
 
 func (st *serverState) isClosed() bool {
     stripe := st.flagLock.rlock();
-    v := st.closed;
-    st.flagLock.runlock(stripe);
-    return v;
+    defer st.flagLock.runlock(stripe);
+    return st.closed;
 }
 
 func (st *serverState) isShuttingDown() bool {
     stripe := st.flagLock.rlock();
-    v := st.shuttingDown || st.closed;
-    st.flagLock.runlock(stripe);
-    return v;
+    defer st.flagLock.runlock(stripe);
+    return st.shuttingDown || st.closed;
 }
 
 func (st *serverState) setClosedLocked() {
     st.flagLock.wlock();
+    defer st.flagLock.wunlock();
     st.closed = true;
     st.shuttingDown = true;
-    st.flagLock.wunlock();
 }
 
 func (st *serverState) setShuttingDownLocked() {
     st.flagLock.wlock();
+    defer st.flagLock.wunlock();
     st.shuttingDown = true;
-    st.flagLock.wunlock();
 }
 
 func (st *serverState) addConn(delta int) {
@@ -1050,9 +1048,9 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     }
 }
 
-func serverClose(s *Server) Result<bool> {
-    st := ensureServerState(s);
+func (st *serverState) beginClose() i64 {
     st.mutex.Lock();
+    defer st.mutex.Unlock();
     st.setClosedLocked();
     lfd: i64 = -1;
     if (!st.serving && st.fd >= 0) {
@@ -1060,7 +1058,31 @@ func serverClose(s *Server) Result<bool> {
         st.fd = -1;
         st.listenerClosing = true;
     }
-    st.mutex.Unlock();
+    return lfd;
+}
+
+func (st *serverState) beginShutdown() i64 {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.setShuttingDownLocked();
+    lfd: i64 = -1;
+    if (!st.serving && st.fd >= 0) {
+        lfd = st.fd;
+        st.fd = -1;
+        st.listenerClosing = true;
+    }
+    return lfd;
+}
+
+func (st *serverState) markClosed() {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.setClosedLocked();
+}
+
+func serverClose(s *Server) Result<bool> {
+    st := ensureServerState(s);
+    lfd := st.beginClose();
     if (lfd >= 0) {
         sockClose(lfd);
         st.mutex.Lock();
@@ -1075,15 +1097,7 @@ func serverClose(s *Server) Result<bool> {
 
 func serverShutdown(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
-    st.mutex.Lock();
-    st.setShuttingDownLocked();
-    lfd: i64 = -1;
-    if (!st.serving && st.fd >= 0) {
-        lfd = st.fd;
-        st.fd = -1;
-        st.listenerClosing = true;
-    }
-    st.mutex.Unlock();
+    lfd := st.beginShutdown();
     if (lfd >= 0) {
         sockClose(lfd);
         st.mutex.Lock();
@@ -1093,15 +1107,11 @@ func serverShutdown(s *Server, timeout int) Result<bool> {
     deadline := deadlineFor(timeout);
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
-            st.mutex.Lock();
-            st.setClosedLocked();
-            st.mutex.Unlock();
+            st.markClosed();
             return Result<bool>.error("http: shutdown timeout exceeded");
         }
         time.Sleep(5 * time.Millisecond);
     }
-    st.mutex.Lock();
-    st.setClosedLocked();
-    st.mutex.Unlock();
+    st.markClosed();
     return Result<bool>.value(true);
 }
