@@ -1,0 +1,136 @@
+package rand;
+
+@target(native) import "sync";
+import "time";
+
+@target(native) globalLock: sync.Mutex;
+globalSeeded: bool = false;
+globalState: PCG;
+
+func splitmix64(x uint) uint {
+    z := x + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+func seedGlobalLocked() {
+    if (globalSeeded) return;
+    now := time.Now() -> uint;
+    mono := time.Monotonic() -> uint;
+    s1 := splitmix64(now ^ (mono << 17) ^ (mono >> 47));
+    s2 := splitmix64(mono ^ (now << 23) ^ (now >> 41) ^ 0x243f6a8885a308d3);
+    globalState.Seed(s1, s2);
+    globalSeeded = true;
+}
+
+struct globalSource {}
+
+func (g globalSource) Uint() uint {
+    @target(native) {
+        globalLock.Lock();
+        defer globalLock.Unlock();
+    }
+    seedGlobalLocked();
+    return globalState.Uint();
+}
+
+func globalRand() Rand {
+    return Rand{src: globalSource{}};
+}
+
+// Uint returns a pseudo-random uint in [0, 2^64 - 1] from the default Source.
+func Uint() uint {
+    r := globalRand();
+    return r.Uint();
+}
+
+// UintN returns, as a uint, a pseudo-random number in the half-open interval
+// [0, n) from the default Source. It panics if n == 0.
+func UintN(n uint) uint {
+    r := globalRand();
+    return r.UintN(n);
+}
+
+// Int returns a pseudo-random int across the full signed 64-bit range
+// [-2^63, 2^63 - 1] from the default Source.
+func Int() int {
+    r := globalRand();
+    return r.Int();
+}
+
+// IntN returns, as an int, a pseudo-random number in the half-open interval
+// [0, n) from the default Source. It panics if n <= 0.
+func IntN(n int) int {
+    r := globalRand();
+    return r.IntN(n);
+}
+
+// Uint128 returns a pseudo-random varuint(128) in [0, 2^128 - 1] from the
+// default Source.
+func Uint128() varuint(128) {
+    r := globalRand();
+    return r.Uint128();
+}
+
+// Uint128N returns, as a varuint(128), a pseudo-random number in the half-open
+// interval [0, n) from the default Source. It panics if n == 0.
+func Uint128N(n varuint(128)) varuint(128) {
+    r := globalRand();
+    return r.Uint128N(n);
+}
+
+// Int128 returns a pseudo-random varint(128) across the full signed 128-bit
+// range [-2^127, 2^127 - 1] from the default Source.
+func Int128() varint(128) {
+    r := globalRand();
+    return r.Int128();
+}
+
+// Int128N returns, as a varint(128), a pseudo-random number in the half-open
+// interval [0, n) from the default Source. It panics if n <= 0.
+func Int128N(n varint(128)) varint(128) {
+    r := globalRand();
+    return r.Int128N(n);
+}
+
+// Float returns, as a float (binary64), a pseudo-random number in the
+// half-open interval [0.0, 1.0) from the default Source.
+func Float() float {
+    r := globalRand();
+    return r.Float();
+}
+
+// Float128 returns, as an f128 (binary128), a pseudo-random number in the
+// half-open interval [0.0, 1.0) from the default Source.
+func Float128() f128 {
+    r := globalRand();
+    return r.Float128();
+}
+
+// NormFloat returns a normally distributed float with mean 0 and stddev 1
+// from the default Source.
+func NormFloat() float {
+    r := globalRand();
+    return r.NormFloat();
+}
+
+// ExpFloat returns an exponentially distributed float in (0, +Inf) with rate
+// parameter 1 from the default Source.
+func ExpFloat() float {
+    r := globalRand();
+    return r.ExpFloat();
+}
+
+// Perm returns, as a dynamic array of n ints, a pseudo-random permutation of
+// the integers in the half-open interval [0, n) from the default Source.
+func Perm(n int) []int {
+    r := globalRand();
+    return r.Perm(n);
+}
+
+// Shuffle pseudo-randomizes the order of elements using the default Source.
+func Shuffle(n int, swap func(int, int)) {
+    r := globalRand();
+    r.Shuffle(n, swap);
+}
