@@ -34,6 +34,8 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
     extern i32 poll(*pollFd fds, uint nfds, i32 timeout);
     extern *i32 __errno_location();
     afInet6: const i32 = 10;
+    ipprotoTcp: const i32 = 6;
+    tcpNoDelay: const i32 = 1;
     ipprotoIpv6: const i32 = 41;
     ipv6V6Only: const i32 = 26;
     solSocket: const i32 = 1;
@@ -48,6 +50,8 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
     extern i32 poll(*pollFd fds, u32 nfds, i32 timeout);
     extern *i32 __error();
     afInet6: const i32 = 30;
+    ipprotoTcp: const i32 = 6;
+    tcpNoDelay: const i32 = 1;
     ipprotoIpv6: const i32 = 41;
     ipv6V6Only: const i32 = 27;
     solSocket: const i32 = 65535;
@@ -354,26 +358,33 @@ func pollWaitMs(deadline int, maxMs i32) i32 {
     return ((remaining + 999999) / 1000000) -> i32;
 }
 
+func sockSetNoDelay(fd i64) {
+    one: i32 = 1;
+    @target(linux, macos) {
+        extern.setsockopt(fd -> i32, ipprotoTcp, tcpNoDelay, (&one) -> (*const void), 4);
+    }
+    @target(windows) {
+        ws2.setSockOpt(fd -> u64, 6, 1, (&one) -> (*const void), 4);
+    }
+}
+
 func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
     for (;;) {
         if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
-        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
-        waitMs := pollWaitMs(deadline, 20);
-        ready := sockPoll(fd, true, false, waitMs);
-        if (ready < 0) {
-            if (isRetryableSockError(lastSockError())) continue;
-            return -1;
-        }
-        if (ready == 0) continue;
         @target(linux, macos) {
             n := extern.recv(fd -> i32, buf, size -> uint, 0);
             if (n >= 0) return n;
-            if (isRetryableSockError(lastSockError())) continue;
-            return -1;
+            if (!isRetryableSockError(lastSockError())) return -1;
         }
         @target(windows) {
             n := ws2.recv(fd -> u64, buf, size -> i32, 0);
             if (n >= 0) return n -> int;
+            if (!isRetryableSockError(lastSockError())) return -1;
+        }
+        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
+        waitMs := pollWaitMs(deadline, 20);
+        ready := sockPoll(fd, true, false, waitMs);
+        if (ready < 0) {
             if (isRetryableSockError(lastSockError())) continue;
             return -1;
         }
@@ -382,29 +393,27 @@ func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState
 
 func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
     sent := 0;
-    for (sent < len(data)) {
+    total := len(data);
+    for (sent < total) {
         if (state.isClosed()) return false;
-        if (deadline > 0 && time.Monotonic() >= deadline) return false;
-        waitMs := pollWaitMs(deadline, 20);
-        ready := sockPoll(fd, false, true, waitMs);
-        if (ready < 0) {
-            if (isRetryableSockError(lastSockError())) continue;
-            return false;
-        }
-        if (ready == 0) continue;
-        chunk := len(data) - sent;
+        chunk := total - sent;
         if (chunk > 65536) chunk = 65536;
         ptr := (&data[sent]) -> (buffer<const i8>);
         @target(linux, macos) {
             n := extern.send(fd -> i32, ptr, chunk -> uint, sendFlags);
             if (n > 0) { sent += n; continue; }
-            if (n < 0 && isRetryableSockError(lastSockError())) continue;
-            return false;
+            if (n < 0 && !isRetryableSockError(lastSockError())) return false;
         }
         @target(windows) {
             n := ws2.send(fd -> u64, ptr, chunk -> i32, 0);
             if (n > 0) { sent += n -> int; continue; }
-            if (n < 0 && isRetryableSockError(lastSockError())) continue;
+            if (n < 0 && !isRetryableSockError(lastSockError())) return false;
+        }
+        if (deadline > 0 && time.Monotonic() >= deadline) return false;
+        waitMs := pollWaitMs(deadline, 20);
+        ready := sockPoll(fd, false, true, waitMs);
+        if (ready < 0) {
+            if (isRetryableSockError(lastSockError())) continue;
             return false;
         }
     }
@@ -427,12 +436,10 @@ struct serverState {
 serverStateInitMutex: sync.Mutex;
 
 func (st *serverState) isClosed() bool {
-    st.mutex.Lock(); defer st.mutex.Unlock();
     return st.closed;
 }
 
 func (st *serverState) isShuttingDown() bool {
-    st.mutex.Lock(); defer st.mutex.Unlock();
     return st.shuttingDown || st.closed;
 }
 
@@ -509,7 +516,7 @@ func serverListen(s *Server) Result<string> {
                 return Result<string>.error("http: bind failed");
             }
         }
-        if (extern.listen(raw, 128) != 0) {
+        if (extern.listen(raw, 4096) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
@@ -934,6 +941,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
             sockClose(clientFd);
             continue;
         }
+        sockSetNoDelay(clientFd);
         reapFinishedWorkers(&workers);
         if (len(workers) >= maxConns) {
             sockClose(clientFd);
