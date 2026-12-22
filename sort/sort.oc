@@ -209,42 +209,138 @@ func heapsortInts(buf buffer<int>, lo int, hi int) {
     }
 }
 
+func partitionEqualInts(buf buffer<int>, lo int, hi int, pivot int) int {
+    l := lo;
+    r := hi;
+    for (;;) {
+        for (l < r && buf[l] == pivot) l++;
+        for (l < r && buf[r - 1] != pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func blockPartitionInts(buf buffer<int>, lo int, hi int, pivot int) int {
+    l := lo;
+    r := hi;
+    // Advance pointers past already-partitioned elements at the edges.
+    for (l < r && buf[l] < pivot) l++;
+    if (l == r) return l;
+    for (l < r && buf[r - 1] >= pivot) r--;
+    if (l >= r) return l;
+
+    offL: [64]u8;
+    offR: [64]u8;
+    numL := 0;
+    numR := 0;
+    startL := 0;
+    startR := 0;
+
+    for (r - l >= 128) {
+        if (numL == 0) {
+            startL = 0;
+            for (k := 0; k < 64; k++) {
+                offL[numL] = k->u8;
+                numL += buf[l + k] >= pivot ? 1 : 0;
+            }
+        }
+        if (numR == 0) {
+            startR = 0;
+            for (k := 0; k < 64; k++) {
+                offR[numR] = k->u8;
+                numR += buf[r - 1 - k] < pivot ? 1 : 0;
+            }
+        }
+        num := numL < numR ? numL : numR;
+        if (num > 0) {
+            // Cyclic swap saves 1/3 of memory traffic compared to pairwise swaps.
+            il := l + offL[startL]->int;
+            ir := r - 1 - offR[startR]->int;
+            tmp := buf[il];
+            buf[il] = buf[ir];
+            for (k := 1; k < num; k++) {
+                il = l + offL[startL + k]->int;
+                buf[ir] = buf[il];
+                ir = r - 1 - offR[startR + k]->int;
+                buf[il] = buf[ir];
+            }
+            buf[ir] = tmp;
+        }
+        numL -= num;
+        numR -= num;
+        startL += num;
+        startR += num;
+        if (numL == 0) l += 64;
+        if (numR == 0) r -= 64;
+    }
+
+    // Finish remaining elements (< 128) with scalar Hoare scan.
+    for (;;) {
+        for (l < r && buf[l] < pivot) l++;
+        for (l < r && buf[r - 1] >= pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func med3IdxInts(buf buffer<int>, a int, b int, c int) int {
+    if (buf[b] < buf[a]) { t := a; a = b; b = t; }
+    if (buf[c] < buf[b]) {
+        b = c;
+        if (buf[b] < buf[a]) b = a;
+    }
+    return b;
+}
+
 func introSortInts(buf buffer<int>, lo int, hi int, depth int) {
+    hasLeft := false;
     for (hi - lo > 24) {
         if (depth == 0) {
             heapsortInts(buf, lo, hi);
             return;
         }
         depth--;
-        mid := lo + (hi - lo) / 2;
+        n := hi - lo;
+        mid := lo + n / 2;
         last := hi - 1;
-        if (buf[mid] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[mid]; buf[mid] = tmp; }
-        if (buf[last] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[last]; buf[last] = tmp; }
-        if (buf[last] < buf[mid]) { tmp := buf[mid]; buf[mid] = buf[last]; buf[last] = tmp; }
-        pivot := buf[mid];
-        lt := lo;
-        i := lo;
-        gt := last;
-        for (i <= gt) {
-            v := buf[i];
-            if (v < pivot) {
-                if (i != lt) { buf[i] = buf[lt]; buf[lt] = v; }
-                lt++;
-                i++;
-            } else if (pivot < v) {
-                buf[i] = buf[gt];
-                buf[gt] = v;
-                gt--;
-            } else {
-                i++;
-            }
-        }
-        if (lt - lo < hi - (gt + 1)) {
-            if (lt - lo > 1) introSortInts(buf, lo, lt, depth);
-            lo = gt + 1;
+        pivIdx := 0;
+        if (n > 128) {
+            s := n / 8;
+            m1 := med3IdxInts(buf, lo, lo + s, lo + 2 * s);
+            m2 := med3IdxInts(buf, mid - s, mid, mid + s);
+            m3 := med3IdxInts(buf, last - 2 * s, last - s, last);
+            pivIdx = med3IdxInts(buf, m1, m2, m3);
         } else {
-            if (hi - (gt + 1) > 1) introSortInts(buf, gt + 1, hi, depth);
-            hi = lt;
+            pivIdx = med3IdxInts(buf, lo, mid, last);
+        }
+        pivot := buf[pivIdx];
+
+        // If pivot equals the predecessor element, all elements <= pivot are equal to pivot.
+        if (hasLeft && buf[lo - 1] == pivot) {
+            lo = partitionEqualInts(buf, lo, hi, pivot);
+            continue;
+        }
+
+        // Move pivot to lo, partition [lo+1, hi), then restore pivot.
+        buf[pivIdx] = buf[lo];
+        buf[lo] = pivot;
+        split := blockPartitionInts(buf, lo + 1, hi, pivot);
+        pivPos := split - 1;
+        buf[lo] = buf[pivPos];
+        buf[pivPos] = pivot;
+
+        // Recurse on smaller side for O(log n) stack depth.
+        if (pivPos - lo < hi - (pivPos + 1)) {
+            if (pivPos - lo > 1) introSortInts(buf, lo, pivPos, depth);
+            lo = pivPos + 1;
+            hasLeft = true;
+        } else {
+            if (hi - (pivPos + 1) > 1) introSortInts(buf, pivPos + 1, hi, depth);
+            hi = pivPos;
         }
     }
     for (i := lo + 1; i < hi; i++) {
