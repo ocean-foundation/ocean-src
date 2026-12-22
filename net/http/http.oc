@@ -4,6 +4,12 @@ import "io";
 struct Header { values map[string][]string; }
 // lower returns s with ASCII letters in lower case.
 func lower(s string) string {
+    hasUpper := false;
+    for (i := 0; i < len(s); i++) {
+        c := s[i];
+        if (c >= 'A' && c <= 'Z') { hasUpper = true; break; }
+    }
+    if (!hasUpper) return s;
     bytes := s -> []i8;
     for (i := 0; i < len(bytes); i++) { if (bytes[i] >= 'A' && bytes[i] <= 'Z') bytes[i] += 32; }
     return bytes -> string;
@@ -13,12 +19,40 @@ func trim(s string) string {
     a := 0; b := len(s);
     for (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
     for (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+    if (a == 0 && b == len(s)) return s;
     return s[a:b];
+}
+// indexFrom returns the offset of the first needle in s at or after start, or -1.
+func indexFrom(s string, needle string, start int) int {
+    nlen := len(needle);
+    slen := len(s);
+    if (nlen == 0) return start <= slen ? start : -1;
+    if (start < 0) start = 0;
+    limit := slen - nlen;
+    first := needle[0];
+    for (i := start; i <= limit; i++) {
+        if (s[i] != first) continue;
+        j := 1;
+        for (j < nlen && s[i + j] == needle[j]) j++;
+        if (j == nlen) return i;
+    }
+    return -1;
 }
 // index returns the offset of the first needle in s, or -1.
 func index(s string, needle string) int {
-    for (i := 0; i <= len(s) - len(needle); i++) { if (s[i:i + len(needle)] == needle) return i; }
-    return -1;
+    return indexFrom(s, needle, 0);
+}
+// headerGet reads the first value of key without copying the Header map.
+func headerGet(h *Header, key string) string {
+    values, ok := h.values[lower(key)];
+    if (!ok || len(values) == 0) return "";
+    return values[0];
+}
+// headerValues reads all values of key without copying the Header map.
+func headerValues(h *Header, key string) []string {
+    values, ok := h.values[lower(key)];
+    if (!ok) return []string{};
+    return values;
 }
 // Set replaces the values of key with value. Keys ignore case.
 func (h *Header) Set(key string, value string) { h.values[lower(key)] = []string{value}; }
@@ -120,7 +154,7 @@ struct Request {
 }
 
 // PathValue returns the value for a named wildcard segment matched by ServeMux.
-func (r Request) PathValue(name string) Optional<string> {
+func (r *Request) PathValue(name string) Optional<string> {
     val, ok := r.pathValues[name];
     if (!ok) return .none;
     return .value(val);

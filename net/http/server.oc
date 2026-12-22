@@ -300,15 +300,21 @@ func requestPath(r *Request) string {
 // headerHasToken reports whether any value of header key contains token
 // (case-insensitive) in a comma-separated token list.
 func headerHasToken(h Header, key string, tok string) bool {
+    return headerHasTokenPtr(&h, key, tok);
+}
+
+func headerHasTokenPtr(h *Header, key string, tok string) bool {
+    vals := headerValues(h, key);
+    if (len(vals) == 0) return false;
     want := lower(tok);
-    for (_, val := range h.Values(key)) {
+    for (_, val := range vals) {
         pos := 0;
         for (pos <= len(val)) {
-            comma := index(val[pos:], ",");
-            part := comma >= 0 ? val[pos:pos + comma] : val[pos:];
+            comma := indexFrom(val, ",", pos);
+            part := comma >= 0 ? val[pos:comma] : (pos == 0 ? val : val[pos:]);
             if (lower(trim(part)) == want) return true;
             if (comma < 0) break;
-            pos += comma + 1;
+            pos = comma + 1;
         }
     }
     return false;
@@ -733,10 +739,10 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     h: Header;
     pos := lineEnd + 2;
     for (pos < end) {
-        next := index(headerBlock[pos:], "\r\n");
+        next := indexFrom(headerBlock, "\r\n", pos);
         if (next < 0) return Result<Request>.error("http: invalid request header");
-        entry := headerBlock[pos:pos + next];
-        pos += next + 2;
+        entry := headerBlock[pos:next];
+        pos = next + 2;
         colon := index(entry, ":");
         if (colon <= 0 || !token(entry[:colon]) || !safeValue(entry[colon + 1:]))
             return Result<Request>.error("http: invalid request header");
@@ -745,16 +751,16 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
         if (key == "content-length") {
             length := decimal(value);
             if (length.hasError()) return Result<Request>.error(length.error());
-            previous := h.Values(key);
+            previous := headerValues(&h, key);
             if (len(previous) > 0 && previous[0] != value) return Result<Request>.error("http: conflicting lengths");
         }
-        if (key == "transfer-encoding" && (len(h.Values(key)) > 0 || lower(value) != "chunked"))
+        if (key == "transfer-encoding" && (len(headerValues(&h, key)) > 0 || lower(value) != "chunked"))
             return Result<Request>.error("http: unsupported or duplicate transfer encoding");
         h.Add(key, value);
     }
-    if (h.Get("Transfer-Encoding") != "" && h.Get("Content-Length") != "")
+    if (headerGet(&h, "transfer-encoding") != "" && headerGet(&h, "content-length") != "")
         return Result<Request>.error("http: conflicting transfer encoding and length");
-    hosts := h.Values("host");
+    hosts := headerValues(&h, "host");
     if (proto == "HTTP/1.1" && len(hosts) != 1)
         return Result<Request>.error("http: HTTP/1.1 requires exactly one Host header");
     if (proto == "HTTP/1.0" && len(hosts) > 1)
@@ -763,8 +769,8 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     req.Method = method;
     req.URL = rawTarget;
     req.Proto = proto;
+    req.Host = len(hosts) > 0 ? hosts[0] : "";
     req.Header = h;
-    req.Host = h.Get("Host");
     q := index(rawTarget, "?");
     if (q >= 0) {
         req.Path = rawTarget[:q];
