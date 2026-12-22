@@ -1,0 +1,186 @@
+package rand;
+
+// ChaCha8 is a ChaCha8-based cryptographically strong random number generator
+// with periodic rekeying for forward secrecy. It is not safe for concurrent
+// use by multiple threads.
+struct ChaCha8 {
+    @private key [8]u32;
+    @private buf [32]uint;
+    @private counter u32;
+    @private idx int;
+    @private limit int;
+    @private readBuf uint;
+    @private readLen int;
+}
+
+// NewChaCha8 returns a new ChaCha8 seeded with the given 32-byte seed.
+func NewChaCha8(seed [32]u8) *ChaCha8 {
+    c := new(ChaCha8);
+    c.Seed(seed);
+    return c;
+}
+
+// Seed resets the ChaCha8 to behave the same way as NewChaCha8(seed).
+func (c *ChaCha8) Seed(seed [32]u8) {
+    for (i := 0; i < 8; i++) {
+        off := i * 4;
+        c.key[i] = (seed[off] -> u32) |
+            ((seed[off + 1] -> u32) << 8) |
+            ((seed[off + 2] -> u32) << 16) |
+            ((seed[off + 3] -> u32) << 24);
+    }
+    c.counter = 0;
+    c.idx = 0;
+    c.limit = 0;
+    c.readBuf = 0;
+    c.readLen = 0;
+    c.refill();
+}
+
+func rotl32(x u32, k u32) u32 {
+    return (x << k) | (x >> (32 - k));
+}
+
+func chacha8Block(key [8]u32, counter u32, out *[8]uint) {
+    // "expand 32-byte k"
+    c0: u32 = 0x61707865;
+    c1: u32 = 0x3320646e;
+    c2: u32 = 0x79622d32;
+    c3: u32 = 0x6b206574;
+
+    x0 := c0; x1 := c1; x2 := c2; x3 := c3;
+    x4 := key[0]; x5 := key[1]; x6 := key[2]; x7 := key[3];
+    x8 := key[4]; x9 := key[5]; x10 := key[6]; x11 := key[7];
+    x12 := counter; x13: u32 = 0; x14: u32 = 0; x15: u32 = 0;
+
+    // 4 double-rounds = 8 ChaCha rounds.
+    for (r := 0; r < 4; r++) {
+        // Column rounds
+        x0 += x4; x12 ^= x0; x12 = rotl32(x12, 16);
+        x8 += x12; x4 ^= x8; x4 = rotl32(x4, 12);
+        x0 += x4; x12 ^= x0; x12 = rotl32(x12, 8);
+        x8 += x12; x4 ^= x8; x4 = rotl32(x4, 7);
+
+        x1 += x5; x13 ^= x1; x13 = rotl32(x13, 16);
+        x9 += x13; x5 ^= x9; x5 = rotl32(x5, 12);
+        x1 += x5; x13 ^= x1; x13 = rotl32(x13, 8);
+        x9 += x13; x5 ^= x9; x5 = rotl32(x5, 7);
+
+        x2 += x6; x14 ^= x2; x14 = rotl32(x14, 16);
+        x10 += x14; x6 ^= x10; x6 = rotl32(x6, 12);
+        x2 += x6; x14 ^= x2; x14 = rotl32(x14, 8);
+        x10 += x14; x6 ^= x10; x6 = rotl32(x6, 7);
+
+        x3 += x7; x15 ^= x3; x15 = rotl32(x15, 16);
+        x11 += x15; x7 ^= x11; x7 = rotl32(x7, 12);
+        x3 += x7; x15 ^= x3; x15 = rotl32(x15, 8);
+        x11 += x15; x7 ^= x11; x7 = rotl32(x7, 7);
+
+        // Diagonal rounds
+        x0 += x5; x15 ^= x0; x15 = rotl32(x15, 16);
+        x10 += x15; x5 ^= x10; x5 = rotl32(x5, 12);
+        x0 += x5; x15 ^= x0; x15 = rotl32(x15, 8);
+        x10 += x15; x5 ^= x10; x5 = rotl32(x5, 7);
+
+        x1 += x6; x12 ^= x1; x12 = rotl32(x12, 16);
+        x11 += x12; x6 ^= x11; x6 = rotl32(x6, 12);
+        x1 += x6; x12 ^= x1; x12 = rotl32(x12, 8);
+        x11 += x12; x6 ^= x11; x6 = rotl32(x6, 7);
+
+        x2 += x7; x13 ^= x2; x13 = rotl32(x13, 16);
+        x8 += x13; x7 ^= x8; x7 = rotl32(x7, 12);
+        x2 += x7; x13 ^= x2; x13 = rotl32(x13, 8);
+        x8 += x13; x7 ^= x8; x7 = rotl32(x7, 7);
+
+        x3 += x4; x14 ^= x3; x14 = rotl32(x14, 16);
+        x9 += x14; x4 ^= x9; x4 = rotl32(x4, 12);
+        x3 += x4; x14 ^= x3; x14 = rotl32(x14, 8);
+        x9 += x14; x4 ^= x9; x4 = rotl32(x4, 7);
+    }
+
+    x0 += c0; x1 += c1; x2 += c2; x3 += c3;
+    x4 += key[0]; x5 += key[1]; x6 += key[2]; x7 += key[3];
+    x8 += key[4]; x9 += key[5]; x10 += key[6]; x11 += key[7];
+    x12 += counter;
+
+    (*out)[0] = (x0 -> uint) | ((x1 -> uint) << 32);
+    (*out)[1] = (x2 -> uint) | ((x3 -> uint) << 32);
+    (*out)[2] = (x4 -> uint) | ((x5 -> uint) << 32);
+    (*out)[3] = (x6 -> uint) | ((x7 -> uint) << 32);
+    (*out)[4] = (x8 -> uint) | ((x9 -> uint) << 32);
+    (*out)[5] = (x10 -> uint) | ((x11 -> uint) << 32);
+    (*out)[6] = (x12 -> uint) | ((x13 -> uint) << 32);
+    (*out)[7] = (x14 -> uint) | ((x15 -> uint) << 32);
+}
+
+func (c *ChaCha8) refill() {
+    varBlock: [8]uint;
+    for (b := 0; b < 4; b++) {
+        chacha8Block(c.key, c.counter, &varBlock);
+        c.counter += 1;
+        base := b * 8;
+        for (j := 0; j < 8; j++) {
+            c.buf[base + j] = varBlock[j];
+        }
+    }
+    c.idx = 0;
+    // Rekey every 32 blocks (8 refills) using the last 4 uints for forward secrecy.
+    if ((c.counter & 31) == 0) {
+        for (i := 0; i < 4; i++) {
+            word := c.buf[28 + i];
+            c.key[i * 2] = word -> u32;
+            c.key[i * 2 + 1] = (word >> 32) -> u32;
+            c.buf[28 + i] = 0;
+        }
+        c.limit = 28;
+    } else {
+        c.limit = 32;
+    }
+}
+
+// Uint returns a uniformly-distributed random uint (64-bit unsigned integer).
+func (c *ChaCha8) Uint() uint {
+    if (c.idx >= c.limit) c.refill();
+    v := c.buf[c.idx];
+    c.buf[c.idx] = 0;
+    c.idx++;
+    return v;
+}
+
+// Read fills *p with random bytes and returns the number of bytes written.
+// It always fills *p completely and never returns an error.
+func (c *ChaCha8) Read(p *[]u8) Result<int> {
+    n := len(*p);
+    i := 0;
+    for (i < n && c.readLen > 0) {
+        (*p)[i] = c.readBuf -> u8;
+        c.readBuf >>= 8;
+        c.readLen--;
+        i++;
+    }
+    for (i + 8 <= n) {
+        v := c.Uint();
+        (*p)[i] = v -> u8;
+        (*p)[i + 1] = (v >> 8) -> u8;
+        (*p)[i + 2] = (v >> 16) -> u8;
+        (*p)[i + 3] = (v >> 24) -> u8;
+        (*p)[i + 4] = (v >> 32) -> u8;
+        (*p)[i + 5] = (v >> 40) -> u8;
+        (*p)[i + 6] = (v >> 48) -> u8;
+        (*p)[i + 7] = (v >> 56) -> u8;
+        i += 8;
+    }
+    if (i < n) {
+        v := c.Uint();
+        rem := 8;
+        for (i < n) {
+            (*p)[i] = v -> u8;
+            v >>= 8;
+            rem--;
+            i++;
+        }
+        c.readBuf = v;
+        c.readLen = rem;
+    }
+    return Result<int>.value(n);
+}

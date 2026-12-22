@@ -1,0 +1,50 @@
+package rand;
+
+// PCG is a PCG-XSL-RR-128/64 pseudo-random number generator matching Go's
+// math/rand/v2.PCG. It is not safe for concurrent use by multiple threads.
+struct PCG {
+    @private hi uint;
+    @private lo uint;
+}
+
+// NewPCG returns a new PCG seeded with the given values.
+func NewPCG(seed1 uint, seed2 uint) *PCG {
+    p := new(PCG);
+    p.Seed(seed1, seed2);
+    return p;
+}
+
+// Seed resets the PCG to behave the same way as NewPCG(seed1, seed2).
+func (p *PCG) Seed(seed1 uint, seed2 uint) {
+    p.hi = seed1;
+    p.lo = seed2;
+}
+
+func (p *PCG) next() (uint, uint) {
+    // 128-bit LCG step: state = state * mul + inc (mod 2^128).
+    // Multiplier and increment match Go's math/rand/v2 PCG.
+    mulHi: uint = 2549297995355413924;
+    mulLo: uint = 4865540595714422341;
+    incHi: uint = 6364136223846793005;
+    incLo: uint = 1442695040888963407;
+
+    state := ((p.hi -> varuint(128)) << 64) | (p.lo -> varuint(128));
+    mul := ((mulHi -> varuint(128)) << 64) | (mulLo -> varuint(128));
+    inc := ((incHi -> varuint(128)) << 64) | (incLo -> varuint(128));
+    state = state * mul + inc;
+
+    p.hi = (state >> 64) -> uint;
+    p.lo = state -> uint;
+    return p.hi, p.lo;
+}
+
+// Uint returns a uniformly-distributed random uint (64-bit unsigned integer).
+func (p *PCG) Uint() uint {
+    hi, lo := p.next();
+    // XSL-RR output permutation: XOR high and low halves, then rotate right
+    // by the top 6 bits of hi.
+    x := hi ^ lo;
+    rot := hi >> 58;
+    if (rot == 0) return x;
+    return (x >> rot) | (x << (64 - rot));
+}

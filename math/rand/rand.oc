@@ -1,0 +1,169 @@
+package rand;
+
+import "math";
+
+// Source is a source of uniformly-distributed pseudo-random uint (64-bit
+// unsigned integer) values in the range [0, 2^64 - 1].
+// A Source is not safe for concurrent use by multiple threads.
+interface Source {
+    Uint() uint;
+}
+
+// Rand is a source of random numbers.
+struct Rand {
+    @private src Source;
+}
+
+// New returns a new Rand that uses random values from src to generate other
+// random values.
+func New(src Source) *Rand {
+    r := new(Rand);
+    r.src = src;
+    return r;
+}
+
+// Uint returns a pseudo-random uint in [0, 2^64 - 1].
+func (r *Rand) Uint() uint {
+    return r.src.Uint();
+}
+
+// UintN returns, as a uint, a pseudo-random number in the half-open interval
+// [0, n). It panics if n == 0.
+func (r *Rand) UintN(n uint) uint {
+    if (n == 0) panic "math/rand: invalid argument to UintN";
+    if ((n & (n - 1)) == 0) {
+        return r.src.Uint() & (n - 1);
+    }
+    // Lemire's nearly-divisionless unbiased range reduction in 128 bits.
+    x := r.src.Uint();
+    prod := (x -> varuint(128)) * (n -> varuint(128));
+    hi := (prod >> 64) -> uint;
+    lo := prod -> uint;
+    if (lo < n) {
+        thresh := (0 - n) % n;
+        for (lo < thresh) {
+            x = r.src.Uint();
+            prod = (x -> varuint(128)) * (n -> varuint(128));
+            hi = (prod >> 64) -> uint;
+            lo = prod -> uint;
+        }
+    }
+    return hi;
+}
+
+// Int returns a pseudo-random int across the full signed 64-bit range
+// [-2^63, 2^63 - 1].
+func (r *Rand) Int() int {
+    return r.src.Uint() -> int;
+}
+
+// IntN returns, as an int, a pseudo-random number in the half-open interval
+// [0, n). It panics if n <= 0.
+func (r *Rand) IntN(n int) int {
+    if (n <= 0) panic "math/rand: invalid argument to IntN";
+    return r.UintN(n -> uint) -> int;
+}
+
+// Uint128 returns a pseudo-random varuint(128) in [0, 2^128 - 1].
+func (r *Rand) Uint128() varuint(128) {
+    hi := r.src.Uint() -> varuint(128);
+    lo := r.src.Uint() -> varuint(128);
+    return (hi << 64) | lo;
+}
+
+// Uint128N returns, as a varuint(128), a pseudo-random number in the half-open
+// interval [0, n). It panics if n == 0.
+func (r *Rand) Uint128N(n varuint(128)) varuint(128) {
+    zero128 := 0 -> varuint(128);
+    one128 := 1 -> varuint(128);
+    if (n == zero128) panic "math/rand: invalid argument to Uint128N";
+    if ((n & (n - one128)) == zero128) {
+        return r.Uint128() & (n - one128);
+    }
+    // Unbiased rejection sampling: 2^128 - thresh is an exact multiple of n.
+    thresh := (zero128 - n) % n;
+    for (;;) {
+        x := r.Uint128();
+        if (x >= thresh) return x % n;
+    }
+}
+
+// Int128 returns a pseudo-random varint(128) across the full signed 128-bit
+// range [-2^127, 2^127 - 1].
+func (r *Rand) Int128() varint(128) {
+    return r.Uint128() -> varint(128);
+}
+
+// Int128N returns, as a varint(128), a pseudo-random number in the half-open
+// interval [0, n). It panics if n <= 0.
+func (r *Rand) Int128N(n varint(128)) varint(128) {
+    if (n <= (0 -> varint(128))) panic "math/rand: invalid argument to Int128N";
+    return r.Uint128N(n -> varuint(128)) -> varint(128);
+}
+
+// Float returns, as a float (binary64), a pseudo-random number in the
+// half-open interval [0.0, 1.0).
+func (r *Rand) Float() float {
+    // 53 bits of uniform significand precision scaled by 2^-53.
+    return ((r.src.Uint() >> 11) -> float) * (1.0 / 9007199254740992.0);
+}
+
+// Float128 returns, as an f128 (binary128), a pseudo-random number in the
+// half-open interval [0.0, 1.0) with full 113-bit significand precision.
+func (r *Rand) Float128() f128 {
+    // IEEE binary128 bias is 16383; 2^-113 has biased exponent 16383 - 113 = 16270.
+    scale := math.Float128frombits((16270 -> varuint(128)) << 112);
+    bits := r.Uint128() >> 15;
+    return (bits -> f128) * scale;
+}
+
+// NormFloat returns a normally distributed float in the range
+// (-Inf, +Inf) with standard normal distribution (mean = 0, stddev = 1).
+func (r *Rand) NormFloat() float {
+    // Marsaglia polar method.
+    for (;;) {
+        u := 2.0 * r.Float() - 1.0;
+        v := 2.0 * r.Float() - 1.0;
+        s := u * u + v * v;
+        if (s > 0.0 && s < 1.0) {
+            return u * math.Sqrt(-2.0 * math.Log(s) / s);
+        }
+    }
+}
+
+// ExpFloat returns an exponentially distributed float in the range (0, +Inf)
+// with an exponential distribution whose rate parameter (lambda) is 1 and
+// whose mean is 1/lambda (1).
+func (r *Rand) ExpFloat() float {
+    for (;;) {
+        u := r.Float();
+        if (u > 0.0) return -math.Log(u);
+    }
+}
+
+// Perm returns, as a dynamic array of n ints, a pseudo-random permutation of
+// the integers in the half-open interval [0, n). It panics if n < 0.
+func (r *Rand) Perm(n int) []int {
+    if (n < 0) panic "math/rand: invalid argument to Perm";
+    m: []int = {};
+    for (i := 0; i < n; i++) {
+        j := r.IntN(i + 1);
+        m.append(0);
+        m[i] = m[j];
+        m[j] = i;
+    }
+    return m;
+}
+
+// Shuffle pseudo-randomizes the order of elements. n is the number of
+// elements; Shuffle panics if n < 0. swap swaps the elements with indexes
+// i and j.
+func (r *Rand) Shuffle(n int, swap func(int, int)) {
+    if (n < 0) panic "math/rand: invalid argument to Shuffle";
+    i := n - 1;
+    for (i > 0) {
+        j := r.IntN(i + 1);
+        swap(i, j);
+        i--;
+    }
+}

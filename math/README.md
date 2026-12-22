@@ -27,6 +27,7 @@ float`**. Classification functions return `bool`; bit conversion uses `uint`.
 `Inf` returns negative infinity for a negative sign and positive infinity otherwise.
 `IsInf` accepts either infinity when sign is zero, and the specified sign otherwise.
 Complex functions are in [math/cmplx](cmplx/README.md).
+Pseudo-random number generation is in [math/rand](rand/README.md).
 Constants are `const float` bindings.
 
 `Round` rounds ties away from zero. `Mod` uses a quotient truncated toward zero

@@ -1,0 +1,60 @@
+package rand;
+
+import "math";
+
+// Zipf generates Zipf-distributed variates using the rejection-inversion
+// algorithm of Hörmann and Derflinger (matching Go's math/rand/v2.Zipf).
+struct Zipf {
+    @private r *Rand;
+    @private imax float;
+    @private v float;
+    @private q float;
+    @private s float;
+    @private oneminusQ float;
+    @private oneminusQinv float;
+    @private hxm float;
+    @private hx0minusHxm float;
+}
+
+func (z *Zipf) h(x float) float {
+    return math.Exp(z.oneminusQ * math.Log(z.v + x)) * z.oneminusQinv;
+}
+
+func (z *Zipf) hinv(x float) float {
+    return math.Exp(z.oneminusQinv * math.Log(z.oneminusQ * x)) - z.v;
+}
+
+// NewZipf returns a Zipf variate generator producing values k in [0, imax]
+// such that P(k) is proportional to (v + k) ** (-s). Requirements: s > 1 and
+// v >= 1. Returns Optional<*Zipf>.none if the parameters are invalid.
+func NewZipf(r *Rand, s float, v float, imax uint) Optional<*Zipf> {
+    if (s <= 1.0 || v < 1.0 || math.IsNaN(s) || math.IsNaN(v) || math.IsInf(s, 0) || math.IsInf(v, 0)) {
+        return Optional<*Zipf>.none;
+    }
+    z := new(Zipf);
+    z.r = r;
+    z.imax = imax -> float;
+    z.v = v;
+    z.q = s;
+    z.oneminusQ = 1.0 - s;
+    z.oneminusQinv = 1.0 / z.oneminusQ;
+    z.hxm = z.h(z.imax + 0.5);
+    z.hx0minusHxm = z.h(0.5) - math.Exp(math.Log(v) * (-s)) - z.hxm;
+    z.s = 1.0 - z.hinv(z.h(1.5) - math.Exp(-s * math.Log(v + 1.0)));
+    return Optional<*Zipf>.value(z);
+}
+
+// Uint returns a value drawn from the Zipf distribution described by the Zipf
+// object.
+func (z *Zipf) Uint() uint {
+    k := 0.0;
+    for (;;) {
+        r := z.r.Float(); // in [0, 1)
+        ur := z.hxm + r * z.hx0minusHxm;
+        x := z.hinv(ur);
+        k = math.Floor(x + 0.5);
+        if (k - x <= z.s) break;
+        if (ur >= z.h(k + 0.5) - math.Exp(-math.Log(k + z.v) * z.q)) break;
+    }
+    return k -> uint;
+}

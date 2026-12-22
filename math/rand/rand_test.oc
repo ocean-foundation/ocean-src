@@ -1,0 +1,319 @@
+package rand_test;
+
+import "math";
+import "math/rand";
+import "testing";
+
+func assertPanics(t *testing.T, label string, fn func()) {
+    defer func() {
+        if (recover() == null) t.Error(label);
+    }();
+    fn();
+}
+
+@test
+func TestPCGDeterminism(t *testing.T) {
+    p1 := rand.NewPCG(1, 2);
+    p2 := rand.NewPCG(1, 2);
+    for (i := 0; i < 64; i++) {
+        a := p1.Uint();
+        b := p2.Uint();
+        if (a != b) t.Fatalf("PCG mismatch at step {}", i);
+    }
+
+    // Re-seeding reproduces the exact same sequence.
+    p1.Seed(1, 2);
+    p3 := rand.NewPCG(1, 2);
+    for (i := 0; i < 16; i++) {
+        if (p1.Uint() != p3.Uint()) t.Fatalf("PCG Seed mismatch at step {}", i);
+    }
+
+    // Different seeds diverge.
+    p4 := rand.NewPCG(1, 3);
+    if (p3.Uint() == p4.Uint()) t.Error("distinct PCG seeds produced identical output");
+}
+
+@test
+func TestChaCha8DeterminismAndRead(t *testing.T) {
+    seed: [32]u8;
+    for (i := 0; i < 32; i++) seed[i] = (i * 7 + 3) -> u8;
+
+    c1 := rand.NewChaCha8(seed);
+    c2 := rand.NewChaCha8(seed);
+    // Generate > 256 uints to cross the 32-block rekey boundary.
+    for (i := 0; i < 300; i++) {
+        if (c1.Uint() != c2.Uint()) t.Fatalf("ChaCha8 mismatch at step {}", i);
+    }
+
+    // Re-seeding reproduces the exact same sequence.
+    c1.Seed(seed);
+    c3 := rand.NewChaCha8(seed);
+    for (i := 0; i < 32; i++) {
+        if (c1.Uint() != c3.Uint()) t.Fatalf("ChaCha8 Seed mismatch at step {}", i);
+    }
+
+    // Split Read calls produce the exact same byte stream as a single Read.
+    rA := rand.NewChaCha8(seed);
+    rB := rand.NewChaCha8(seed);
+    whole: []u8 = {};
+    for (i := 0; i < 37; i++) whole.append(0);
+    nWhole := rA.Read(&whole).unwrap();
+    if (nWhole != 37) t.Fatalf("expected 37 bytes read, got {}", nWhole);
+
+    sizes := []int{0, 1, 3, 5, 8, 7, 13};
+    offset := 0;
+    for (_, sz := range sizes) {
+        part: []u8 = {};
+        for (k := 0; k < sz; k++) part.append(0);
+        got := rB.Read(&part).unwrap();
+        if (got != sz) t.Fatalf("expected {} bytes read, got {}", sz, got);
+        for (k := 0; k < sz; k++) {
+            if (part[k] != whole[offset + k]) {
+                t.Fatalf("ChaCha8.Read stream mismatch at byte {}", offset + k);
+            }
+        }
+        offset += sz;
+    }
+}
+
+@test
+func TestIntAndUintRanges(t *testing.T) {
+    r := rand.New(rand.NewPCG(42, 99));
+
+    // Int() must produce both negative and positive values.
+    sawNeg := false;
+    sawPos := false;
+    for (i := 0; i < 200; i++) {
+        v := r.Int();
+        if (v < 0) sawNeg = true;
+        if (v > 0) sawPos = true;
+    }
+    if (!sawNeg || !sawPos) t.Error("Int() did not produce both negative and positive values");
+
+    // IntN(n) and UintN(n) bounds.
+    if (r.IntN(1) != 0) t.Error("IntN(1) must be 0");
+    if (r.UintN(1) != 0) t.Error("UintN(1) must be 0");
+    for (_, bound := range []int{2, 7, 16, 100, 1000003}) {
+        for (i := 0; i < 200; i++) {
+            v := r.IntN(bound);
+            if (v < 0 || v >= bound) t.Fatalf("IntN({}) out of range: {}", bound, v);
+        }
+    }
+    for (_, bound := range []uint{2, 7, 16, 100, 1000003}) {
+        for (i := 0; i < 200; i++) {
+            v := r.UintN(bound);
+            if (v >= bound) t.Fatalf("UintN({}) out of range: {}", bound, v);
+        }
+    }
+
+    // Invalid bounds panic.
+    assertPanics(t, "IntN(0) did not panic", func() { r.IntN(0); });
+    assertPanics(t, "IntN(-5) did not panic", func() { r.IntN(-5); });
+    assertPanics(t, "UintN(0) did not panic", func() { r.UintN(0); });
+}
+
+@test
+func TestInt128AndUint128(t *testing.T) {
+    r := rand.New(rand.NewPCG(123, 456));
+    zero128 := 0 -> varint(128);
+    one128 := 1 -> varint(128);
+    bigPos := (1 -> varint(128)) << 80;
+    bigNeg := -bigPos;
+
+    // Int128() must produce both negative and positive values, including
+    // magnitudes beyond 64 bits.
+    sawNeg := false;
+    sawPos := false;
+    sawWide := false;
+    for (i := 0; i < 200; i++) {
+        v := r.Int128();
+        if (v < zero128) sawNeg = true;
+        if (v > zero128) sawPos = true;
+        if (v > bigPos || v < bigNeg) sawWide = true;
+    }
+    if (!sawNeg || !sawPos) t.Error("Int128() did not produce both negative and positive values");
+    if (!sawWide) t.Error("Int128() did not produce values beyond 64-bit range");
+
+    // Int128N and Uint128N bounds, including >64-bit bounds.
+    if (r.Int128N(one128) != zero128) t.Error("Int128N(1) must be 0");
+    if (r.Uint128N(1 -> varuint(128)) != (0 -> varuint(128))) t.Error("Uint128N(1) must be 0");
+
+    uBound := ((1 -> varuint(128)) << 100) + (12345 -> varuint(128));
+    sawHighUint := false;
+    for (i := 0; i < 200; i++) {
+        v := r.Uint128N(uBound);
+        if (v >= uBound) t.Error("Uint128N out of range");
+        if (v > ((1 -> varuint(128)) << 64)) sawHighUint = true;
+    }
+    if (!sawHighUint) t.Error("Uint128N with 100-bit bound never exceeded 2^64");
+
+    iBound := ((1 -> varint(128)) << 90) + (777 -> varint(128));
+    sawHighInt := false;
+    for (i := 0; i < 200; i++) {
+        v := r.Int128N(iBound);
+        if (v < zero128 || v >= iBound) t.Error("Int128N out of range");
+        if (v > ((1 -> varint(128)) << 64)) sawHighInt = true;
+    }
+    if (!sawHighInt) t.Error("Int128N with 90-bit bound never exceeded 2^64");
+
+    // Power-of-two 128-bit bound.
+    pow2 := (1 -> varuint(128)) << 80;
+    for (i := 0; i < 100; i++) {
+        if (r.Uint128N(pow2) >= pow2) t.Error("Uint128N power-of-two out of range");
+    }
+
+    assertPanics(t, "Int128N(0) did not panic", func() { r.Int128N(zero128); });
+    assertPanics(t, "Int128N(-1) did not panic", func() { r.Int128N(-one128); });
+    assertPanics(t, "Uint128N(0) did not panic", func() { r.Uint128N(0 -> varuint(128)); });
+}
+
+@test
+func TestFloatAndFloat128(t *testing.T) {
+    r := rand.New(rand.NewPCG(7, 11));
+
+    sum64 := 0.0;
+    n := 10000;
+    for (i := 0; i < n; i++) {
+        v := r.Float();
+        if (v < 0.0 || v >= 1.0 || math.IsNaN(v)) t.Fatalf("Float() out of [0, 1): {}", v);
+        sum64 += v;
+    }
+    mean64 := sum64 / (n -> float);
+    if (math.Abs(mean64 - 0.5) > 0.02) t.Fatalf("Float() mean {} too far from 0.5", mean64);
+
+    sum128: f128 = 0.0;
+    sawExtraPrecision := false;
+    for (i := 0; i < n; i++) {
+        v := r.Float128();
+        if (v < 0.0 || v >= 1.0) t.Error("Float128() out of [0, 1)");
+        // If Float128 has >53 bits of significand precision, rounding to f64
+        // and back to f128 should differ for almost every sample.
+        if (((v -> float) -> f128) != v) sawExtraPrecision = true;
+        sum128 += v;
+    }
+    if (!sawExtraPrecision) t.Error("Float128() did not exhibit >53-bit significand precision");
+    mean128 := (sum128 / (n -> f128)) -> float;
+    if (math.Abs(mean128 - 0.5) > 0.02) t.Fatalf("Float128() mean {} too far from 0.5", mean128);
+}
+
+@test
+func TestNormAndExpFloat(t *testing.T) {
+    r := rand.New(rand.NewPCG(101, 202));
+    n := 10000;
+
+    sum := 0.0;
+    sumSq := 0.0;
+    sawNeg := false;
+    sawPos := false;
+    for (i := 0; i < n; i++) {
+        v := r.NormFloat();
+        if (!math.IsFinite(v)) t.Error("NormFloat() returned non-finite value");
+        if (v < 0.0) sawNeg = true;
+        if (v > 0.0) sawPos = true;
+        sum += v;
+        sumSq += v * v;
+    }
+    if (!sawNeg || !sawPos) t.Error("NormFloat() did not produce both signs");
+    mean := sum / (n -> float);
+    variance := sumSq / (n -> float) - mean * mean;
+    if (math.Abs(mean) > 0.05) t.Fatalf("NormFloat() mean {} too far from 0", mean);
+    if (math.Abs(variance - 1.0) > 0.08) t.Fatalf("NormFloat() variance {} too far from 1", variance);
+
+    expSum := 0.0;
+    for (i := 0; i < n; i++) {
+        v := r.ExpFloat();
+        if (v <= 0.0 || !math.IsFinite(v)) t.Fatalf("ExpFloat() invalid value: {}", v);
+        expSum += v;
+    }
+    expMean := expSum / (n -> float);
+    if (math.Abs(expMean - 1.0) > 0.05) t.Fatalf("ExpFloat() mean {} too far from 1", expMean);
+}
+
+@test
+func TestZipf(t *testing.T) {
+    r := rand.New(rand.NewPCG(55, 66));
+
+    // Invalid parameters return none.
+    if (rand.NewZipf(r, 1.0, 1.0, 100).hasValue()) t.Error("Zipf s=1 should be none");
+    if (rand.NewZipf(r, 0.5, 1.0, 100).hasValue()) t.Error("Zipf s<1 should be none");
+    if (rand.NewZipf(r, 2.0, 0.5, 100).hasValue()) t.Error("Zipf v<1 should be none");
+    if (rand.NewZipf(r, math.NaN(), 1.0, 100).hasValue()) t.Error("Zipf NaN s should be none");
+    if (rand.NewZipf(r, 2.0, math.Inf(1), 100).hasValue()) t.Error("Zipf Inf v should be none");
+
+    z := rand.NewZipf(r, 1.5, 1.0, 50).unwrap();
+    smallCount := 0;
+    largeCount := 0;
+    for (i := 0; i < 5000; i++) {
+        v := z.Uint();
+        if (v > 50) t.Fatalf("Zipf value {} exceeds imax 50", v);
+        if (v <= 5) smallCount++;
+        if (v >= 40) largeCount++;
+    }
+    if (smallCount <= largeCount * 5) {
+        t.Fatalf("Zipf distribution not skewed as expected: small={} large={}", smallCount, largeCount);
+    }
+}
+
+@test
+func TestPermAndShuffle(t *testing.T) {
+    r := rand.New(rand.NewPCG(314, 159));
+
+    if (len(r.Perm(0)) != 0) t.Error("Perm(0) should be empty");
+    p := r.Perm(25);
+    if (len(p) != 25) t.Fatalf("Perm(25) length {}", len(p));
+    seen: [25]bool;
+    for (_, v := range p) {
+        if (v < 0 || v >= 25) t.Fatalf("Perm value out of range: {}", v);
+        if (seen[v]) t.Fatalf("Perm duplicate value: {}", v);
+        seen[v] = true;
+    }
+
+    items: []int = {};
+    for (i := 0; i < 25; i++) items.append(i);
+    itemsPtr := &items;
+    r.Shuffle(len(items), func(i int, j int) {
+        tmp := (*itemsPtr)[i];
+        (*itemsPtr)[i] = (*itemsPtr)[j];
+        (*itemsPtr)[j] = tmp;
+    });
+    moved := 0;
+    seenShuffle: [25]bool;
+    for (i, v := range items) {
+        if (v != i) moved++;
+        if (v < 0 || v >= 25 || seenShuffle[v]) t.Error("Shuffle corrupted elements");
+        seenShuffle[v] = true;
+    }
+    if (moved == 0) t.Error("Shuffle left all 25 elements in place");
+
+    assertPanics(t, "Perm(-1) did not panic", func() { r.Perm(-1); });
+    assertPanics(t, "Shuffle(-1) did not panic", func() { r.Shuffle(-1, func(i int, j int) {}); });
+}
+
+@test
+func TestGlobalFunctions(t *testing.T) {
+    _ = rand.Int();
+    _ = rand.Uint();
+    _ = rand.Int128();
+    _ = rand.Uint128();
+
+    if (rand.IntN(10) < 0 || rand.IntN(10) >= 10) t.Error("global IntN out of range");
+    if (rand.UintN(10) >= 10) t.Error("global UintN out of range");
+    if (rand.Int128N(10 -> varint(128)) < (0 -> varint(128))) t.Error("global Int128N out of range");
+    if (rand.Uint128N(10 -> varuint(128)) >= (10 -> varuint(128))) t.Error("global Uint128N out of range");
+
+    f := rand.Float();
+    if (f < 0.0 || f >= 1.0) t.Error("global Float out of range");
+    f128 := rand.Float128();
+    if (f128 < 0.0 || f128 >= 1.0) t.Error("global Float128 out of range");
+    if (!math.IsFinite(rand.NormFloat())) t.Error("global NormFloat not finite");
+    if (rand.ExpFloat() <= 0.0) t.Error("global ExpFloat not positive");
+
+    perm := rand.Perm(10);
+    if (len(perm) != 10) t.Error("global Perm length");
+    permPtr := &perm;
+    rand.Shuffle(len(perm), func(i int, j int) {
+        tmp := (*permPtr)[i];
+        (*permPtr)[i] = (*permPtr)[j];
+        (*permPtr)[j] = tmp;
+    });
+}
