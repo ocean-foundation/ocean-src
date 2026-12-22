@@ -84,50 +84,132 @@ func heapsortRange<T>(items *[]T, lo int, hi int, less func(T, T) bool) {
     }
 }
 
+func partitionEqualGeneric<T>(items *[]T, lo int, hi int, pivot T, less func(T, T) bool) int {
+    l := lo;
+    r := hi;
+    for (;;) {
+        for (l < r && !less(pivot, (*items)[l])) l++;
+        for (l < r && less(pivot, (*items)[r - 1])) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := (*items)[l]; (*items)[l] = (*items)[r]; (*items)[r] = tmp;
+        l++;
+    }
+}
+
+func blockPartitionGeneric<T>(items *[]T, lo int, hi int, pivot T, less func(T, T) bool) int {
+    l := lo;
+    r := hi;
+    for (l < r && less((*items)[l], pivot)) l++;
+    if (l == r) return l;
+    for (l < r && !less((*items)[r - 1], pivot)) r--;
+    if (l >= r) return l;
+
+    offL: [64]u8;
+    offR: [64]u8;
+    numL := 0;
+    numR := 0;
+    startL := 0;
+    startR := 0;
+
+    for (r - l >= 128) {
+        if (numL == 0) {
+            startL = 0;
+            for (k := 0; k < 64; k++) {
+                offL[numL] = k->u8;
+                numL += !less((*items)[l + k], pivot) ? 1 : 0;
+            }
+        }
+        if (numR == 0) {
+            startR = 0;
+            for (k := 0; k < 64; k++) {
+                offR[numR] = k->u8;
+                numR += less((*items)[r - 1 - k], pivot) ? 1 : 0;
+            }
+        }
+        num := numL < numR ? numL : numR;
+        if (num > 0) {
+            il := l + offL[startL]->int;
+            ir := r - 1 - offR[startR]->int;
+            tmp := (*items)[il];
+            (*items)[il] = (*items)[ir];
+            for (k := 1; k < num; k++) {
+                il = l + offL[startL + k]->int;
+                (*items)[ir] = (*items)[il];
+                ir = r - 1 - offR[startR + k]->int;
+                (*items)[il] = (*items)[ir];
+            }
+            (*items)[ir] = tmp;
+        }
+        numL -= num;
+        numR -= num;
+        startL += num;
+        startR += num;
+        if (numL == 0) l += 64;
+        if (numR == 0) r -= 64;
+    }
+
+    for (;;) {
+        for (l < r && less((*items)[l], pivot)) l++;
+        for (l < r && !less((*items)[r - 1], pivot)) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := (*items)[l]; (*items)[l] = (*items)[r]; (*items)[r] = tmp;
+        l++;
+    }
+}
+
+func med3IdxGeneric<T>(items *[]T, a int, b int, c int, less func(T, T) bool) int {
+    if (less((*items)[b], (*items)[a])) { t := a; a = b; b = t; }
+    if (less((*items)[c], (*items)[b])) {
+        b = c;
+        if (less((*items)[b], (*items)[a])) b = a;
+    }
+    return b;
+}
+
 func introSortGeneric<T>(items *[]T, lo int, hi int, depth int, less func(T, T) bool) {
+    hasLeft := false;
     for (hi - lo > 24) {
         if (depth == 0) {
             heapsortRange<T>(items, lo, hi, less);
             return;
         }
         depth--;
-        mid := lo + (hi - lo) / 2;
+        n := hi - lo;
+        mid := lo + n / 2;
         last := hi - 1;
-        // Median-of-three pivot selection placed at mid.
-        if (less((*items)[mid], (*items)[lo])) {
-            tmp := (*items)[lo]; (*items)[lo] = (*items)[mid]; (*items)[mid] = tmp;
-        }
-        if (less((*items)[last], (*items)[lo])) {
-            tmp := (*items)[lo]; (*items)[lo] = (*items)[last]; (*items)[last] = tmp;
-        }
-        if (less((*items)[last], (*items)[mid])) {
-            tmp := (*items)[mid]; (*items)[mid] = (*items)[last]; (*items)[last] = tmp;
-        }
-        pivot := (*items)[mid];
-        lt := lo;
-        i := lo;
-        gt := last;
-        for (i <= gt) {
-            if (less((*items)[i], pivot)) {
-                if (i != lt) {
-                    tmp := (*items)[lt]; (*items)[lt] = (*items)[i]; (*items)[i] = tmp;
-                }
-                lt++;
-                i++;
-            } else if (less(pivot, (*items)[i])) {
-                tmp := (*items)[i]; (*items)[i] = (*items)[gt]; (*items)[gt] = tmp;
-                gt--;
-            } else {
-                i++;
-            }
-        }
-        // Elements in [lt, gt] equal pivot; recurse on smaller remaining side for O(log n) stack.
-        if (lt - lo < hi - (gt + 1)) {
-            if (lt - lo > 1) introSortGeneric<T>(items, lo, lt, depth, less);
-            lo = gt + 1;
+        pivIdx := 0;
+        if (n > 128) {
+            s := n / 8;
+            m1 := med3IdxGeneric<T>(items, lo, lo + s, lo + 2 * s, less);
+            m2 := med3IdxGeneric<T>(items, mid - s, mid, mid + s, less);
+            m3 := med3IdxGeneric<T>(items, last - 2 * s, last - s, last, less);
+            pivIdx = med3IdxGeneric<T>(items, m1, m2, m3, less);
         } else {
-            if (hi - (gt + 1) > 1) introSortGeneric<T>(items, gt + 1, hi, depth, less);
-            hi = lt;
+            pivIdx = med3IdxGeneric<T>(items, lo, mid, last, less);
+        }
+        pivot := (*items)[pivIdx];
+
+        if (hasLeft && !less((*items)[lo - 1], pivot)) {
+            lo = partitionEqualGeneric<T>(items, lo, hi, pivot, less);
+            continue;
+        }
+
+        (*items)[pivIdx] = (*items)[lo];
+        (*items)[lo] = pivot;
+        split := blockPartitionGeneric<T>(items, lo + 1, hi, pivot, less);
+        pivPos := split - 1;
+        (*items)[lo] = (*items)[pivPos];
+        (*items)[pivPos] = pivot;
+
+        if (pivPos - lo < hi - (pivPos + 1)) {
+            if (pivPos - lo > 1) introSortGeneric<T>(items, lo, pivPos, depth, less);
+            lo = pivPos + 1;
+            hasLeft = true;
+        } else {
+            if (hi - (pivPos + 1) > 1) introSortGeneric<T>(items, pivPos + 1, hi, depth, less);
+            hi = pivPos;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -209,42 +291,138 @@ func heapsortInts(buf buffer<int>, lo int, hi int) {
     }
 }
 
+func partitionEqualInts(buf buffer<int>, lo int, hi int, pivot int) int {
+    l := lo;
+    r := hi;
+    for (;;) {
+        for (l < r && buf[l] == pivot) l++;
+        for (l < r && buf[r - 1] != pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func blockPartitionInts(buf buffer<int>, lo int, hi int, pivot int) int {
+    l := lo;
+    r := hi;
+    // Advance pointers past already-partitioned elements at the edges.
+    for (l < r && buf[l] < pivot) l++;
+    if (l == r) return l;
+    for (l < r && buf[r - 1] >= pivot) r--;
+    if (l >= r) return l;
+
+    offL: [64]u8;
+    offR: [64]u8;
+    numL := 0;
+    numR := 0;
+    startL := 0;
+    startR := 0;
+
+    for (r - l >= 128) {
+        if (numL == 0) {
+            startL = 0;
+            for (k := 0; k < 64; k++) {
+                offL[numL] = k->u8;
+                numL += buf[l + k] >= pivot ? 1 : 0;
+            }
+        }
+        if (numR == 0) {
+            startR = 0;
+            for (k := 0; k < 64; k++) {
+                offR[numR] = k->u8;
+                numR += buf[r - 1 - k] < pivot ? 1 : 0;
+            }
+        }
+        num := numL < numR ? numL : numR;
+        if (num > 0) {
+            // Cyclic swap saves 1/3 of memory traffic compared to pairwise swaps.
+            il := l + offL[startL]->int;
+            ir := r - 1 - offR[startR]->int;
+            tmp := buf[il];
+            buf[il] = buf[ir];
+            for (k := 1; k < num; k++) {
+                il = l + offL[startL + k]->int;
+                buf[ir] = buf[il];
+                ir = r - 1 - offR[startR + k]->int;
+                buf[il] = buf[ir];
+            }
+            buf[ir] = tmp;
+        }
+        numL -= num;
+        numR -= num;
+        startL += num;
+        startR += num;
+        if (numL == 0) l += 64;
+        if (numR == 0) r -= 64;
+    }
+
+    // Finish remaining elements (< 128) with scalar Hoare scan.
+    for (;;) {
+        for (l < r && buf[l] < pivot) l++;
+        for (l < r && buf[r - 1] >= pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func med3IdxInts(buf buffer<int>, a int, b int, c int) int {
+    if (buf[b] < buf[a]) { t := a; a = b; b = t; }
+    if (buf[c] < buf[b]) {
+        b = c;
+        if (buf[b] < buf[a]) b = a;
+    }
+    return b;
+}
+
 func introSortInts(buf buffer<int>, lo int, hi int, depth int) {
+    hasLeft := false;
     for (hi - lo > 24) {
         if (depth == 0) {
             heapsortInts(buf, lo, hi);
             return;
         }
         depth--;
-        mid := lo + (hi - lo) / 2;
+        n := hi - lo;
+        mid := lo + n / 2;
         last := hi - 1;
-        if (buf[mid] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[mid]; buf[mid] = tmp; }
-        if (buf[last] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[last]; buf[last] = tmp; }
-        if (buf[last] < buf[mid]) { tmp := buf[mid]; buf[mid] = buf[last]; buf[last] = tmp; }
-        pivot := buf[mid];
-        lt := lo;
-        i := lo;
-        gt := last;
-        for (i <= gt) {
-            v := buf[i];
-            if (v < pivot) {
-                if (i != lt) { buf[i] = buf[lt]; buf[lt] = v; }
-                lt++;
-                i++;
-            } else if (pivot < v) {
-                buf[i] = buf[gt];
-                buf[gt] = v;
-                gt--;
-            } else {
-                i++;
-            }
-        }
-        if (lt - lo < hi - (gt + 1)) {
-            if (lt - lo > 1) introSortInts(buf, lo, lt, depth);
-            lo = gt + 1;
+        pivIdx := 0;
+        if (n > 128) {
+            s := n / 8;
+            m1 := med3IdxInts(buf, lo, lo + s, lo + 2 * s);
+            m2 := med3IdxInts(buf, mid - s, mid, mid + s);
+            m3 := med3IdxInts(buf, last - 2 * s, last - s, last);
+            pivIdx = med3IdxInts(buf, m1, m2, m3);
         } else {
-            if (hi - (gt + 1) > 1) introSortInts(buf, gt + 1, hi, depth);
-            hi = lt;
+            pivIdx = med3IdxInts(buf, lo, mid, last);
+        }
+        pivot := buf[pivIdx];
+
+        // If pivot equals the predecessor element, all elements <= pivot are equal to pivot.
+        if (hasLeft && buf[lo - 1] == pivot) {
+            lo = partitionEqualInts(buf, lo, hi, pivot);
+            continue;
+        }
+
+        // Move pivot to lo, partition [lo+1, hi), then restore pivot.
+        buf[pivIdx] = buf[lo];
+        buf[lo] = pivot;
+        split := blockPartitionInts(buf, lo + 1, hi, pivot);
+        pivPos := split - 1;
+        buf[lo] = buf[pivPos];
+        buf[pivPos] = pivot;
+
+        // Recurse on smaller side for O(log n) stack depth.
+        if (pivPos - lo < hi - (pivPos + 1)) {
+            if (pivPos - lo > 1) introSortInts(buf, lo, pivPos, depth);
+            lo = pivPos + 1;
+            hasLeft = true;
+        } else {
+            if (hi - (pivPos + 1) > 1) introSortInts(buf, pivPos + 1, hi, depth);
+            hi = pivPos;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -290,42 +468,132 @@ func heapsortFloats(buf buffer<float>, lo int, hi int) {
     }
 }
 
+func partitionEqualFloats(buf buffer<float>, lo int, hi int, pivot float) int {
+    l := lo;
+    r := hi;
+    for (;;) {
+        for (l < r && buf[l] == pivot) l++;
+        for (l < r && buf[r - 1] != pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func blockPartitionFloats(buf buffer<float>, lo int, hi int, pivot float) int {
+    l := lo;
+    r := hi;
+    for (l < r && buf[l] < pivot) l++;
+    if (l == r) return l;
+    for (l < r && buf[r - 1] >= pivot) r--;
+    if (l >= r) return l;
+
+    offL: [64]u8;
+    offR: [64]u8;
+    numL := 0;
+    numR := 0;
+    startL := 0;
+    startR := 0;
+
+    for (r - l >= 128) {
+        if (numL == 0) {
+            startL = 0;
+            for (k := 0; k < 64; k++) {
+                offL[numL] = k->u8;
+                numL += buf[l + k] >= pivot ? 1 : 0;
+            }
+        }
+        if (numR == 0) {
+            startR = 0;
+            for (k := 0; k < 64; k++) {
+                offR[numR] = k->u8;
+                numR += buf[r - 1 - k] < pivot ? 1 : 0;
+            }
+        }
+        num := numL < numR ? numL : numR;
+        if (num > 0) {
+            il := l + offL[startL]->int;
+            ir := r - 1 - offR[startR]->int;
+            tmp := buf[il];
+            buf[il] = buf[ir];
+            for (k := 1; k < num; k++) {
+                il = l + offL[startL + k]->int;
+                buf[ir] = buf[il];
+                ir = r - 1 - offR[startR + k]->int;
+                buf[il] = buf[ir];
+            }
+            buf[ir] = tmp;
+        }
+        numL -= num;
+        numR -= num;
+        startL += num;
+        startR += num;
+        if (numL == 0) l += 64;
+        if (numR == 0) r -= 64;
+    }
+
+    for (;;) {
+        for (l < r && buf[l] < pivot) l++;
+        for (l < r && buf[r - 1] >= pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := buf[l]; buf[l] = buf[r]; buf[r] = tmp;
+        l++;
+    }
+}
+
+func med3IdxFloats(buf buffer<float>, a int, b int, c int) int {
+    if (buf[b] < buf[a]) { t := a; a = b; b = t; }
+    if (buf[c] < buf[b]) {
+        b = c;
+        if (buf[b] < buf[a]) b = a;
+    }
+    return b;
+}
+
 func introSortFloats(buf buffer<float>, lo int, hi int, depth int) {
+    hasLeft := false;
     for (hi - lo > 24) {
         if (depth == 0) {
             heapsortFloats(buf, lo, hi);
             return;
         }
         depth--;
-        mid := lo + (hi - lo) / 2;
+        n := hi - lo;
+        mid := lo + n / 2;
         last := hi - 1;
-        if (buf[mid] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[mid]; buf[mid] = tmp; }
-        if (buf[last] < buf[lo]) { tmp := buf[lo]; buf[lo] = buf[last]; buf[last] = tmp; }
-        if (buf[last] < buf[mid]) { tmp := buf[mid]; buf[mid] = buf[last]; buf[last] = tmp; }
-        pivot := buf[mid];
-        lt := lo;
-        i := lo;
-        gt := last;
-        for (i <= gt) {
-            v := buf[i];
-            if (v < pivot) {
-                if (i != lt) { buf[i] = buf[lt]; buf[lt] = v; }
-                lt++;
-                i++;
-            } else if (pivot < v) {
-                buf[i] = buf[gt];
-                buf[gt] = v;
-                gt--;
-            } else {
-                i++;
-            }
-        }
-        if (lt - lo < hi - (gt + 1)) {
-            if (lt - lo > 1) introSortFloats(buf, lo, lt, depth);
-            lo = gt + 1;
+        pivIdx := 0;
+        if (n > 128) {
+            s := n / 8;
+            m1 := med3IdxFloats(buf, lo, lo + s, lo + 2 * s);
+            m2 := med3IdxFloats(buf, mid - s, mid, mid + s);
+            m3 := med3IdxFloats(buf, last - 2 * s, last - s, last);
+            pivIdx = med3IdxFloats(buf, m1, m2, m3);
         } else {
-            if (hi - (gt + 1) > 1) introSortFloats(buf, gt + 1, hi, depth);
-            hi = lt;
+            pivIdx = med3IdxFloats(buf, lo, mid, last);
+        }
+        pivot := buf[pivIdx];
+
+        if (hasLeft && buf[lo - 1] == pivot) {
+            lo = partitionEqualFloats(buf, lo, hi, pivot);
+            continue;
+        }
+
+        buf[pivIdx] = buf[lo];
+        buf[lo] = pivot;
+        split := blockPartitionFloats(buf, lo + 1, hi, pivot);
+        pivPos := split - 1;
+        buf[lo] = buf[pivPos];
+        buf[pivPos] = pivot;
+
+        if (pivPos - lo < hi - (pivPos + 1)) {
+            if (pivPos - lo > 1) introSortFloats(buf, lo, pivPos, depth);
+            lo = pivPos + 1;
+            hasLeft = true;
+        } else {
+            if (hi - (pivPos + 1) > 1) introSortFloats(buf, pivPos + 1, hi, depth);
+            hi = pivPos;
         }
     }
     for (i := lo + 1; i < hi; i++) {
@@ -383,40 +651,132 @@ func heapsortStrings(items *[]string, lo int, hi int) {
     }
 }
 
+func partitionEqualStrings(items *[]string, lo int, hi int, pivot string) int {
+    l := lo;
+    r := hi;
+    for (;;) {
+        for (l < r && (*items)[l] == pivot) l++;
+        for (l < r && (*items)[r - 1] != pivot) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := (*items)[l]; (*items)[l] = (*items)[r]; (*items)[r] = tmp;
+        l++;
+    }
+}
+
+func blockPartitionStrings(items *[]string, lo int, hi int, pivot string) int {
+    l := lo;
+    r := hi;
+    for (l < r && (*items)[l] < pivot) l++;
+    if (l == r) return l;
+    for (l < r && !((*items)[r - 1] < pivot)) r--;
+    if (l >= r) return l;
+
+    offL: [64]u8;
+    offR: [64]u8;
+    numL := 0;
+    numR := 0;
+    startL := 0;
+    startR := 0;
+
+    for (r - l >= 128) {
+        if (numL == 0) {
+            startL = 0;
+            for (k := 0; k < 64; k++) {
+                offL[numL] = k->u8;
+                numL += !((*items)[l + k] < pivot) ? 1 : 0;
+            }
+        }
+        if (numR == 0) {
+            startR = 0;
+            for (k := 0; k < 64; k++) {
+                offR[numR] = k->u8;
+                numR += (*items)[r - 1 - k] < pivot ? 1 : 0;
+            }
+        }
+        num := numL < numR ? numL : numR;
+        if (num > 0) {
+            il := l + offL[startL]->int;
+            ir := r - 1 - offR[startR]->int;
+            tmp := (*items)[il];
+            (*items)[il] = (*items)[ir];
+            for (k := 1; k < num; k++) {
+                il = l + offL[startL + k]->int;
+                (*items)[ir] = (*items)[il];
+                ir = r - 1 - offR[startR + k]->int;
+                (*items)[il] = (*items)[ir];
+            }
+            (*items)[ir] = tmp;
+        }
+        numL -= num;
+        numR -= num;
+        startL += num;
+        startR += num;
+        if (numL == 0) l += 64;
+        if (numR == 0) r -= 64;
+    }
+
+    for (;;) {
+        for (l < r && (*items)[l] < pivot) l++;
+        for (l < r && !((*items)[r - 1] < pivot)) r--;
+        if (l >= r) return l;
+        r--;
+        tmp := (*items)[l]; (*items)[l] = (*items)[r]; (*items)[r] = tmp;
+        l++;
+    }
+}
+
+func med3IdxStrings(items *[]string, a int, b int, c int) int {
+    if ((*items)[b] < (*items)[a]) { t := a; a = b; b = t; }
+    if ((*items)[c] < (*items)[b]) {
+        b = c;
+        if ((*items)[b] < (*items)[a]) b = a;
+    }
+    return b;
+}
+
 func introSortStrings(items *[]string, lo int, hi int, depth int) {
+    hasLeft := false;
     for (hi - lo > 24) {
         if (depth == 0) {
             heapsortStrings(items, lo, hi);
             return;
         }
         depth--;
-        mid := lo + (hi - lo) / 2;
+        n := hi - lo;
+        mid := lo + n / 2;
         last := hi - 1;
-        if ((*items)[mid] < (*items)[lo]) { tmp := (*items)[lo]; (*items)[lo] = (*items)[mid]; (*items)[mid] = tmp; }
-        if ((*items)[last] < (*items)[lo]) { tmp := (*items)[lo]; (*items)[lo] = (*items)[last]; (*items)[last] = tmp; }
-        if ((*items)[last] < (*items)[mid]) { tmp := (*items)[mid]; (*items)[mid] = (*items)[last]; (*items)[last] = tmp; }
-        pivot := (*items)[mid];
-        lt := lo;
-        i := lo;
-        gt := last;
-        for (i <= gt) {
-            if ((*items)[i] < pivot) {
-                if (i != lt) { tmp := (*items)[lt]; (*items)[lt] = (*items)[i]; (*items)[i] = tmp; }
-                lt++;
-                i++;
-            } else if (pivot < (*items)[i]) {
-                tmp := (*items)[i]; (*items)[i] = (*items)[gt]; (*items)[gt] = tmp;
-                gt--;
-            } else {
-                i++;
-            }
-        }
-        if (lt - lo < hi - (gt + 1)) {
-            if (lt - lo > 1) introSortStrings(items, lo, lt, depth);
-            lo = gt + 1;
+        pivIdx := 0;
+        if (n > 128) {
+            s := n / 8;
+            m1 := med3IdxStrings(items, lo, lo + s, lo + 2 * s);
+            m2 := med3IdxStrings(items, mid - s, mid, mid + s);
+            m3 := med3IdxStrings(items, last - 2 * s, last - s, last);
+            pivIdx = med3IdxStrings(items, m1, m2, m3);
         } else {
-            if (hi - (gt + 1) > 1) introSortStrings(items, gt + 1, hi, depth);
-            hi = lt;
+            pivIdx = med3IdxStrings(items, lo, mid, last);
+        }
+        pivot := (*items)[pivIdx];
+
+        if (hasLeft && (*items)[lo - 1] == pivot) {
+            lo = partitionEqualStrings(items, lo, hi, pivot);
+            continue;
+        }
+
+        (*items)[pivIdx] = (*items)[lo];
+        (*items)[lo] = pivot;
+        split := blockPartitionStrings(items, lo + 1, hi, pivot);
+        pivPos := split - 1;
+        (*items)[lo] = (*items)[pivPos];
+        (*items)[pivPos] = pivot;
+
+        if (pivPos - lo < hi - (pivPos + 1)) {
+            if (pivPos - lo > 1) introSortStrings(items, lo, pivPos, depth);
+            lo = pivPos + 1;
+            hasLeft = true;
+        } else {
+            if (hi - (pivPos + 1) > 1) introSortStrings(items, pivPos + 1, hi, depth);
+            hi = pivPos;
         }
     }
     for (i := lo + 1; i < hi; i++) {
