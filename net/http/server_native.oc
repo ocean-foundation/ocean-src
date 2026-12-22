@@ -501,8 +501,8 @@ func (st *serverState) setShuttingDownLocked() {
 
 func (st *serverState) addConn(delta int) {
     st.mutex.Lock();
+    defer st.mutex.Unlock();
     st.activeConns += delta;
-    st.mutex.Unlock();
 }
 
 func (st *serverState) activeCount() int {
@@ -914,12 +914,6 @@ func (st *serverState) startServing() (i64, bool, string) {
     return st.fd, st.isIPv6, "";
 }
 
-func (st *serverState) setServing(v bool) {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.serving = v;
-}
-
 func (st *serverState) setTLSCtx(ctx *tlsServerContext) {
     st.mutex.Lock();
     defer st.mutex.Unlock();
@@ -935,17 +929,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     if (startErr != "") return Result<bool>.error(startErr);
 
     tlsCtx := zero(*tlsServerContext);
-    if (useTLS) {
-        ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
-        if (ctxRes.hasError()) {
-            st.setServing(false);
-            serverClose(s);
-            return Result<bool>.error(ctxRes.error());
-        }
-        tlsCtx = ctxRes.unwrap();
-        st.setTLSCtx(tlsCtx);
-    }
-
+    tlsCtxPtr := &tlsCtx;
     workers := []int{};
     workersPtr := &workers;
     defer func() {
@@ -961,8 +945,18 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         st.tlsCtx = zero(*tlsServerContext);
         st.mutex.Unlock();
         awaitAllWorkers(workersPtr);
-        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+        if (*tlsCtxPtr != zero(*tlsServerContext)) (*tlsCtxPtr).close();
     }();
+
+    if (useTLS) {
+        ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
+        if (ctxRes.hasError()) {
+            st.markClosed();
+            return Result<bool>.error(ctxRes.error());
+        }
+        tlsCtx = ctxRes.unwrap();
+        st.setTLSCtx(tlsCtx);
+    }
 
     handler := s.Handler;
     if (handler == null) handler = &DefaultServeMux;
@@ -1054,30 +1048,24 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     }
 }
 
-func (st *serverState) beginClose() i64 {
+func (st *serverState) closeIdleListener(closeAll bool) {
+    lfd: i64 = -1;
+    lfdPtr := &lfd;
+    defer func() {
+        if (*lfdPtr >= 0) {
+            sockClose(*lfdPtr);
+            st.clearListenerClosing();
+        }
+    }();
     st.mutex.Lock();
     defer st.mutex.Unlock();
-    st.setClosedLocked();
-    lfd: i64 = -1;
+    if (closeAll) st.setClosedLocked();
+    else st.setShuttingDownLocked();
     if (!st.serving && st.fd >= 0) {
-        lfd = st.fd;
+        *lfdPtr = st.fd;
         st.fd = -1;
         st.listenerClosing = true;
     }
-    return lfd;
-}
-
-func (st *serverState) beginShutdown() i64 {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.setShuttingDownLocked();
-    lfd: i64 = -1;
-    if (!st.serving && st.fd >= 0) {
-        lfd = st.fd;
-        st.fd = -1;
-        st.listenerClosing = true;
-    }
-    return lfd;
 }
 
 func (st *serverState) markClosed() {
@@ -1092,16 +1080,9 @@ func (st *serverState) clearListenerClosing() {
     st.listenerClosing = false;
 }
 
-func (st *serverState) finishCloseListener(lfd i64) {
-    if (lfd < 0) return;
-    defer st.clearListenerClosing();
-    sockClose(lfd);
-}
-
 func serverClose(s *Server) Result<bool> {
     st := ensureServerState(s);
-    lfd := st.beginClose();
-    st.finishCloseListener(lfd);
+    st.closeIdleListener(true);
     for (st.hasOpenListener()) {
         time.Sleep(2 * time.Millisecond);
     }
@@ -1110,8 +1091,7 @@ func serverClose(s *Server) Result<bool> {
 
 func serverShutdown(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
-    lfd := st.beginShutdown();
-    st.finishCloseListener(lfd);
+    st.closeIdleListener(false);
     deadline := deadlineFor(timeout);
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
