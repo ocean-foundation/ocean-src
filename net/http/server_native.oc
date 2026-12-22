@@ -23,7 +23,22 @@ func (l *stripedRWLock) rlock() int {
 }
 func (l *stripedRWLock) runlock(stripe int) { l.stripes[stripe].m.Unlock(); }
 func (l *stripedRWLock) wlock() {
-    for (i := 0; i < rwLockStripes; i++) l.stripes[i].m.Lock();
+    acquired := 0;
+    acquiredPtr := &acquired;
+    done := false;
+    donePtr := &done;
+    defer func() {
+        if (!(*donePtr)) {
+            for (i := *acquiredPtr - 1; i >= 0; i--) {
+                l.stripes[i].m.Unlock();
+            }
+        }
+    }();
+    for (i := 0; i < rwLockStripes; i++) {
+        l.stripes[i].m.Lock();
+        *acquiredPtr = i + 1;
+    }
+    *donePtr = true;
 }
 func (l *stripedRWLock) wunlock() {
     for (i := rwLockStripes - 1; i >= 0; i--) l.stripes[i].m.Unlock();
@@ -389,6 +404,7 @@ func sockSetNoDelay(fd i64) {
 
 func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
     for (;;) {
+        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
         if (deadline > 0 && time.Monotonic() >= deadline) return -2;
         @target(linux, macos) {
             n := extern.recv(fd -> i32, buf, size -> uint, 0);
@@ -415,6 +431,7 @@ func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
     sent := 0;
     total := len(data);
     for (sent < total) {
+        if (state.isClosed()) return false;
         if (deadline > 0 && time.Monotonic() >= deadline) return false;
         chunk := total - sent;
         if (chunk > 65536) chunk = 65536;
