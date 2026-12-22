@@ -152,7 +152,19 @@ struct muxEntry {
     host string;
     pattern string;
     hasWildcard bool;
+    exactPath bool;
+    nonCatchAll bool;
+    literals int;
+    totalSegs int;
+    segments []string;
     handler Handler;
+}
+
+struct muxSnapshot {
+    entries []muxEntry;
+    exactMethod map[string]int;
+    exactAny map[string]int;
+    hasHostRules bool;
 }
 
 // ServeMux is an HTTP request multiplexer that matches incoming request URLs
@@ -162,6 +174,7 @@ struct muxEntry {
 struct ServeMux {
     @private lock muxLock;
     @private entries []muxEntry;
+    @private snap *muxSnapshot;
 }
 
 // NewServeMux allocates and returns a new ServeMux.
@@ -186,6 +199,25 @@ func splitPattern(pattern string) (string, string, string) {
     return method, host, path;
 }
 
+func buildMuxSnapshot(entries []muxEntry) *muxSnapshot {
+    s := new(muxSnapshot);
+    s.entries = entries;
+    s.exactMethod = make(map[string]int);
+    s.exactAny = make(map[string]int);
+    for (i := 0; i < len(entries); i++) {
+        e := entries[i];
+        if (e.host != "") s.hasHostRules = true;
+        if (e.host == "" && !e.hasWildcard && e.exactPath) {
+            if (e.method != "") {
+                s.exactMethod[e.method + " " + e.pattern] = i;
+            } else {
+                s.exactAny[e.pattern] = i;
+            }
+        }
+    }
+    return s;
+}
+
 // Handle registers the handler for the given pattern.
 // Patterns may optionally begin with an HTTP method followed by a space
 // ("GET /items"), a host ("example.com/api/"), and named wildcards
@@ -196,14 +228,31 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
     method, host, path := splitPattern(pattern);
     if (len(path) == 0 || path[0] != '/') panic "http: pattern path must begin with /";
     hasWild := index(path, "{") >= 0;
+    segs := splitSegments(path);
+    exactPath := !hasWild && path[len(path) - 1] != '/';
+    entry := muxEntry{
+        method: method,
+        host: host,
+        pattern: path,
+        hasWildcard: hasWild,
+        exactPath: exactPath,
+        nonCatchAll: exactPath,
+        literals: len(segs),
+        totalSegs: len(segs),
+        segments: segs,
+        handler: handler
+    };
     m.lock.lock(); defer m.lock.unlock();
+    replaced := false;
     for (i := 0; i < len(m.entries); i++) {
         if (m.entries[i].method == method && m.entries[i].host == host && m.entries[i].pattern == path) {
-            m.entries[i].handler = handler;
-            return;
+            m.entries[i] = entry;
+            replaced = true;
+            break;
         }
     }
-    m.entries.append(muxEntry{method: method, host: host, pattern: path, hasWildcard: hasWild, handler: handler});
+    if (!replaced) m.entries.append(entry);
+    m.snap = buildMuxSnapshot(m.entries);
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -227,36 +276,46 @@ func splitSegments(p string) []string {
     return segs;
 }
 
-// matchWildcardPattern matches pattern containing {name} or trailing {name...}
-// against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
-func matchWildcardPattern(pattern string, path string) (bool, int, int, bool, map[string]string) {
-    params := make(map[string]string);
-    pSegs := splitSegments(pattern);
+// matchWildcardSegments matches pre-split pattern segments containing {name} or
+// trailing {name...} against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
+func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, map[string]string) {
     rSegs := splitSegments(path);
     literals := 0;
+    // Fast pre-check before allocating params map.
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
-            inner := ps[1:len(ps) - 1];
-            if (len(inner) > 3 && inner[len(inner) - 3:] == "...") {
-                name := inner[:len(inner) - 3];
-                if (i != len(pSegs) - 1) return false, 0, 0, false, params;
+            if (len(ps) > 5 && ps[len(ps) - 4:len(ps) - 1] == "...") {
+                if (i != len(pSegs) - 1) return false, 0, 0, false, make(map[string]string);
+                params := make(map[string]string);
+                for (k := 0; k < i; k++) {
+                    ks := pSegs[k];
+                    if (len(ks) >= 3 && ks[0] == '{' && ks[len(ks) - 1] == '}') {
+                        params[ks[1:len(ks) - 1]] = rSegs[k];
+                    }
+                }
                 rest := "";
                 for (j := i; j < len(rSegs); j++) {
                     if (j > i) rest += "/";
                     rest += rSegs[j];
                 }
-                params[name] = rest;
+                params[ps[1:len(ps) - 4]] = rest;
                 return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, params;
-            params[inner] = rSegs[i];
+            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, make(map[string]string);
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, params;
+        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, make(map[string]string);
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, params;
+    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, make(map[string]string);
+    params := make(map[string]string);
+    for (i := 0; i < len(pSegs); i++) {
+        ps := pSegs[i];
+        if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
+            params[ps[1:len(ps) - 1]] = rSegs[i];
+        }
+    }
     return true, literals, len(pSegs), false, params;
 }
 
@@ -328,10 +387,34 @@ func appendUnique(list *[]string, item string) {
 }
 
 func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string) {
+    emptyParams: map[string]string;
+    snap := m.snap;
+    if (snap == zero(*muxSnapshot)) {
+        return NotFoundHandler(), "", emptyParams;
+    }
     path := requestPath(r);
     method := r.Method;
-    reqHost := r.Host != "" ? r.Host : r.Header.Get("Host");
-    m.lock.lock();
+
+    // Lock-free O(1) fast path for exact routes when no host-specific rules exist.
+    // Exact path matches always outrank wildcard and subtree prefix patterns.
+    if (!snap.hasHostRules) {
+        idx, ok := snap.exactMethod[method + " " + path];
+        if (ok) {
+            return snap.entries[idx].handler, snap.entries[idx].pattern, emptyParams;
+        }
+        if (method == MethodHead) {
+            idx2, ok2 := snap.exactMethod["GET " + path];
+            if (ok2) {
+                return snap.entries[idx2].handler, snap.entries[idx2].pattern, emptyParams;
+            }
+        }
+        idxAny, okAny := snap.exactAny[path];
+        if (okAny) {
+            return snap.entries[idxAny].handler, snap.entries[idxAny].pattern, emptyParams;
+        }
+    }
+
+    reqHost := r.Host != "" ? r.Host : headerGet(&r.Header, "Host");
     bestIdx := -1;
     bestHostMatch := false;
     bestExactPath := false;
@@ -339,37 +422,33 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     bestNonCatchAll := false;
     bestSegs := -1;
     bestRank := -1;
-    bestParams := make(map[string]string);
+    bestParams: map[string]string;
     allowed := []string{};
-    for (i := 0; i < len(m.entries); i++) {
-        e := m.entries[i];
+    for (i := 0; i < len(snap.entries); i++) {
+        e := snap.entries[i];
         if (!hostMatches(e.host, reqHost)) continue;
-        matched := false;
         exactPath := false;
         literals := 0;
         nonCatchAll := false;
         totalSegs := 0;
-        params := make(map[string]string);
+        hasParams := false;
+        params: map[string]string;
         if (e.hasWildcard) {
-            ok, lits, segs, catchAll, p := matchWildcardPattern(e.pattern, path);
+            ok, lits, segs, catchAll, p := matchWildcardSegments(e.segments, path);
             if (!ok) continue;
-            matched = true;
             exactPath = false;
             literals = lits;
             nonCatchAll = !catchAll;
             totalSegs = segs;
             params = p;
+            hasParams = true;
         } else {
             if (!pathMatches(e.pattern, path)) continue;
-            matched = true;
-            exactPath = e.pattern[len(e.pattern) - 1] != '/';
-            segs := splitSegments(e.pattern);
-            literals = len(segs);
-            // Subtree "/" matches behave like a catch-all below their literal prefix.
-            nonCatchAll = exactPath;
-            totalSegs = len(segs);
+            exactPath = e.exactPath;
+            literals = e.literals;
+            nonCatchAll = e.nonCatchAll;
+            totalSegs = e.totalSegs;
         }
-        if (!matched) continue;
         rank := 0;
         if (e.method != "") {
             if (e.method == method) {
@@ -399,16 +478,13 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
             bestNonCatchAll = nonCatchAll;
             bestSegs = totalSegs;
             bestRank = rank;
-            bestParams = params;
+            if (hasParams) bestParams = params;
+            else bestParams = emptyParams;
         }
     }
     if (bestIdx >= 0) {
-        h := m.entries[bestIdx].handler;
-        pat := m.entries[bestIdx].pattern;
-        m.lock.unlock();
-        return h, pat, bestParams;
+        return snap.entries[bestIdx].handler, snap.entries[bestIdx].pattern, bestParams;
     }
-    m.lock.unlock();
     if (len(allowed) > 0) {
         allowHeader := "";
         for (i, a := range allowed) {
@@ -420,9 +496,9 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
             w.Header().Set("Allow", allowVal);
             Error(w, "405 method not allowed", StatusMethodNotAllowed);
         };
-        return fn -> HandlerFunc, "", bestParams;
+        return fn -> HandlerFunc, "", emptyParams;
     }
-    return NotFoundHandler(), "", bestParams;
+    return NotFoundHandler(), "", emptyParams;
 }
 
 // Handler returns the handler to use for the given request, along with the
