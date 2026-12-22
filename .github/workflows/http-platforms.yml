@@ -235,19 +235,36 @@ jobs:
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: riscv64
+      - name: Select RISC-V container image
+        id: riscv64-image
+        run: |
+          if docker image inspect ocean-local/riscv64-ubuntu-24.04:http-platforms >/dev/null 2>&1; then
+            echo "image=ocean-local/riscv64-ubuntu-24.04:http-platforms" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=riscv64/ubuntu:24.04" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and run in RISC-V64 Linux
         uses: uraimo/run-on-arch-action@v3
         with:
           arch: none
           distro: none
-          base_image: --platform=linux/riscv64 riscv64/ubuntu:26.04
+          base_image: --platform=linux/riscv64 ${{ steps.riscv64-image.outputs.image }}
           install: |
-            apt-get update
-            apt-get install -y clang-21 lld-21 llvm-21 binutils libffi-dev libcurl4-openssl-dev openssl make pkg-config python3
+            PKGS="clang-19 lld-19 llvm-19 libclang-rt-19-dev binutils libffi-dev libcurl4-openssl-dev openssl make pkg-config python3"
+            WANT_PKGS="$(printf '%s\n' $PKGS | sort -u | xargs)"
+            HAVE_PKGS="$(cat /etc/ocean-prebaked-packages 2>/dev/null || true)"
+            if [ "$WANT_PKGS" != "$HAVE_PKGS" ]; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y $PKGS
+            fi
           run: |
             set -eu
             mkdir -p /tmp/ocean-tools
-            for tool in clang wasm-ld ld.lld llvm-ar llvm-ranlib; do ln -sf "/usr/bin/$tool-21" "/tmp/ocean-tools/$tool"; done
+            for tool in clang wasm-ld ld.lld llvm-ar llvm-ranlib llvm-link opt llvm-objcopy; do
+              if [ -x "/usr/bin/$tool-19" ]; then
+                ln -sf "/usr/bin/$tool-19" "/tmp/ocean-tools/$tool"
+              fi
+            done
             export PATH="/tmp/ocean-tools:$PATH" PYTHONUTF8=1
             export OCEAN_HTTP_BUILD_TIMEOUT=900
             clang --version
