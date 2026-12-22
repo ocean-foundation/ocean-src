@@ -38,7 +38,7 @@ func main() {
   values in `[0, n)` and panic if `n <= 0` (or `n == 0` for unsigned).
 - **`Float()` and `Float128()`** return uniform values in `[0.0, 1.0)` using
   53 and 113 bits of significand precision respectively.
-- **`PCG`** implements PCG-XSL-RR-128/64. **`ChaCha8`** implements a
+- **`PCG`** implements PCG-DXSM (matching Go's `math/rand/v2.PCG`). **`ChaCha8`** implements a
   ChaCha8-based generator with periodic rekeying and a `Read(*[]u8) Result<int>`
   method. Neither `Source` nor `Rand` is safe for concurrent use without
   external synchronization.

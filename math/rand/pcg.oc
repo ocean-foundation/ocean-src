@@ -1,6 +1,6 @@
 package rand;
 
-// PCG is a PCG-XSL-RR-128/64 pseudo-random number generator matching Go's
+// PCG is a PCG-DXSM pseudo-random number generator matching Go's
 // math/rand/v2.PCG. It is not safe for concurrent use by multiple threads.
 struct PCG {
     @private hi uint;
@@ -41,10 +41,11 @@ func (p *PCG) next() (uint, uint) {
 // Uint returns a uniformly-distributed random uint (64-bit unsigned integer).
 func (p *PCG) Uint() uint {
     hi, lo := p.next();
-    // XSL-RR output permutation: XOR high and low halves, then rotate right
-    // by the top 6 bits of hi.
-    x := hi ^ lo;
-    rot := hi >> 58;
-    if (rot == 0) return x;
-    return (x >> rot) | (x << (64 - rot));
+    // DXSM output permutation matching Go's math/rand/v2.PCG.
+    cheapMul: uint = 0xda942042e4dd58b5;
+    hi ^= hi >> 32;
+    hi *= cheapMul;
+    hi ^= hi >> 48;
+    hi *= lo | 1;
+    return hi;
 }

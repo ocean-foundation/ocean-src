@@ -6,6 +6,7 @@ import "math";
 // algorithm of Hörmann and Derflinger (matching Go's math/rand/v2.Zipf).
 struct Zipf {
     @private r *Rand;
+    @private imaxUint uint;
     @private imax float;
     @private v float;
     @private q float;
@@ -25,36 +26,49 @@ func (z *Zipf) hinv(x float) float {
 }
 
 // NewZipf returns a Zipf variate generator producing values k in [0, imax]
-// such that P(k) is proportional to (v + k) ** (-s). Requirements: s > 1 and
-// v >= 1. Returns Optional<*Zipf>.none if the parameters are invalid.
+// such that P(k) is proportional to (v + k) ** (-s). Requirements: r != null,
+// s > 1, and v >= 1 (with finite, non-degenerate distribution parameters).
+// Returns Optional<*Zipf>.none if the parameters are invalid.
 func NewZipf(r *Rand, s float, v float, imax uint) Optional<*Zipf> {
-    if (s <= 1.0 || v < 1.0 || math.IsNaN(s) || math.IsNaN(v) || math.IsInf(s, 0) || math.IsInf(v, 0)) {
+    if (r == zero(*Rand) || s <= 1.0 || v < 1.0 || !math.IsFinite(s) || !math.IsFinite(v)) {
         return Optional<*Zipf>.none;
     }
     z := new(Zipf);
     z.r = r;
+    z.imaxUint = imax;
     z.imax = imax -> float;
     z.v = v;
     z.q = s;
     z.oneminusQ = 1.0 - s;
     z.oneminusQinv = 1.0 / z.oneminusQ;
+    if (imax == 0) {
+        return Optional<*Zipf>.value(z);
+    }
     z.hxm = z.h(z.imax + 0.5);
     z.hx0minusHxm = z.h(0.5) - math.Exp(math.Log(v) * (-s)) - z.hxm;
     z.s = 1.0 - z.hinv(z.h(1.5) - math.Exp(-s * math.Log(v + 1.0)));
+    if (!math.IsFinite(z.hxm) || !math.IsFinite(z.hx0minusHxm) || !math.IsFinite(z.s) || z.hx0minusHxm >= 0.0) {
+        return Optional<*Zipf>.none;
+    }
     return Optional<*Zipf>.value(z);
 }
 
 // Uint returns a value drawn from the Zipf distribution described by the Zipf
-// object.
+// object in the closed interval [0, imax].
 func (z *Zipf) Uint() uint {
-    k := 0.0;
+    if (z.imaxUint == 0) return 0;
     for (;;) {
         r := z.r.Float(); // in [0, 1)
         ur := z.hxm + r * z.hx0minusHxm;
         x := z.hinv(ur);
-        k = math.Floor(x + 0.5);
-        if (k - x <= z.s) break;
-        if (ur >= z.h(k + 0.5) - math.Exp(-math.Log(k + z.v) * z.q)) break;
+        if (!math.IsFinite(x) || x < -0.5) continue;
+        k := math.Floor(x + 0.5);
+        // Reject values that cannot be represented in uint (avoid fptoui UB)
+        // or exceed imax due to float rounding above 2^53.
+        if (k < 0.0 || k >= 18446744073709551616.0) continue;
+        ku := k -> uint;
+        if (ku > z.imaxUint) continue;
+        if (k - x <= z.s) return ku;
+        if (ur >= z.h(k + 0.5) - math.Exp(-math.Log(k + z.v) * z.q)) return ku;
     }
-    return k -> uint;
 }
