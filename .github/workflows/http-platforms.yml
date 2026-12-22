@@ -21,19 +21,28 @@ jobs:
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
       bootstrap_tag: ${{ steps.resolve.outputs.bootstrap_tag }}
+      riscv64_runner: ${{ steps.resolve.outputs.riscv64_runner }}
     steps:
       - name: Resolve Ocean main and latest published bootstrap
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          # Use self-hosted QEMU riscv64 runners for internal runs; keep external PRs and forks on GitHub Actions.
+          USE_SELFHOST_RUNNER: ${{ github.repository == 'ocean-foundation/ocean-src' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           set -euo pipefail
           ref=$(gh api "repos/$OCEAN_REPO/commits/main" --jq .sha)
           bootstrap_tag=$(gh api --paginate "repos/$OCEAN_REPO/releases?per_page=100" |
             jq -ser '[.[][] | select(.draft == false and .published_at != null)] |
               max_by(.published_at).tag_name // error("No published Ocean compiler release")')
+          if [[ "$USE_SELFHOST_RUNNER" == "true" ]]; then
+            riscv64_runner='["self-hosted","linux","x64","qemu-riscv64"]'
+          else
+            riscv64_runner='"ubuntu-24.04"'
+          fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "bootstrap_tag=$bootstrap_tag" >> "$GITHUB_OUTPUT"
+          echo "riscv64_runner=$riscv64_runner" >> "$GITHUB_OUTPUT"
 
   native:
     needs: compiler
@@ -199,7 +208,7 @@ jobs:
           python3 ocean-src/net/http/tests/assembly.py ocean/build/ocean-stage2 "$(command -v clang)"
   riscv64:
     needs: compiler
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.compiler.outputs.riscv64_runner) }}
     name: linux-riscv64 (QEMU)
     steps:
       - uses: actions/checkout@v4
