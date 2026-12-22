@@ -905,39 +905,45 @@ func awaitAllWorkers(workers *[]int) {
     }
 }
 
+func (st *serverState) startServing() (i64, bool, string) {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    if (st.serving) return -1, false, "http: server already serving";
+    if (st.shuttingDown || st.closed || st.fd < 0) return -1, false, ErrServerClosed;
+    st.serving = true;
+    return st.fd, st.isIPv6, "";
+}
+
+func (st *serverState) setServing(v bool) {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.serving = v;
+}
+
+func (st *serverState) setTLSCtx(ctx *tlsServerContext) {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.tlsCtx = ctx;
+}
+
 func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
     st := ensureServerState(s);
     listenRes := serverListen(s);
     if (listenRes.hasError()) return Result<bool>.error(listenRes.error());
 
-    st.mutex.Lock();
-    if (st.serving) {
-        st.mutex.Unlock();
-        return Result<bool>.error("http: server already serving");
-    }
-    if (st.shuttingDown || st.closed || st.fd < 0) {
-        st.mutex.Unlock();
-        return Result<bool>.error(ErrServerClosed);
-    }
-    st.serving = true;
-    lfd := st.fd;
-    isIPv6 := st.isIPv6;
-    st.mutex.Unlock();
+    lfd, isIPv6, startErr := st.startServing();
+    if (startErr != "") return Result<bool>.error(startErr);
 
     tlsCtx := zero(*tlsServerContext);
     if (useTLS) {
         ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
         if (ctxRes.hasError()) {
-            st.mutex.Lock();
-            st.serving = false;
-            st.mutex.Unlock();
+            st.setServing(false);
             serverClose(s);
             return Result<bool>.error(ctxRes.error());
         }
         tlsCtx = ctxRes.unwrap();
-        st.mutex.Lock();
-        st.tlsCtx = tlsCtx;
-        st.mutex.Unlock();
+        st.setTLSCtx(tlsCtx);
     }
 
     workers := []int{};
@@ -1080,15 +1086,22 @@ func (st *serverState) markClosed() {
     st.setClosedLocked();
 }
 
+func (st *serverState) clearListenerClosing() {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.listenerClosing = false;
+}
+
+func (st *serverState) finishCloseListener(lfd i64) {
+    if (lfd < 0) return;
+    defer st.clearListenerClosing();
+    sockClose(lfd);
+}
+
 func serverClose(s *Server) Result<bool> {
     st := ensureServerState(s);
     lfd := st.beginClose();
-    if (lfd >= 0) {
-        sockClose(lfd);
-        st.mutex.Lock();
-        st.listenerClosing = false;
-        st.mutex.Unlock();
-    }
+    st.finishCloseListener(lfd);
     for (st.hasOpenListener()) {
         time.Sleep(2 * time.Millisecond);
     }
@@ -1098,12 +1111,7 @@ func serverClose(s *Server) Result<bool> {
 func serverShutdown(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
     lfd := st.beginShutdown();
-    if (lfd >= 0) {
-        sockClose(lfd);
-        st.mutex.Lock();
-        st.listenerClosing = false;
-        st.mutex.Unlock();
-    }
+    st.finishCloseListener(lfd);
     deadline := deadlineFor(timeout);
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
