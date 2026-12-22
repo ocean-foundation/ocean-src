@@ -195,20 +195,23 @@ func splitPattern(pattern string) (string, string, string) {
 }
 
 func (m *ServeMux) rebuildIndexLocked() {
-    m.exactMethod = make(map[string]int);
-    m.exactAny = make(map[string]int);
-    m.hasHostRules = false;
+    exactMethod := make(map[string]int);
+    exactAny := make(map[string]int);
+    hasHost := false;
     for (i := 0; i < len(m.entries); i++) {
         e := m.entries[i];
-        if (e.host != "") m.hasHostRules = true;
+        if (e.host != "") hasHost = true;
         if (e.host == "" && !e.hasWildcard && e.exactPath) {
             if (e.method != "") {
-                m.exactMethod[e.method + " " + e.pattern] = i;
+                exactMethod[e.method + " " + e.pattern] = i;
             } else {
-                m.exactAny[e.pattern] = i;
+                exactAny[e.pattern] = i;
             }
         }
     }
+    m.exactMethod = exactMethod;
+    m.exactAny = exactAny;
+    m.hasHostRules = hasHost;
 }
 
 // Handle registers the handler for the given pattern.
@@ -236,6 +239,9 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
         handler: handler
     };
     m.lock.wlock(); defer m.lock.wunlock();
+    // Disable the fast path before mutating entries or indexes so cancellation
+    // mid-update leaves requests on the general matcher rather than stale indexes.
+    m.hasHostRules = true;
     replaced := false;
     for (i := 0; i < len(m.entries); i++) {
         if (m.entries[i].method == method && m.entries[i].host == host && m.entries[i].pattern == path) {
