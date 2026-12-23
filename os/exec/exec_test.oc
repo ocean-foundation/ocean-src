@@ -272,9 +272,9 @@ func TestPipeline(t *testing.T) {
     if (Pipeline(&seeded, &upper).unwrap() != "SEED") t.Fatal("pipeline stdin");
 
     ok := Command("printf", "x");
-    broken := Command("/bin/sh", "-c", "exit 2");
+    broken := Command("/bin/sh", "-c", "cat >/dev/null; exit 2");
     failed := Pipeline(&ok, &broken);
-    if (!failed.hasError() || !hasPrefix(failed.error(), "exec: pipeline command 2: ")) t.Fatal("pipeline error");
+    if (!failed.hasError() || !hasPrefix(failed.error(), "exec: pipeline command 2: ")) t.Fatalf("pipeline error: {}", failed.hasError() ? failed.error() : "no error");
 
     head := Command("printf", "x");
     fed := Command("cat");
