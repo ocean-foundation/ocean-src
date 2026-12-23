@@ -260,11 +260,29 @@ jobs:
           run: |
             set -eu
             mkdir -p /tmp/ocean-tools
-            for tool in clang wasm-ld ld.lld llvm-ar llvm-ranlib llvm-link opt llvm-objcopy; do
+            for tool in wasm-ld ld.lld llvm-ar llvm-ranlib llvm-link opt llvm-objcopy; do
               if [ -x "/usr/bin/$tool-19" ]; then
                 ln -sf "/usr/bin/$tool-19" "/tmp/ocean-tools/$tool"
               fi
             done
+            # Ubuntu 24.04's GCC 13 libgcc on riscv64 lacks __truncsfbf2 (bf16);
+            # link native executables against the pre-installed LLVM 19 compiler-rt.
+            cat > /tmp/ocean-tools/clang <<'EOF'
+            #!/bin/sh
+            link=0
+            skip=0
+            for arg in "$@"; do
+              case "$arg" in
+                -o|-o*) link=1 ;;
+                -c|-r|-S|-E|-fsyntax-only|-nostdlib|-nodefaultlibs|--rtlib=*|-rtlib=*|--unwindlib=*|-unwindlib=*|--target=wasm*|-target=wasm*) skip=1 ;;
+              esac
+            done
+            if [ "$link" = 1 ] && [ "$skip" = 0 ]; then
+              exec /usr/bin/clang-19 --rtlib=compiler-rt --unwindlib=libgcc "$@"
+            fi
+            exec /usr/bin/clang-19 "$@"
+            EOF
+            chmod +x /tmp/ocean-tools/clang
             export PATH="/tmp/ocean-tools:$PATH" PYTHONUTF8=1
             export OCEAN_HTTP_BUILD_TIMEOUT=900
             clang --version
