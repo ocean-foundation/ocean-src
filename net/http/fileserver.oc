@@ -1,4 +1,5 @@
 package http;
+
 import "io";
 
 // DetectContentType inspects the beginning of data and returns a MIME type.

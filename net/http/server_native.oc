@@ -1,14 +1,49 @@
 @target(native)
 package http;
+
 import "io";
 import "sync";
 import "threads";
 import "time";
 
-// Native ServeMux lock backed by sync.Mutex.
+// Native mutex wrapper used by CookieJar.
 struct muxLock { m sync.Mutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
+
+// Cache-line-padded striped reader-writer lock backed by sync.Mutex.
+// Readers lock a single thread-indexed stripe (eliminating cross-core contention
+// on read-mostly paths); writers acquire all stripes in ascending order.
+@align(64) struct paddedMutex { m sync.Mutex; }
+rwLockStripes: const int = 64;
+struct stripedRWLock { stripes [64]paddedMutex; }
+func (l *stripedRWLock) rlock() int {
+    stripe := threads.CurrentID() & (rwLockStripes - 1);
+    l.stripes[stripe].m.Lock();
+    return stripe;
+}
+func (l *stripedRWLock) runlock(stripe int) { l.stripes[stripe].m.Unlock(); }
+func (l *stripedRWLock) wlock() {
+    acquired := 0;
+    acquiredPtr := &acquired;
+    done := false;
+    donePtr := &done;
+    defer func() {
+        if (!(*donePtr)) {
+            for (i := *acquiredPtr - 1; i >= 0; i--) {
+                l.stripes[i].m.Unlock();
+            }
+        }
+    }();
+    for (i := 0; i < rwLockStripes; i++) {
+        l.stripes[i].m.Lock();
+        *acquiredPtr = i + 1;
+    }
+    *donePtr = true;
+}
+func (l *stripedRWLock) wunlock() {
+    for (i := rwLockStripes - 1; i >= 0; i--) l.stripes[i].m.Unlock();
+}
 
 @target(linux, macos) {
     struct pollFd { fd i32; events i16; revents i16; }
@@ -34,6 +69,8 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
     extern i32 poll(*pollFd fds, uint nfds, i32 timeout);
     extern *i32 __errno_location();
     afInet6: const i32 = 10;
+    ipprotoTcp: const i32 = 6;
+    tcpNoDelay: const i32 = 1;
     ipprotoIpv6: const i32 = 41;
     ipv6V6Only: const i32 = 26;
     solSocket: const i32 = 1;
@@ -48,6 +85,8 @@ func (l *muxLock) unlock() { l.m.Unlock(); }
     extern i32 poll(*pollFd fds, u32 nfds, i32 timeout);
     extern *i32 __error();
     afInet6: const i32 = 30;
+    ipprotoTcp: const i32 = 6;
+    tcpNoDelay: const i32 = 1;
     ipprotoIpv6: const i32 = 41;
     ipv6V6Only: const i32 = 27;
     solSocket: const i32 = 65535;
@@ -354,8 +393,30 @@ func pollWaitMs(deadline int, maxMs i32) i32 {
     return ((remaining + 999999) / 1000000) -> i32;
 }
 
+func sockSetNoDelay(fd i64) {
+    one: i32 = 1;
+    @target(linux, macos) {
+        extern.setsockopt(fd -> i32, ipprotoTcp, tcpNoDelay, (&one) -> (*const void), 4);
+    }
+    @target(windows) {
+        ws2.setSockOpt(fd -> u64, 6, 1, (&one) -> (*const void), 4);
+    }
+}
+
 func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
     for (;;) {
+        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
+        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
+        @target(linux, macos) {
+            n := extern.recv(fd -> i32, buf, size -> uint, 0);
+            if (n >= 0) return n;
+            if (!isRetryableSockError(lastSockError())) return -1;
+        }
+        @target(windows) {
+            n := ws2.recv(fd -> u64, buf, size -> i32, 0);
+            if (n >= 0) return n -> int;
+            if (!isRetryableSockError(lastSockError())) return -1;
+        }
         if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
         if (deadline > 0 && time.Monotonic() >= deadline) return -2;
         waitMs := pollWaitMs(deadline, 20);
@@ -364,25 +425,28 @@ func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState
             if (isRetryableSockError(lastSockError())) continue;
             return -1;
         }
-        if (ready == 0) continue;
-        @target(linux, macos) {
-            n := extern.recv(fd -> i32, buf, size -> uint, 0);
-            if (n >= 0) return n;
-            if (isRetryableSockError(lastSockError())) continue;
-            return -1;
-        }
-        @target(windows) {
-            n := ws2.recv(fd -> u64, buf, size -> i32, 0);
-            if (n >= 0) return n -> int;
-            if (isRetryableSockError(lastSockError())) continue;
-            return -1;
-        }
     }
 }
 
 func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
     sent := 0;
-    for (sent < len(data)) {
+    total := len(data);
+    for (sent < total) {
+        if (state.isClosed()) return false;
+        if (deadline > 0 && time.Monotonic() >= deadline) return false;
+        chunk := total - sent;
+        if (chunk > 65536) chunk = 65536;
+        ptr := (&data[sent]) -> (buffer<const i8>);
+        @target(linux, macos) {
+            n := extern.send(fd -> i32, ptr, chunk -> uint, sendFlags);
+            if (n > 0) { sent += n; continue; }
+            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
+        }
+        @target(windows) {
+            n := ws2.send(fd -> u64, ptr, chunk -> i32, 0);
+            if (n > 0) { sent += n -> int; continue; }
+            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
+        }
         if (state.isClosed()) return false;
         if (deadline > 0 && time.Monotonic() >= deadline) return false;
         waitMs := pollWaitMs(deadline, 20);
@@ -391,28 +455,13 @@ func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
             if (isRetryableSockError(lastSockError())) continue;
             return false;
         }
-        if (ready == 0) continue;
-        chunk := len(data) - sent;
-        if (chunk > 65536) chunk = 65536;
-        ptr := (&data[sent]) -> (buffer<const i8>);
-        @target(linux, macos) {
-            n := extern.send(fd -> i32, ptr, chunk -> uint, sendFlags);
-            if (n > 0) { sent += n; continue; }
-            if (n < 0 && isRetryableSockError(lastSockError())) continue;
-            return false;
-        }
-        @target(windows) {
-            n := ws2.send(fd -> u64, ptr, chunk -> i32, 0);
-            if (n > 0) { sent += n -> int; continue; }
-            if (n < 0 && isRetryableSockError(lastSockError())) continue;
-            return false;
-        }
     }
     return true;
 }
 
 struct serverState {
     mutex sync.Mutex;
+    flagLock stripedRWLock;
     fd i64;
     isIPv6 bool;
     boundAddr string;
@@ -427,19 +476,34 @@ struct serverState {
 serverStateInitMutex: sync.Mutex;
 
 func (st *serverState) isClosed() bool {
-    st.mutex.Lock(); defer st.mutex.Unlock();
+    stripe := st.flagLock.rlock();
+    defer st.flagLock.runlock(stripe);
     return st.closed;
 }
 
 func (st *serverState) isShuttingDown() bool {
-    st.mutex.Lock(); defer st.mutex.Unlock();
+    stripe := st.flagLock.rlock();
+    defer st.flagLock.runlock(stripe);
     return st.shuttingDown || st.closed;
+}
+
+func (st *serverState) setClosedLocked() {
+    st.flagLock.wlock();
+    defer st.flagLock.wunlock();
+    st.closed = true;
+    st.shuttingDown = true;
+}
+
+func (st *serverState) setShuttingDownLocked() {
+    st.flagLock.wlock();
+    defer st.flagLock.wunlock();
+    st.shuttingDown = true;
 }
 
 func (st *serverState) addConn(delta int) {
     st.mutex.Lock();
+    defer st.mutex.Unlock();
     st.activeConns += delta;
-    st.mutex.Unlock();
 }
 
 func (st *serverState) activeCount() int {
@@ -509,7 +573,7 @@ func serverListen(s *Server) Result<string> {
                 return Result<string>.error("http: bind failed");
             }
         }
-        if (extern.listen(raw, 128) != 0) {
+        if (extern.listen(raw, 4096) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
@@ -542,7 +606,7 @@ func serverListen(s *Server) Result<string> {
                 return Result<string>.error("http: bind failed");
             }
         }
-        if (ws2.listen(raw, 128) != 0) {
+        if (ws2.listen(raw, 4096) != 0) {
             sockClose(fd);
             return Result<string>.error("http: listen failed");
         }
@@ -619,6 +683,171 @@ struct connConfig {
     errorLog Optional<func(string)>;
 }
 
+func nativeStreamWrite(fd i64, tlsPtr *void, data []i8, writeTimeout int, statePtr *void) bool {
+    tls := tlsPtr -> (*tlsConn);
+    state := statePtr -> (*serverState);
+    return connWriteAll(fd, tls, data, deadlineFor(writeTimeout), state);
+}
+
+func serveOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
+    req.RemoteAddr = remoteAddr;
+    req.Cancel = connCancel;
+    if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
+
+    reqClose := headerHasTokenPtr(&req.Header, "connection", "close");
+    reqKeepAlive := headerHasTokenPtr(&req.Header, "connection", "keep-alive");
+    keepAlive := req.Proto == "HTTP/1.1" ? !reqClose : (reqKeepAlive && !reqClose);
+    if (state.isShuttingDown()) keepAlive = false;
+
+    rw: bufferedResponseWriter;
+    rw.isHead = req.Method == MethodHead;
+    rw.isHTTP10 = req.Proto == "HTTP/1.0";
+    rw.streamKeepAlive = keepAlive;
+    rw.streamFd = fd;
+    rw.streamWriteTimeout = cfg.writeTimeout;
+    rw.streamTLS = tls -> (*void);
+    rw.streamState = state -> (*void);
+    rw.streamWriteFn = Optional<func(i64, *void, []i8, int, *void) bool>.value(nativeStreamWrite);
+
+    ok := runHandlerSafely(cfg.handler, &rw, req);
+    if (!ok) {
+        if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
+        keepAlive = false;
+        if (!rw.streamed) {
+            rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
+            Error(&rw, "500 internal server error", StatusInternalServerError);
+        }
+    } else if (headerHasTokenPtr(&rw.header, "connection", "close")) {
+        keepAlive = false;
+    }
+    if (rw.streamed) {
+        if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
+        if (!ok || !rw.finishStream()) return false;
+    } else {
+        respBytes := rw.serializeBytes(keepAlive);
+        writeDeadline := deadlineFor(cfg.writeTimeout);
+        if (!connWriteAll(fd, tls, respBytes, writeDeadline, state)) return false;
+    }
+    return keepAlive;
+}
+
+func handleOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *[]i8, chunk buffer<i8>, firstReq bool) bool {
+    if (state.isShuttingDown()) return false;
+    timeout := firstReq ? cfg.readTimeout : (cfg.idleTimeout > 0 ? cfg.idleTimeout : cfg.readTimeout);
+    readDeadline := deadlineFor(timeout);
+    headersChecked := false;
+    hdrEnd := -1;
+    expectedLen := -1;
+    isChunked := false;
+    reqLen := -1;
+    reqErr := "";
+    req: Request;
+    for (;;) {
+        if (len(*buf) > 0) {
+            if (!headersChecked) {
+                hdrEnd = findHeaderEnd(*buf);
+                if (hdrEnd < 0) {
+                    if (len(*buf) > cfg.maxHeaderBytes + 4) {
+                        reqErr = "http: request headers exceed size limit";
+                        break;
+                    }
+                } else {
+                    headersChecked = true;
+                    if (hdrEnd > cfg.maxHeaderBytes) {
+                        reqErr = "http: request headers exceed size limit";
+                        break;
+                    }
+                    hdrParsed := parseRequestHeaders((*buf)[:hdrEnd + 4] -> string);
+                    if (hdrParsed.hasError()) { reqErr = hdrParsed.error(); break; }
+                    req = hdrParsed.unwrap();
+                    transfer := lower(headerGet(&req.Header, "transfer-encoding"));
+                    length := headerGet(&req.Header, "content-length");
+                    if (transfer != "") {
+                        if (transfer != "chunked" || length != "") {
+                            reqErr = "http: unsupported or conflicting transfer encoding";
+                            break;
+                        }
+                        isChunked = true;
+                    } else if (length != "") {
+                        cnt := decimal(length);
+                        if (cnt.hasError()) { reqErr = cnt.error(); break; }
+                        n := cnt.unwrap();
+                        if (n > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                        expectedLen = hdrEnd + 4 + n;
+                    } else {
+                        expectedLen = hdrEnd + 4;
+                    }
+                    // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
+                    if (req.Proto == "HTTP/1.1" && lower(headerGet(&req.Header, "expect")) == "100-continue") {
+                        contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
+                        if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return false;
+                    }
+                }
+            }
+            if (headersChecked) {
+                if (!isChunked) {
+                    if (len(*buf) >= expectedLen) { reqLen = expectedLen; break; }
+                } else {
+                    offset := hdrEnd + 4;
+                    chunks := chunkEnd((*buf)[offset:] -> string);
+                    if (chunks.hasError()) { reqErr = chunks.error(); break; }
+                    n := chunks.unwrap();
+                    if (n < 0) {
+                        if (len(*buf) - offset > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                    } else {
+                        if (n > cfg.maxBodyBytes) {
+                            reqErr = "http: request body exceeds size limit";
+                            break;
+                        }
+                        reqLen = offset + n;
+                        break;
+                    }
+                }
+            }
+        }
+        idle := len(*buf) == 0;
+        n := connRead(fd, tls, chunk, 16384, readDeadline, state, idle);
+        if (n <= 0) return false;
+        for (k := 0; k < n; k++) (*buf).append(chunk[k]);
+    }
+    if (reqErr != "") {
+        status := index(reqErr, "exceeds size limit") >= 0 ? StatusRequestEntityTooLarge : StatusBadRequest;
+        errWire := "HTTP/1.1 " + io.Sprint(status) + " " + StatusText(status) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+        return false;
+    }
+    bodyStart := hdrEnd + 4;
+    if (isChunked) {
+        decoded := unchunk((*buf)[bodyStart:reqLen] -> string);
+        if (decoded.hasError()) {
+            errWire := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+            return false;
+        }
+        req.Body = decoded.unwrap();
+        if (len(req.Body) > cfg.maxBodyBytes) {
+            errWire := "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+            return false;
+        }
+    } else if (reqLen > bodyStart) {
+        req.Body = (*buf)[bodyStart:reqLen] -> string;
+    }
+    if (reqLen < len(*buf)) {
+        *buf = (*buf)[reqLen:];
+    } else {
+        *buf = []i8{};
+    }
+
+    return serveOneRequest(fd, tls, remoteAddr, connCancel, cfg, state, &req);
+}
+
 func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverState) {
     defer state.addConn(-1);
     defer sockClose(fd);
@@ -643,143 +872,8 @@ func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverSt
     chunk: [16384]i8;
     firstReq := true;
     for (;;) {
-        if (state.isShuttingDown()) return;
-        timeout := firstReq ? cfg.readTimeout : (cfg.idleTimeout > 0 ? cfg.idleTimeout : cfg.readTimeout);
-        readDeadline := deadlineFor(timeout);
-        headersChecked := false;
-        hdrEnd := -1;
-        expectedLen := -1;
-        isChunked := false;
-        reqLen := -1;
-        reqErr := "";
-        for (;;) {
-            if (len(buf) > 0) {
-                if (!headersChecked) {
-                    hdrEnd = findHeaderEnd(buf);
-                    if (hdrEnd < 0) {
-                        if (len(buf) > cfg.maxHeaderBytes + 4) {
-                            reqErr = "http: request headers exceed size limit";
-                            break;
-                        }
-                    } else {
-                        headersChecked = true;
-                        if (hdrEnd > cfg.maxHeaderBytes) {
-                            reqErr = "http: request headers exceed size limit";
-                            break;
-                        }
-                        hdrParsed := parseRequestHeaders(buf[:hdrEnd + 4] -> string);
-                        if (hdrParsed.hasError()) { reqErr = hdrParsed.error(); break; }
-                        hreq := hdrParsed.unwrap();
-                        transfer := lower(hreq.Header.Get("Transfer-Encoding"));
-                        length := hreq.Header.Get("Content-Length");
-                        if (transfer != "") {
-                            if (transfer != "chunked" || length != "") {
-                                reqErr = "http: unsupported or conflicting transfer encoding";
-                                break;
-                            }
-                            isChunked = true;
-                        } else if (length != "") {
-                            cnt := decimal(length);
-                            if (cnt.hasError()) { reqErr = cnt.error(); break; }
-                            n := cnt.unwrap();
-                            if (n > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                            expectedLen = hdrEnd + 4 + n;
-                        } else {
-                            expectedLen = hdrEnd + 4;
-                        }
-                        // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
-                        if (hreq.Proto == "HTTP/1.1" && lower(hreq.Header.Get("Expect")) == "100-continue") {
-                            contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
-                            if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return;
-                        }
-                    }
-                }
-                if (headersChecked) {
-                    if (!isChunked) {
-                        if (len(buf) >= expectedLen) { reqLen = expectedLen; break; }
-                    } else {
-                        offset := hdrEnd + 4;
-                        chunks := chunkEnd(buf[offset:] -> string);
-                        if (chunks.hasError()) { reqErr = chunks.error(); break; }
-                        n := chunks.unwrap();
-                        if (n < 0) {
-                            if (len(buf) - offset > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                        } else {
-                            if (n > cfg.maxBodyBytes) {
-                                reqErr = "http: request body exceeds size limit";
-                                break;
-                            }
-                            reqLen = offset + n;
-                            break;
-                        }
-                    }
-                }
-            }
-            idle := len(buf) == 0;
-            n := connRead(fd, tls, chunk.data, 16384, readDeadline, state, idle);
-            if (n <= 0) return;
-            buf.append(chunk[:n]...);
-        }
-        if (reqErr != "") {
-            status := index(reqErr, "exceeds size limit") >= 0 ? StatusRequestEntityTooLarge : StatusBadRequest;
-            errWire := "HTTP/1.1 " + io.Sprint(status) + " " + StatusText(status) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return;
-        }
-        rawReq := buf[:reqLen] -> string;
-        buf = reqLen < len(buf) ? buf[reqLen:] : []i8{};
-        parsed := parseRequest(rawReq, cfg.maxHeaderBytes, cfg.maxBodyBytes);
-        if (parsed.hasError()) {
-            errWire := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return;
-        }
-        req := parsed.unwrap();
-        req.RemoteAddr = remoteAddr;
-        req.Cancel = &connCancel;
-        if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
-
-        reqClose := headerHasToken(req.Header, "connection", "close");
-        reqKeepAlive := headerHasToken(req.Header, "connection", "keep-alive");
-        keepAlive := req.Proto == "HTTP/1.1" ? !reqClose : (reqKeepAlive && !reqClose);
-        if (state.isShuttingDown()) keepAlive = false;
-
-        rw: bufferedResponseWriter;
-        rw.isHead = req.Method == MethodHead;
-        rw.isHTTP10 = req.Proto == "HTTP/1.0";
-        rw.streamKeepAlive = keepAlive;
-        writeTimeout := cfg.writeTimeout;
-        tlsLocal := tls;
-        rw.streamWriter = Optional<func(string) bool>.value(func(chunk string) bool {
-            return connWriteAll(fd, tlsLocal, chunk -> []i8, deadlineFor(writeTimeout), state);
-        });
-        ok := runHandlerSafely(cfg.handler, &rw, &req);
-        if (!ok) {
-            if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
-            keepAlive = false;
-            if (!rw.streamed) {
-                rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
-                Error(&rw, "500 internal server error", StatusInternalServerError);
-            }
-        } else if (headerHasToken(rw.header, "connection", "close")) {
-            keepAlive = false;
-        }
-        if (rw.streamed) {
-            if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
-            if (!ok || !rw.finishStream()) return;
-        } else {
-            respWire := rw.serialize(keepAlive);
-            writeDeadline := deadlineFor(cfg.writeTimeout);
-            if (!connWriteAll(fd, tls, respWire -> []i8, writeDeadline, state)) return;
-        }
+        if (!handleOneRequest(fd, tls, remoteAddr, &connCancel, &cfg, state, &buf, chunk.data, firstReq)) return;
         firstReq = false;
-        if (!keepAlive) return;
     }
 }
 
@@ -812,41 +906,31 @@ func awaitAllWorkers(workers *[]int) {
     }
 }
 
+func (st *serverState) startServing() (i64, bool, string) {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    if (st.serving) return -1, false, "http: server already serving";
+    if (st.shuttingDown || st.closed || st.fd < 0) return -1, false, ErrServerClosed;
+    st.serving = true;
+    return st.fd, st.isIPv6, "";
+}
+
+func (st *serverState) setTLSCtx(ctx *tlsServerContext) {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.tlsCtx = ctx;
+}
+
 func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
     st := ensureServerState(s);
     listenRes := serverListen(s);
     if (listenRes.hasError()) return Result<bool>.error(listenRes.error());
 
-    st.mutex.Lock();
-    if (st.serving) {
-        st.mutex.Unlock();
-        return Result<bool>.error("http: server already serving");
-    }
-    if (st.shuttingDown || st.closed || st.fd < 0) {
-        st.mutex.Unlock();
-        return Result<bool>.error(ErrServerClosed);
-    }
-    st.serving = true;
-    lfd := st.fd;
-    isIPv6 := st.isIPv6;
-    st.mutex.Unlock();
+    lfd, isIPv6, startErr := st.startServing();
+    if (startErr != "") return Result<bool>.error(startErr);
 
     tlsCtx := zero(*tlsServerContext);
-    if (useTLS) {
-        ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
-        if (ctxRes.hasError()) {
-            st.mutex.Lock();
-            st.serving = false;
-            st.mutex.Unlock();
-            serverClose(s);
-            return Result<bool>.error(ctxRes.error());
-        }
-        tlsCtx = ctxRes.unwrap();
-        st.mutex.Lock();
-        st.tlsCtx = tlsCtx;
-        st.mutex.Unlock();
-    }
-
+    tlsCtxPtr := &tlsCtx;
     workers := []int{};
     workersPtr := &workers;
     defer func() {
@@ -862,8 +946,18 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
         st.tlsCtx = zero(*tlsServerContext);
         st.mutex.Unlock();
         awaitAllWorkers(workersPtr);
-        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+        if (*tlsCtxPtr != zero(*tlsServerContext)) (*tlsCtxPtr).close();
     }();
+
+    if (useTLS) {
+        ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
+        if (ctxRes.hasError()) {
+            st.markClosed();
+            return Result<bool>.error(ctxRes.error());
+        }
+        tlsCtx = ctxRes.unwrap();
+        st.setTLSCtx(tlsCtx);
+    }
 
     handler := s.Handler;
     if (handler == null) handler = &DefaultServeMux;
@@ -934,6 +1028,7 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
             sockClose(clientFd);
             continue;
         }
+        sockSetNoDelay(clientFd);
         reapFinishedWorkers(&workers);
         if (len(workers) >= maxConns) {
             sockClose(clientFd);
@@ -954,24 +1049,41 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result
     }
 }
 
-func serverClose(s *Server) Result<bool> {
-    st := ensureServerState(s);
-    st.mutex.Lock();
-    st.closed = true;
-    st.shuttingDown = true;
+func (st *serverState) closeIdleListener(closeAll bool) {
     lfd: i64 = -1;
+    lfdPtr := &lfd;
+    defer func() {
+        if (*lfdPtr >= 0) {
+            sockClose(*lfdPtr);
+            st.clearListenerClosing();
+        }
+    }();
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    if (closeAll) st.setClosedLocked();
+    else st.setShuttingDownLocked();
     if (!st.serving && st.fd >= 0) {
-        lfd = st.fd;
+        *lfdPtr = st.fd;
         st.fd = -1;
         st.listenerClosing = true;
     }
-    st.mutex.Unlock();
-    if (lfd >= 0) {
-        sockClose(lfd);
-        st.mutex.Lock();
-        st.listenerClosing = false;
-        st.mutex.Unlock();
-    }
+}
+
+func (st *serverState) markClosed() {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.setClosedLocked();
+}
+
+func (st *serverState) clearListenerClosing() {
+    st.mutex.Lock();
+    defer st.mutex.Unlock();
+    st.listenerClosing = false;
+}
+
+func serverClose(s *Server) Result<bool> {
+    st := ensureServerState(s);
+    st.closeIdleListener(true);
     for (st.hasOpenListener()) {
         time.Sleep(2 * time.Millisecond);
     }
@@ -980,33 +1092,15 @@ func serverClose(s *Server) Result<bool> {
 
 func serverShutdown(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
-    st.mutex.Lock();
-    st.shuttingDown = true;
-    lfd: i64 = -1;
-    if (!st.serving && st.fd >= 0) {
-        lfd = st.fd;
-        st.fd = -1;
-        st.listenerClosing = true;
-    }
-    st.mutex.Unlock();
-    if (lfd >= 0) {
-        sockClose(lfd);
-        st.mutex.Lock();
-        st.listenerClosing = false;
-        st.mutex.Unlock();
-    }
+    st.closeIdleListener(false);
     deadline := deadlineFor(timeout);
     for (st.hasOpenListener() || st.activeCount() > 0) {
         if (deadline > 0 && time.Monotonic() >= deadline) {
-            st.mutex.Lock();
-            st.closed = true;
-            st.mutex.Unlock();
+            st.markClosed();
             return Result<bool>.error("http: shutdown timeout exceeded");
         }
         time.Sleep(5 * time.Millisecond);
     }
-    st.mutex.Lock();
-    st.closed = true;
-    st.mutex.Unlock();
+    st.markClosed();
     return Result<bool>.value(true);
 }

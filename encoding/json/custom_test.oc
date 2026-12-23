@@ -1,4 +1,5 @@
 package json;
+
 import "testing";
 
 struct celsius { degrees int; }
