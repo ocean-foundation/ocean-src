@@ -1,4 +1,5 @@
 package http;
+
 import "io";
 
 // Standard HTTP methods.
@@ -152,6 +153,11 @@ struct muxEntry {
     host string;
     pattern string;
     hasWildcard bool;
+    exactPath bool;
+    nonCatchAll bool;
+    literals int;
+    totalSegs int;
+    segments []string;
     handler Handler;
 }
 
@@ -160,8 +166,11 @@ struct muxEntry {
 // method prefixes ("GET /items"), optional host prefixes ("example.com/"),
 // and named path parameters ("/users/{id}", "/files/{path...}").
 struct ServeMux {
-    @private lock muxLock;
+    @private lock stripedRWLock;
     @private entries []muxEntry;
+    @private exactMethod map[string]int;
+    @private exactAny map[string]int;
+    @private hasHostRules bool;
 }
 
 // NewServeMux allocates and returns a new ServeMux.
@@ -186,6 +195,26 @@ func splitPattern(pattern string) (string, string, string) {
     return method, host, path;
 }
 
+func (m *ServeMux) rebuildIndexLocked() {
+    exactMethod := make(map[string]int);
+    exactAny := make(map[string]int);
+    hasHost := false;
+    for (i := 0; i < len(m.entries); i++) {
+        e := m.entries[i];
+        if (e.host != "") hasHost = true;
+        if (e.host == "" && !e.hasWildcard && e.exactPath) {
+            if (e.method != "") {
+                exactMethod[e.method + " " + e.pattern] = i;
+            } else {
+                exactAny[e.pattern] = i;
+            }
+        }
+    }
+    m.exactMethod = exactMethod;
+    m.exactAny = exactAny;
+    m.hasHostRules = hasHost;
+}
+
 // Handle registers the handler for the given pattern.
 // Patterns may optionally begin with an HTTP method followed by a space
 // ("GET /items"), a host ("example.com/api/"), and named wildcards
@@ -196,14 +225,34 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
     method, host, path := splitPattern(pattern);
     if (len(path) == 0 || path[0] != '/') panic "http: pattern path must begin with /";
     hasWild := index(path, "{") >= 0;
-    m.lock.lock(); defer m.lock.unlock();
+    segs := splitSegments(path);
+    exactPath := !hasWild && path[len(path) - 1] != '/';
+    entry := muxEntry{
+        method: method,
+        host: host,
+        pattern: path,
+        hasWildcard: hasWild,
+        exactPath: exactPath,
+        nonCatchAll: exactPath,
+        literals: len(segs),
+        totalSegs: len(segs),
+        segments: segs,
+        handler: handler
+    };
+    m.lock.wlock(); defer m.lock.wunlock();
+    // Disable the fast path before mutating entries or indexes so cancellation
+    // mid-update leaves requests on the general matcher rather than stale indexes.
+    m.hasHostRules = true;
+    replaced := false;
     for (i := 0; i < len(m.entries); i++) {
         if (m.entries[i].method == method && m.entries[i].host == host && m.entries[i].pattern == path) {
-            m.entries[i].handler = handler;
-            return;
+            m.entries[i] = entry;
+            replaced = true;
+            break;
         }
     }
-    m.entries.append(muxEntry{method: method, host: host, pattern: path, hasWildcard: hasWild, handler: handler});
+    if (!replaced) m.entries.append(entry);
+    m.rebuildIndexLocked();
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -227,36 +276,47 @@ func splitSegments(p string) []string {
     return segs;
 }
 
-// matchWildcardPattern matches pattern containing {name} or trailing {name...}
-// against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
-func matchWildcardPattern(pattern string, path string) (bool, int, int, bool, map[string]string) {
-    params := make(map[string]string);
-    pSegs := splitSegments(pattern);
+// matchWildcardSegments matches pre-split pattern segments containing {name} or
+// trailing {name...} against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
+func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, map[string]string) {
+    empty: map[string]string;
     rSegs := splitSegments(path);
     literals := 0;
+    // Fast pre-check before allocating params map.
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
-            inner := ps[1:len(ps) - 1];
-            if (len(inner) > 3 && inner[len(inner) - 3:] == "...") {
-                name := inner[:len(inner) - 3];
-                if (i != len(pSegs) - 1) return false, 0, 0, false, params;
+            if (len(ps) > 5 && ps[len(ps) - 4:len(ps) - 1] == "...") {
+                if (i != len(pSegs) - 1) return false, 0, 0, false, empty;
+                params := make(map[string]string);
+                for (k := 0; k < i; k++) {
+                    ks := pSegs[k];
+                    if (len(ks) >= 3 && ks[0] == '{' && ks[len(ks) - 1] == '}') {
+                        params[ks[1:len(ks) - 1]] = rSegs[k];
+                    }
+                }
                 rest := "";
                 for (j := i; j < len(rSegs); j++) {
                     if (j > i) rest += "/";
                     rest += rSegs[j];
                 }
-                params[name] = rest;
+                params[ps[1:len(ps) - 4]] = rest;
                 return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, params;
-            params[inner] = rSegs[i];
+            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, empty;
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, params;
+        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, empty;
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, params;
+    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, empty;
+    params := make(map[string]string);
+    for (i := 0; i < len(pSegs); i++) {
+        ps := pSegs[i];
+        if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
+            params[ps[1:len(ps) - 1]] = rSegs[i];
+        }
+    }
     return true, literals, len(pSegs), false, params;
 }
 
@@ -300,15 +360,21 @@ func requestPath(r *Request) string {
 // headerHasToken reports whether any value of header key contains token
 // (case-insensitive) in a comma-separated token list.
 func headerHasToken(h Header, key string, tok string) bool {
+    return headerHasTokenPtr(&h, key, tok);
+}
+
+func headerHasTokenPtr(h *Header, key string, tok string) bool {
+    vals := headerValues(h, key);
+    if (len(vals) == 0) return false;
     want := lower(tok);
-    for (_, val := range h.Values(key)) {
+    for (_, val := range vals) {
         pos := 0;
         for (pos <= len(val)) {
-            comma := index(val[pos:], ",");
-            part := comma >= 0 ? val[pos:pos + comma] : val[pos:];
+            comma := indexFrom(val, ",", pos);
+            part := comma >= 0 ? val[pos:comma] : (pos == 0 ? val : val[pos:]);
             if (lower(trim(part)) == want) return true;
             if (comma < 0) break;
-            pos += comma + 1;
+            pos = comma + 1;
         }
     }
     return false;
@@ -322,10 +388,35 @@ func appendUnique(list *[]string, item string) {
 }
 
 func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string) {
+    emptyParams: map[string]string;
     path := requestPath(r);
     method := r.Method;
-    reqHost := r.Host != "" ? r.Host : r.Header.Get("Host");
-    m.lock.lock();
+    stripe := m.lock.rlock();
+    defer m.lock.runlock(stripe);
+    if (len(m.entries) == 0) {
+        return NotFoundHandler(), "", emptyParams;
+    }
+
+    // O(1) fast path for exact routes when no host-specific rules exist.
+    // Exact path matches always outrank wildcard and subtree prefix patterns.
+    if (!m.hasHostRules) {
+        idx, ok := m.exactMethod[method + " " + path];
+        if (ok) {
+            return m.entries[idx].handler, m.entries[idx].pattern, emptyParams;
+        }
+        if (method == MethodHead) {
+            idx2, ok2 := m.exactMethod["GET " + path];
+            if (ok2) {
+                return m.entries[idx2].handler, m.entries[idx2].pattern, emptyParams;
+            }
+        }
+        idxAny, okAny := m.exactAny[path];
+        if (okAny) {
+            return m.entries[idxAny].handler, m.entries[idxAny].pattern, emptyParams;
+        }
+    }
+
+    reqHost := r.Host != "" ? r.Host : headerGet(&r.Header, "Host");
     bestIdx := -1;
     bestHostMatch := false;
     bestExactPath := false;
@@ -333,37 +424,33 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
     bestNonCatchAll := false;
     bestSegs := -1;
     bestRank := -1;
-    bestParams := make(map[string]string);
+    bestParams: map[string]string;
     allowed := []string{};
     for (i := 0; i < len(m.entries); i++) {
         e := m.entries[i];
         if (!hostMatches(e.host, reqHost)) continue;
-        matched := false;
         exactPath := false;
         literals := 0;
         nonCatchAll := false;
         totalSegs := 0;
-        params := make(map[string]string);
+        hasParams := false;
+        params: map[string]string;
         if (e.hasWildcard) {
-            ok, lits, segs, catchAll, p := matchWildcardPattern(e.pattern, path);
+            ok, lits, segs, catchAll, p := matchWildcardSegments(e.segments, path);
             if (!ok) continue;
-            matched = true;
             exactPath = false;
             literals = lits;
             nonCatchAll = !catchAll;
             totalSegs = segs;
             params = p;
+            hasParams = true;
         } else {
             if (!pathMatches(e.pattern, path)) continue;
-            matched = true;
-            exactPath = e.pattern[len(e.pattern) - 1] != '/';
-            segs := splitSegments(e.pattern);
-            literals = len(segs);
-            // Subtree "/" matches behave like a catch-all below their literal prefix.
-            nonCatchAll = exactPath;
-            totalSegs = len(segs);
+            exactPath = e.exactPath;
+            literals = e.literals;
+            nonCatchAll = e.nonCatchAll;
+            totalSegs = e.totalSegs;
         }
-        if (!matched) continue;
         rank := 0;
         if (e.method != "") {
             if (e.method == method) {
@@ -393,16 +480,13 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
             bestNonCatchAll = nonCatchAll;
             bestSegs = totalSegs;
             bestRank = rank;
-            bestParams = params;
+            if (hasParams) bestParams = params;
+            else bestParams = emptyParams;
         }
     }
     if (bestIdx >= 0) {
-        h := m.entries[bestIdx].handler;
-        pat := m.entries[bestIdx].pattern;
-        m.lock.unlock();
-        return h, pat, bestParams;
+        return m.entries[bestIdx].handler, m.entries[bestIdx].pattern, bestParams;
     }
-    m.lock.unlock();
     if (len(allowed) > 0) {
         allowHeader := "";
         for (i, a := range allowed) {
@@ -414,9 +498,9 @@ func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string)
             w.Header().Set("Allow", allowVal);
             Error(w, "405 method not allowed", StatusMethodNotAllowed);
         };
-        return fn -> HandlerFunc, "", bestParams;
+        return fn -> HandlerFunc, "", emptyParams;
     }
-    return NotFoundHandler(), "", bestParams;
+    return NotFoundHandler(), "", emptyParams;
 }
 
 // Handler returns the handler to use for the given request, along with the
@@ -508,6 +592,34 @@ func ListenAndServeTLS(addr string, certFile string, keyFile string, handler Han
     return s.ListenAndServeTLS(certFile, keyFile);
 }
 
+func appendStr(dst *[]i8, s string) {
+    for (i := 0; i < len(s); i++) {
+        (*dst).append(s[i]);
+    }
+}
+
+func appendInt(dst *[]i8, n int) {
+    if (n == 0) {
+        (*dst).append('0');
+        return;
+    }
+    v := n;
+    if (v < 0) {
+        (*dst).append('-');
+        v = -v;
+    }
+    digits: [24]i8;
+    count := 0;
+    for (v > 0) {
+        digits[count] = ('0' + (v % 10)) -> i8;
+        v /= 10;
+        count++;
+    }
+    for (i := count - 1; i >= 0; i--) {
+        (*dst).append(digits[i]);
+    }
+}
+
 // bufferedResponseWriter buffers an HTTP/1.1 response for a single request,
 // and switches to chunked streaming when Flush() is invoked on a live connection.
 struct bufferedResponseWriter {
@@ -521,6 +633,11 @@ struct bufferedResponseWriter {
     streamFailed bool;
     streamKeepAlive bool;
     streamWriter Optional<func(string) bool>;
+    streamFd i64;
+    streamWriteTimeout int;
+    streamTLS *void;
+    streamState *void;
+    streamWriteFn Optional<func(i64, *void, []i8, int, *void) bool>;
 }
 
 func (w *bufferedResponseWriter) Header() *Header { return &w.header; }
@@ -539,8 +656,7 @@ func (w *bufferedResponseWriter) Write(data string) Result<int> {
     if (w.statusCode == StatusNoContent || w.statusCode == StatusNotModified) {
         return Result<int>.value(len(data));
     }
-    bytes := data -> []i8;
-    w.body.append(bytes...);
+    appendStr(&w.body, data);
     return Result<int>.value(len(data));
 }
 
@@ -558,12 +674,23 @@ func formatHex(n int) string {
     return out -> string;
 }
 
+func (w *bufferedResponseWriter) hasStreamSink() bool {
+    return w.streamWriter.hasValue() || w.streamWriteFn.hasValue();
+}
+
+func (w *bufferedResponseWriter) writeStreamChunk(payload string) bool {
+    if (w.streamWriter.hasValue()) return w.streamWriter.unwrap()(payload);
+    if (w.streamWriteFn.hasValue()) {
+        return w.streamWriteFn.unwrap()(w.streamFd, w.streamTLS, payload -> []i8, w.streamWriteTimeout, w.streamState);
+    }
+    return true;
+}
+
 // Flush immediately sends buffered headers and data to the client using
 // chunked transfer encoding (for streaming responses such as SSE).
 func (w *bufferedResponseWriter) Flush() Result<bool> {
     if (w.streamFailed) return Result<bool>.error("http: flush write failed");
-    if (!w.streamWriter.hasValue()) return Result<bool>.value(true);
-    writeChunk := w.streamWriter.unwrap();
+    if (!w.hasStreamSink()) return Result<bool>.value(true);
     if (!w.wroteHeader) w.WriteHeader(StatusOK);
     code := w.statusCode;
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
@@ -592,7 +719,7 @@ func (w *bufferedResponseWriter) Flush() Result<bool> {
             wire += w.streamKeepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
         }
         wire += "\r\n";
-        if (!writeChunk(wire)) {
+        if (!w.writeStreamChunk(wire)) {
             w.streamFailed = true;
             return Result<bool>.error("http: flush write failed");
         }
@@ -605,7 +732,7 @@ func (w *bufferedResponseWriter) Flush() Result<bool> {
     if (len(w.body) > 0) {
         payload := useChunked ? formatHex(len(w.body)) + "\r\n" + (w.body -> string) + "\r\n" : (w.body -> string);
         w.body = []i8{};
-        if (!writeChunk(payload)) {
+        if (!w.writeStreamChunk(payload)) {
             w.streamFailed = true;
             return Result<bool>.error("http: flush write failed");
         }
@@ -615,13 +742,13 @@ func (w *bufferedResponseWriter) Flush() Result<bool> {
 
 func (w *bufferedResponseWriter) finishStream() bool {
     if (w.streamFailed) return false;
-    if (!w.streamed || !w.streamWriter.hasValue()) return true;
+    if (!w.streamed || !w.hasStreamSink()) return true;
     res := w.Flush();
     if (res.hasError()) return false;
     code := w.statusCode;
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
     if (!w.isHTTP10 && !noBody && !w.isHead) {
-        if (!w.streamWriter.unwrap()("0\r\n\r\n")) {
+        if (!w.writeStreamChunk("0\r\n\r\n")) {
             w.streamFailed = true;
             return false;
         }
@@ -629,12 +756,17 @@ func (w *bufferedResponseWriter) finishStream() bool {
     return true;
 }
 
-func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
+func (w *bufferedResponseWriter) serializeBytes(keepAlive bool) []i8 {
     if (!w.wroteHeader) w.WriteHeader(StatusOK);
     code := w.statusCode;
     reason := StatusText(code);
     if (reason == "") reason = "Status";
-    wire := "HTTP/1.1 " + io.Sprint(code) + " " + reason + "\r\n";
+    out := []i8{};
+    appendStr(&out, "HTTP/1.1 ");
+    appendInt(&out, code);
+    out.append(' ');
+    appendStr(&out, reason);
+    appendStr(&out, "\r\n");
     noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
     forbidContentLength := code == StatusNoContent || (code >= 100 && code < 200);
     sendingBody := !noBody && !w.isHead;
@@ -656,20 +788,29 @@ func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
         }
         for (_, value := range values) {
             if (!safeValue(value)) continue;
-            wire += key + ": " + value + "\r\n";
+            appendStr(&out, key);
+            appendStr(&out, ": ");
+            appendStr(&out, value);
+            appendStr(&out, "\r\n");
         }
     }
     if (!hasContentLength && !noBody) {
-        wire += "Content-Length: " + io.Sprint(bodyLen) + "\r\n";
+        appendStr(&out, "Content-Length: ");
+        appendInt(&out, bodyLen);
+        appendStr(&out, "\r\n");
     }
     if (!hasConnection) {
-        wire += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+        appendStr(&out, keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
     }
-    wire += "\r\n";
+    appendStr(&out, "\r\n");
     if (sendingBody && len(w.body) > 0) {
-        wire += w.body -> string;
+        out.append(w.body...);
     }
-    return wire;
+    return out;
+}
+
+func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
+    return w.serializeBytes(keepAlive) -> string;
 }
 
 // requestComplete returns the byte length of a complete HTTP/1.x request at
@@ -733,10 +874,10 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     h: Header;
     pos := lineEnd + 2;
     for (pos < end) {
-        next := index(headerBlock[pos:], "\r\n");
+        next := indexFrom(headerBlock, "\r\n", pos);
         if (next < 0) return Result<Request>.error("http: invalid request header");
-        entry := headerBlock[pos:pos + next];
-        pos += next + 2;
+        entry := headerBlock[pos:next];
+        pos = next + 2;
         colon := index(entry, ":");
         if (colon <= 0 || !token(entry[:colon]) || !safeValue(entry[colon + 1:]))
             return Result<Request>.error("http: invalid request header");
@@ -745,16 +886,16 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
         if (key == "content-length") {
             length := decimal(value);
             if (length.hasError()) return Result<Request>.error(length.error());
-            previous := h.Values(key);
+            previous := headerValues(&h, key);
             if (len(previous) > 0 && previous[0] != value) return Result<Request>.error("http: conflicting lengths");
         }
-        if (key == "transfer-encoding" && (len(h.Values(key)) > 0 || lower(value) != "chunked"))
+        if (key == "transfer-encoding" && (len(headerValues(&h, key)) > 0 || lower(value) != "chunked"))
             return Result<Request>.error("http: unsupported or duplicate transfer encoding");
         h.Add(key, value);
     }
-    if (h.Get("Transfer-Encoding") != "" && h.Get("Content-Length") != "")
+    if (headerGet(&h, "transfer-encoding") != "" && headerGet(&h, "content-length") != "")
         return Result<Request>.error("http: conflicting transfer encoding and length");
-    hosts := h.Values("host");
+    hosts := headerValues(&h, "host");
     if (proto == "HTTP/1.1" && len(hosts) != 1)
         return Result<Request>.error("http: HTTP/1.1 requires exactly one Host header");
     if (proto == "HTTP/1.0" && len(hosts) > 1)
@@ -763,8 +904,8 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     req.Method = method;
     req.URL = rawTarget;
     req.Proto = proto;
+    req.Host = len(hosts) > 0 ? hosts[0] : "";
     req.Header = h;
-    req.Host = h.Get("Host");
     q := index(rawTarget, "?");
     if (q >= 0) {
         req.Path = rawTarget[:q];

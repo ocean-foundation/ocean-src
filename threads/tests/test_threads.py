@@ -120,7 +120,7 @@ def main():
                 assert result.returncode == 0, result.stderr
                 if attempt:
                     calls = [json.loads(line) for line in log.read_text().splitlines()]
-                    native = [args for args in calls if args != ["--version"]]
+                    native = [args for args in calls if args != ["--version"] and not (len(args) == 1 and args[0].startswith("-print-prog-name="))]
                     assert len(native) == 1 and "-pthread" in native[0] and "-c" not in native[0], calls
     print("thread and synchronization tests passed")
 

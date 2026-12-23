@@ -21,19 +21,28 @@ jobs:
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
       bootstrap_tag: ${{ steps.resolve.outputs.bootstrap_tag }}
+      riscv64_runner: ${{ steps.resolve.outputs.riscv64_runner }}
     steps:
       - name: Resolve Ocean main and latest published bootstrap
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          # Use self-hosted QEMU riscv64 runners for internal runs; keep external PRs and forks on GitHub Actions.
+          USE_SELFHOST_RUNNER: ${{ github.repository == 'ocean-foundation/ocean-src' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           set -euo pipefail
           ref=$(gh api "repos/$OCEAN_REPO/commits/main" --jq .sha)
           bootstrap_tag=$(gh api --paginate "repos/$OCEAN_REPO/releases?per_page=100" |
             jq -ser '[.[][] | select(.draft == false and .published_at != null)] |
               max_by(.published_at).tag_name // error("No published Ocean compiler release")')
+          if [[ "$USE_SELFHOST_RUNNER" == "true" ]]; then
+            riscv64_runner='["self-hosted","linux","x64","qemu-riscv64"]'
+          else
+            riscv64_runner='"ubuntu-24.04"'
+          fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "bootstrap_tag=$bootstrap_tag" >> "$GITHUB_OUTPUT"
+          echo "riscv64_runner=$riscv64_runner" >> "$GITHUB_OUTPUT"
 
   native:
     needs: compiler
@@ -199,7 +208,7 @@ jobs:
           python3 ocean-src/net/http/tests/assembly.py ocean/build/ocean-stage2 "$(command -v clang)"
   riscv64:
     needs: compiler
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.compiler.outputs.riscv64_runner) }}
     name: linux-riscv64 (QEMU)
     steps:
       - uses: actions/checkout@v4
@@ -226,19 +235,54 @@ jobs:
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: riscv64
+      - name: Select RISC-V container image
+        id: riscv64-image
+        run: |
+          if docker image inspect ocean-local/riscv64-ubuntu-24.04:http-platforms >/dev/null 2>&1; then
+            echo "image=ocean-local/riscv64-ubuntu-24.04:http-platforms" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=riscv64/ubuntu:24.04" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and run in RISC-V64 Linux
         uses: uraimo/run-on-arch-action@v3
         with:
           arch: none
           distro: none
-          base_image: --platform=linux/riscv64 riscv64/ubuntu:26.04
+          base_image: --platform=linux/riscv64 ${{ steps.riscv64-image.outputs.image }}
           install: |
-            apt-get update
-            apt-get install -y clang-21 lld-21 llvm-21 binutils libffi-dev libcurl4-openssl-dev openssl make pkg-config python3
+            PKGS="clang-19 lld-19 llvm-19 libclang-rt-19-dev binutils libffi-dev libcurl4-openssl-dev openssl make pkg-config python3"
+            WANT_PKGS="$(printf '%s\n' $PKGS | sort -u | xargs)"
+            HAVE_PKGS="$(cat /etc/ocean-prebaked-packages 2>/dev/null || true)"
+            if [ "$WANT_PKGS" != "$HAVE_PKGS" ]; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y $PKGS
+            fi
           run: |
             set -eu
             mkdir -p /tmp/ocean-tools
-            for tool in clang wasm-ld ld.lld llvm-ar llvm-ranlib; do ln -sf "/usr/bin/$tool-21" "/tmp/ocean-tools/$tool"; done
+            for tool in wasm-ld ld.lld llvm-ar llvm-ranlib llvm-link opt llvm-objcopy; do
+              if [ -x "/usr/bin/$tool-19" ]; then
+                ln -sf "/usr/bin/$tool-19" "/tmp/ocean-tools/$tool"
+              fi
+            done
+            # Ubuntu 24.04's GCC 13 libgcc on riscv64 lacks __truncsfbf2 (bf16);
+            # link native executables against the pre-installed LLVM 19 compiler-rt.
+            cat > /tmp/ocean-tools/clang <<'EOF'
+            #!/bin/sh
+            link=0
+            skip=0
+            for arg in "$@"; do
+              case "$arg" in
+                -o|-o*) link=1 ;;
+                -c|-r|-S|-E|-fsyntax-only|-nostdlib|-nodefaultlibs|--rtlib=*|-rtlib=*|--unwindlib=*|-unwindlib=*|--target=wasm*|-target=wasm*) skip=1 ;;
+              esac
+            done
+            if [ "$link" = 1 ] && [ "$skip" = 0 ]; then
+              exec /usr/bin/clang-19 --rtlib=compiler-rt --unwindlib=libgcc "$@"
+            fi
+            exec /usr/bin/clang-19 "$@"
+            EOF
+            chmod +x /tmp/ocean-tools/clang
             export PATH="/tmp/ocean-tools:$PATH" PYTHONUTF8=1
             export OCEAN_HTTP_BUILD_TIMEOUT=900
             clang --version

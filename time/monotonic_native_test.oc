@@ -1,5 +1,6 @@
 @target(native)
 package time_test;
+
 import "time";
 import "testing";
 @test
