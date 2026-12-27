@@ -1,6 +1,8 @@
 """Verify libcurl dependencies in cold, cached and uncached executable builds."""
 from pathlib import Path
 import os
+import selectors
+import shutil
 import ssl
 import subprocess
 import sys
@@ -71,7 +73,7 @@ func main() int {
     # On Linux hosts with static OpenSSL archives (such as Ubuntu CI), verify
     # that `ocean build --static` links OpenSSL directly without dlopen and
     # serves HTTPS cleanly.
-    if sys.platform.startswith('linux'):
+    if sys.platform.startswith('linux') and shutil.which('pkg-config'):
         pc = subprocess.run(['pkg-config', '--variable=libdir', 'openssl'], capture_output=True, text=True)
         libdir = Path(pc.stdout.strip()) if pc.returncode == 0 and pc.stdout.strip() else None
         if libdir and (libdir / 'libssl.a').is_file() and (libdir / 'libcrypto.a').is_file():
@@ -105,14 +107,39 @@ func main() int {{
             assert 'There is no dynamic section' in dyn, dyn
             proc = subprocess.Popen([str(static_bin)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                ready = proc.stdout.readline().strip()
-                assert ready.startswith('READY '), (ready, proc.stderr.read())
+                sel = selectors.DefaultSelector()
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                ready = ''
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if sel.select(timeout=remaining):
+                        ready = proc.stdout.readline().strip()
+                        break
+                sel.close()
+                if not ready.startswith('READY '):
+                    proc.terminate()
+                    try:
+                        _, err = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        _, err = proc.communicate()
+                    raise AssertionError((ready, err))
                 addr = ready.split(' ', 1)[1]
                 ctx = ssl.create_default_context(cafile=str(cert))
                 with urllib.request.urlopen(f'https://{addr}/ping', context=ctx, timeout=5) as resp:
                     assert resp.status == 200 and resp.read().decode('utf-8') == 'pong-static'
             finally:
-                proc.terminate()
-                proc.wait(timeout=5)
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
             print('Static HTTPS server linking and execution passed.')
 print('HTTP cold, hot and uncached linking passed. Unrelated programs do not link libcurl.')
