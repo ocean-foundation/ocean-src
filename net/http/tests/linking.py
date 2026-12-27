@@ -1,10 +1,12 @@
 """Verify libcurl dependencies in cold, cached and uncached executable builds."""
 from pathlib import Path
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 compiler = Path(sys.argv[1]).resolve()
 stdlib = Path(__file__).resolve().parents[3]
@@ -65,4 +67,52 @@ func main() int {
         run(binary)
         assert not links_curl()
         binary.unlink()
+
+    # On Linux hosts with static OpenSSL archives (such as Ubuntu CI), verify
+    # that `ocean build --static` links OpenSSL directly without dlopen and
+    # serves HTTPS cleanly.
+    if sys.platform.startswith('linux'):
+        pc = subprocess.run(['pkg-config', '--variable=libdir', 'openssl'], capture_output=True, text=True)
+        libdir = Path(pc.stdout.strip()) if pc.returncode == 0 and pc.stdout.strip() else None
+        if libdir and (libdir / 'libssl.a').is_file() and (libdir / 'libcrypto.a').is_file():
+            cert = root / 'static-cert.pem'
+            key = root / 'static-key.pem'
+            run('openssl', 'req', '-x509', '-newkey', 'rsa:2048',
+                '-keyout', key, '-out', cert, '-days', '1', '-nodes',
+                '-subj', '/CN=127.0.0.1',
+                '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost')
+            source.write_text(f'''package main;
+import "io";
+import "net/http";
+func main() int {{
+    mux := http.NewServeMux();
+    mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {{
+        _ = w.Write("pong-static");
+    }});
+    srv := new(http.Server);
+    srv.Addr = "127.0.0.1:0";
+    srv.Handler = mux;
+    addrRes := srv.Listen();
+    if (addrRes.hasError()) return 1;
+    io.Println("READY ", addrRes.unwrap());
+    _ = srv.ServeTLS("{cert}", "{key}");
+    return 0;
+}}
+''')
+            static_bin = root / 'static-tls-server'
+            run(compiler, 'build', '--static', source, '-o', static_bin)
+            dyn = run('readelf', '-d', static_bin)
+            assert 'There is no dynamic section' in dyn, dyn
+            proc = subprocess.Popen([str(static_bin)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready = proc.stdout.readline().strip()
+                assert ready.startswith('READY '), (ready, proc.stderr.read())
+                addr = ready.split(' ', 1)[1]
+                ctx = ssl.create_default_context(cafile=str(cert))
+                with urllib.request.urlopen(f'https://{addr}/ping', context=ctx, timeout=5) as resp:
+                    assert resp.status == 200 and resp.read().decode('utf-8') == 'pong-static'
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+            print('Static HTTPS server linking and execution passed.')
 print('HTTP cold, hot and uncached linking passed. Unrelated programs do not link libcurl.')
