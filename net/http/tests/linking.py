@@ -127,7 +127,11 @@ func main() int {{
                     raise AssertionError((ready, err))
                 addr = ready.split(' ', 1)[1]
                 ctx = ssl.create_default_context(cafile=str(cert))
-                with urllib.request.urlopen(f'https://{addr}/ping', context=ctx, timeout=5) as resp:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}),
+                    urllib.request.HTTPSHandler(context=ctx),
+                )
+                with opener.open(f'https://{addr}/ping', timeout=5) as resp:
                     assert resp.status == 200 and resp.read().decode('utf-8') == 'pong-static'
             finally:
                 if proc.poll() is None:
