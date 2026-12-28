@@ -123,9 +123,12 @@ The server API follows Go's `net/http` design:
   `ClientAuth.RequireAndVerify` (mTLS).
 
 Native clients use libcurl's TLS backend (with the Windows OS trust store on
-libcurl 7.71+ when no `RootCAFile` is set). Native TLS servers dynamically load
-OpenSSL (`libssl`) at runtime so no extra link flags are required. TLS settings
-apply to the built-in native transport/server; custom transports configure their own.
+libcurl 7.71+ when no `RootCAFile` is set). Dynamic builds load OpenSSL
+(`libssl`) at runtime so no extra link flags are required; static builds
+(`ocean build --static`) bind OpenSSL 3.0+ directly at link time via `pkg-config
+--static --libs openssl` (or user-supplied link inputs) to avoid `dlopen` in
+statically linked executables. TLS settings apply to the built-in native
+transport/server; custom transports configure their own.
 
 Timeout is a nonnegative nanosecond budget; use `time.Second` and
 `time.Millisecond`. Zero means no deadline. A negative Timeout panics.
