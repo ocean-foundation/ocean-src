@@ -433,7 +433,10 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     }
     if (clientFd >= 0) {
         unlockHandle(f.handle);
-        _ = setNonBlocking(clientFd);
+        if (!setNonBlocking(clientFd)) {
+            closeRawSock(clientFd);
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
+        }
         @target(macos) {
             one: i32 = 1;
             _ = extern.setsockopt(clientFd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);

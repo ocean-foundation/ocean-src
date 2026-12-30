@@ -17,12 +17,19 @@ struct fdEntry {
     closed bool;
 }
 
+maxWakersPerDir: const int = 64;
+
 func appendUniqueWaker(list []Waker, w Waker) []Waker {
     for (i := 0; i < len(list); i++) {
         if (list[i].data == w.data) {
             list[i] = w;
             return list;
         }
+    }
+    if (len(list) >= maxWakersPerDir) {
+        // Bound retained wakers if callers abandon registrations (e.g. repeated
+        // Timeout(0, Read)) without removing other recent live waiters.
+        list = list[1:];
     }
     list.append(w);
     return list;
@@ -33,6 +40,7 @@ reactorMu: sync.Mutex;
 reactorInited: bool = false;
 reactorDrivenByRuntime: bool = false;
 reactorThreadRunning: bool = false;
+exitedFallbackThreads: []int = []int{};
 reactorEntries: map[int]*fdEntry = map[int]*fdEntry{};
 reactorUnparked: bool = false;
 
@@ -411,11 +419,32 @@ func hasActiveInterestsLocked() bool {
     return false;
 }
 
+func reapFallbackThreads() {
+    reactorMu.Lock();
+    if (len(exitedFallbackThreads) == 0) {
+        reactorMu.Unlock();
+        return;
+    }
+    ready := []int{};
+    stillRunning := []int{};
+    for (i := 0; i < len(exitedFallbackThreads); i++) {
+        id := exitedFallbackThreads[i];
+        if (threads.IsDone(id)) ready.append(id);
+        else stillRunning.append(id);
+    }
+    exitedFallbackThreads = stillRunning;
+    reactorMu.Unlock();
+    for (i := 0; i < len(ready); i++) {
+        threads.Await(ready[i]);
+    }
+}
+
 func fallbackReactorLoop() {
     for (;;) {
         reactorMu.Lock();
         if (!hasActiveInterestsLocked()) {
             reactorThreadRunning = false;
+            exitedFallbackThreads.append(threads.CurrentID());
             reactorMu.Unlock();
             return;
         }
@@ -483,6 +512,7 @@ func reactorRegisterRead(fd int, w Waker) bool {
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
     if (spawnFallback) {
+        reapFallbackThreads();
         _ = threads.Spawn(fallbackReactorLoop);
     }
     return true;
@@ -514,6 +544,7 @@ func reactorRegisterWrite(fd int, w Waker) bool {
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
     if (spawnFallback) {
+        reapFallbackThreads();
         _ = threads.Spawn(fallbackReactorLoop);
     }
     return true;
