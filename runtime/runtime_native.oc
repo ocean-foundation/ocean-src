@@ -131,6 +131,18 @@ func removeBlockWaiter(st *blockState) {
     execMu.Unlock();
 }
 
+func handoffIoDriverIfFree() {
+    execMu.Lock();
+    bw := Optional<*blockState>.none;
+    if (hasIoDriver && !driverParked) {
+        bw = popBlockWaiterLocked();
+    }
+    execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
+}
+
 func parkInIoDriver() {
     execMu.Lock();
     drv := ioDriver;
@@ -321,7 +333,14 @@ func workerLoop() {
         // Exit cleanly when no spawned tasks remain so process shutdown joins immediately.
         if (activeTasks <= 0) {
             activeWorkers--;
+            bw := Optional<*blockState>.none;
+            if (hasIoDriver && !driverParked) {
+                bw = popBlockWaiterLocked();
+            }
             execMu.Unlock();
+            if (bw.hasValue()) {
+                wakeBlock(bw.unwrap() -> (*void));
+            }
             return;
         }
 
@@ -427,6 +446,7 @@ func BlockOn<T>(f Future<T>) T {
                 st.mu.Lock();
                 st.done = true;
                 st.mu.Unlock();
+                handoffIoDriverIfFree();
                 return v;
             }
             Poll<T>.pending => {}
