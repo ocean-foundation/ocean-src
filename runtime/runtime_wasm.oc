@@ -1,0 +1,142 @@
+@target(wasm)
+package runtime;
+
+struct joinState<T> {
+    done bool;
+    taken bool;
+    result Poll<T>;
+    waker Optional<Waker>;
+}
+
+// JoinHandle<T> awaits the completion of a task created by Spawn.
+struct JoinHandle<T> {
+    @private state *joinState<T>;
+}
+
+func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
+    st := h.state;
+    if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
+    if (st.done) {
+        if (st.taken) panic "runtime: JoinHandle polled after completion";
+        st.taken = true;
+        res := st.result;
+        st.result = Poll<T>.pending;
+        return res;
+    }
+    st.waker = Optional<Waker>.value(cx.Waker());
+    return Poll<T>.pending;
+}
+
+struct taskBox<T> {
+    fut Future<T>;
+    state *joinState<T>;
+}
+
+struct taskNode {
+    data *void;
+    pollFn func(*void, *Context) bool;
+    scheduled bool;
+    done bool;
+}
+
+wasmQueue: []*taskNode = []*taskNode{};
+wasmHead: int = 0;
+
+// SetIoDriver is not supported on the single-threaded Wasm runtime.
+func SetIoDriver(driver IoDriver) bool {
+    _ = driver;
+    return false;
+}
+
+func enqueueWasmTask(node *taskNode) {
+    if (node.done || node.scheduled) return;
+    node.scheduled = true;
+    wasmQueue.append(node);
+}
+
+func wakeWasmTask(raw *void) {
+    enqueueWasmTask(raw -> (*taskNode));
+}
+
+func pollWasmTask<T>(raw *void, cx *Context) bool {
+    box := raw -> (*taskBox<T>);
+    match (box.fut.poll(cx)) {
+        Poll<T>.ready(v) => {
+            st := box.state;
+            st.result = Poll<T>.ready(v);
+            st.done = true;
+            w := st.waker;
+            st.waker = Optional<Waker>.none;
+            if (w.hasValue()) {
+                w.unwrap().wake();
+            }
+            return true;
+        }
+        Poll<T>.pending => {
+            return false;
+        }
+    }
+}
+
+func drainOneWasmTask() bool {
+    if (wasmHead >= len(wasmQueue)) {
+        if (len(wasmQueue) > 0) {
+            wasmQueue = []*taskNode{};
+            wasmHead = 0;
+        }
+        return false;
+    }
+    node := wasmQueue[wasmHead];
+    wasmHead++;
+    if (wasmHead >= len(wasmQueue)) {
+        wasmQueue = []*taskNode{};
+        wasmHead = 0;
+    }
+    if (node.done) return true;
+    node.scheduled = false;
+    cx := Context{Waker{node -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
+    if (node.pollFn(node.data, &cx)) {
+        node.done = true;
+    }
+    return true;
+}
+
+// Spawn schedules a future on the single-threaded Wasm cooperative queue.
+func Spawn<T>(f Future<T>) JoinHandle<T> {
+    st := new(joinState<T>);
+    st.result = Poll<T>.pending;
+    box := new(taskBox<T>);
+    box.fut = f;
+    box.state = st;
+    node := new(taskNode);
+    node.data = box -> (*void);
+    node.pollFn = func(raw *void, cx *Context) bool { return pollWasmTask<T>(raw, cx); };
+    enqueueWasmTask(node);
+    return JoinHandle<T>{st};
+}
+
+struct wasmBlockFlag {
+    woken bool;
+}
+
+func wakeWasmBlock(raw *void) {
+    flag := raw -> (*wasmBlockFlag);
+    flag.woken = true;
+}
+
+// BlockOn drives a future to completion cooperatively on Wasm.
+func BlockOn<T>(f Future<T>) T {
+    flag: wasmBlockFlag;
+    cx := Context{Waker{(&flag) -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
+    for (;;) {
+        flag.woken = false;
+        match (f.poll(&cx)) {
+            Poll<T>.ready(v) => { return v; }
+            Poll<T>.pending => {}
+        }
+        if (flag.woken) continue;
+        if (!drainOneWasmTask()) {
+            if (!flag.woken) panic "runtime.BlockOn: deadlock (no runnable tasks on wasm)";
+        }
+    }
+}
