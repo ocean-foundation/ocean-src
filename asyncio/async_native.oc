@@ -97,14 +97,25 @@ timerSliceNs: const int = 5000000; // 5ms cancellation granularity
 struct timeoutWakerState {
     parent Waker;
     canceled bool;
+    parentTimeout Optional<*timeoutWakerState>;
 }
 
 activeTimeoutWakers: map[int]*timeoutWakerState = map[int]*timeoutWakerState{};
 
+func isTimeoutCanceledLocked(tw *timeoutWakerState) bool {
+    cur := tw;
+    for ((cur -> int) != 0) {
+        if (cur.canceled) return true;
+        if (!cur.parentTimeout.hasValue()) break;
+        cur = cur.parentTimeout.unwrap();
+    }
+    return false;
+}
+
 func wakeTimeoutChild(raw *void) {
     tw := raw -> (*timeoutWakerState);
     asyncMu.Lock();
-    isCanceled := tw.canceled;
+    isCanceled := isTimeoutCanceledLocked(tw);
     p := tw.parent;
     asyncMu.Unlock();
     if (!isCanceled) {
@@ -123,7 +134,7 @@ struct sleepState {
 
 func isSleepCanceledLocked(st *sleepState) bool {
     if (st.canceled) return true;
-    if (st.timeoutWaker.hasValue() && st.timeoutWaker.unwrap().canceled) return true;
+    if (st.timeoutWaker.hasValue() && isTimeoutCanceledLocked(st.timeoutWaker.unwrap())) return true;
     return false;
 }
 
@@ -241,9 +252,24 @@ struct timeoutFuture<T> {
 }
 
 func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
+    outerWaker := cx.Waker();
     asyncMu.Lock();
-    t.childWaker.parent = cx.Waker();
+    t.childWaker.parent = outerWaker;
+    outerTw, hasOuter := activeTimeoutWakers[outerWaker.data -> int];
+    if (hasOuter) {
+        t.childWaker.parentTimeout = Optional<*timeoutWakerState>.value(outerTw);
+        t.timer.timeoutWaker = Optional<*timeoutWakerState>.value(outerTw);
+    }
+    activeTimeoutWakers[t.childWaker -> int] = t.childWaker;
     asyncMu.Unlock();
+
+    childKey := t.childWaker -> int;
+    defer func() {
+        asyncMu.Lock();
+        delete(activeTimeoutWakers, childKey);
+        asyncMu.Unlock();
+    }();
+
     childCx := Context{Waker{t.childWaker -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)}};
 
     match (t.fut.poll(&childCx)) {
@@ -251,7 +277,6 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
             cancelSleepTimer(t.timer);
             asyncMu.Lock();
             t.childWaker.canceled = true;
-            delete(activeTimeoutWakers, t.childWaker -> int);
             asyncMu.Unlock();
             reapExitedThreads();
             return Poll<Result<T>>.ready(Result<T>.value(v));
@@ -263,12 +288,11 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     asyncMu.Lock();
     if (st.done) {
         t.childWaker.canceled = true;
-        delete(activeTimeoutWakers, t.childWaker -> int);
         asyncMu.Unlock();
         reapExitedThreads();
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
-    st.waker = Optional<Waker>.value(cx.Waker());
+    st.waker = Optional<Waker>.value(outerWaker);
     alreadyStarted := st.started;
     asyncMu.Unlock();
     if (!alreadyStarted) {
@@ -278,7 +302,6 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     expired := st.done;
     if (expired) {
         t.childWaker.canceled = true;
-        delete(activeTimeoutWakers, t.childWaker -> int);
     }
     asyncMu.Unlock();
     if (expired) {
@@ -295,9 +318,6 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
     st.durationNs = ns;
     if (ns <= 0) st.done = true;
     tw := new(timeoutWakerState);
-    asyncMu.Lock();
-    activeTimeoutWakers[tw -> int] = tw;
-    asyncMu.Unlock();
     return timeoutFuture<T>{f, st, tw};
 }
 
