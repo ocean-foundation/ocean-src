@@ -36,6 +36,7 @@ struct taskNode {
     data *void;
     pollFn func(*void, *Context) bool;
     scheduled bool;
+    running bool;
     done bool;
 }
 
@@ -49,7 +50,12 @@ func SetIoDriver(driver IoDriver) bool {
 }
 
 func enqueueWasmTask(node *taskNode) {
-    if (node.done || node.scheduled) return;
+    if (node.done) return;
+    if (node.running) {
+        node.scheduled = true;
+        return;
+    }
+    if (node.scheduled) return;
     node.scheduled = true;
     wasmQueue.append(node);
 }
@@ -99,11 +105,17 @@ func drainOneWasmTask() bool {
         wasmQueue = rem;
         wasmHead = 0;
     }
-    if (node.done) return true;
+    if (node.done || node.running) return true;
     node.scheduled = false;
+    node.running = true;
     cx := Context{Waker{node -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
-    if (node.pollFn(node.data, &cx)) {
+    ready := node.pollFn(node.data, &cx);
+    node.running = false;
+    if (ready) {
         node.done = true;
+        node.scheduled = false;
+    } else if (node.scheduled) {
+        wasmQueue.append(node);
     }
     return true;
 }
@@ -146,9 +158,11 @@ func BlockOn<T>(f Future<T>) T {
             }
             Poll<T>.pending => {}
         }
-        if (flag.woken) continue;
-        if (!drainOneWasmTask()) {
-            if (!flag.woken) panic "runtime.BlockOn: deadlock (no runnable tasks on wasm)";
+        // Always drain queued tasks even when f self-woke (e.g. YieldNow) so
+        // spawned tasks are never starved.
+        drained := drainOneWasmTask();
+        if (!drained && !flag.woken) {
+            panic "runtime.BlockOn: deadlock (no runnable tasks on wasm)";
         }
     }
 }

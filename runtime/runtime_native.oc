@@ -8,7 +8,6 @@ defaultWorkers: const int = 4;
 ioPollInterval: const int = 61;
 
 struct joinState<T> {
-    mu sync.Mutex;
     done bool;
     taken bool;
     result Poll<T>;
@@ -23,20 +22,20 @@ struct JoinHandle<T> {
 func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
     st := h.state;
     if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
-    st.mu.Lock();
+    taskMu.Lock();
     if (st.done) {
         if (st.taken) {
-            st.mu.Unlock();
+            taskMu.Unlock();
             panic "runtime: JoinHandle polled after completion";
         }
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
-        st.mu.Unlock();
+        taskMu.Unlock();
         return res;
     }
     st.waker = Optional<Waker>.value(cx.Waker());
-    st.mu.Unlock();
+    taskMu.Unlock();
     return Poll<T>.pending;
 }
 
@@ -46,7 +45,6 @@ struct taskBox<T> {
 }
 
 struct taskNode {
-    mu sync.Mutex;
     data *void;
     pollFn func(*void, *Context) bool;
     scheduled bool;
@@ -60,7 +58,6 @@ struct workerWaiter {
 }
 
 struct blockState {
-    mu sync.Mutex;
     woken bool;
     parked bool;
     done bool;
@@ -68,6 +65,8 @@ struct blockState {
 }
 
 execMu: sync.Mutex;
+taskMu: sync.Mutex;
+blockMu: sync.Mutex;
 activeTasks: int = 0;
 activeWorkers: int = 0;
 runQueue: []*taskNode = []*taskNode{};
@@ -263,22 +262,22 @@ func popTaskLocked() Optional<*taskNode> {
 }
 
 func enqueueTask(node *taskNode) {
-    node.mu.Lock();
+    taskMu.Lock();
     if (node.done) {
-        node.mu.Unlock();
+        taskMu.Unlock();
         return;
     }
     if (node.running) {
         node.scheduled = true;
-        node.mu.Unlock();
+        taskMu.Unlock();
         return;
     }
     if (node.scheduled) {
-        node.mu.Unlock();
+        taskMu.Unlock();
         return;
     }
     node.scheduled = true;
-    node.mu.Unlock();
+    taskMu.Unlock();
     pushTask(node);
 }
 
@@ -300,21 +299,21 @@ func workerLoop() {
                 polls = 0;
                 maybePollIoDriver();
             }
-            node.mu.Lock();
+            taskMu.Lock();
             if (node.done) {
-                node.mu.Unlock();
+                taskMu.Unlock();
                 continue;
             }
             node.scheduled = false;
             node.running = true;
-            node.mu.Unlock();
+            taskMu.Unlock();
 
             cx := Context{Waker{node -> (*void), Optional<func(*void)>.value(wakeTask)}};
             ready := node.pollFn(node.data, &cx);
 
             requeue := false;
             finishedAll := false;
-            node.mu.Lock();
+            taskMu.Lock();
             node.running = false;
             if (ready) {
                 node.done = true;
@@ -322,7 +321,7 @@ func workerLoop() {
             } else if (node.scheduled) {
                 requeue = true;
             }
-            node.mu.Unlock();
+            taskMu.Unlock();
             if (ready) {
                 execMu.Lock();
                 activeTasks--;
@@ -388,12 +387,12 @@ func pollTask<T>(raw *void, cx *Context) bool {
     match (box.fut.poll(cx)) {
         Poll<T>.ready(v) => {
             st := box.state;
-            st.mu.Lock();
+            taskMu.Lock();
             st.result = Poll<T>.ready(v);
             st.done = true;
             w := st.waker;
             st.waker = Optional<Waker>.none;
-            st.mu.Unlock();
+            taskMu.Unlock();
             if (w.hasValue()) {
                 w.unwrap().wake();
             }
@@ -426,9 +425,9 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
 
 func wakeBlock(raw *void) {
     st := raw -> (*blockState);
-    st.mu.Lock();
+    blockMu.Lock();
     if (st.done) {
-        st.mu.Unlock();
+        blockMu.Unlock();
         return;
     }
     st.woken = true;
@@ -436,7 +435,7 @@ func wakeBlock(raw *void) {
         st.parked = false;
         st.wg.Done();
     }
-    st.mu.Unlock();
+    blockMu.Unlock();
     unparkIoDriverIfParked();
 }
 
@@ -446,33 +445,34 @@ func BlockOn<T>(f Future<T>) T {
     st := new(blockState);
     cx := Context{Waker{st -> (*void), Optional<func(*void)>.value(wakeBlock)}};
     for (;;) {
-        st.mu.Lock();
+        blockMu.Lock();
         st.woken = false;
-        st.mu.Unlock();
+        blockMu.Unlock();
 
         match (f.poll(&cx)) {
             Poll<T>.ready(v) => {
                 removeBlockWaiter(st);
-                st.mu.Lock();
+                blockMu.Lock();
                 st.done = true;
-                st.mu.Unlock();
+                st.wg.Destroy();
+                blockMu.Unlock();
                 handoffIoDriverIfFree();
                 return v;
             }
             Poll<T>.pending => {}
         }
 
-        st.mu.Lock();
+        blockMu.Lock();
         if (st.woken) {
-            st.mu.Unlock();
+            blockMu.Unlock();
             continue;
         }
-        st.mu.Unlock();
+        blockMu.Unlock();
 
         if (tryClaimIoDriver()) {
-            st.mu.Lock();
+            blockMu.Lock();
             alreadyWoken := st.woken;
-            st.mu.Unlock();
+            blockMu.Unlock();
             if (!alreadyWoken) {
                 parkInIoDriver();
             } else {
@@ -487,9 +487,9 @@ func BlockOn<T>(f Future<T>) T {
         if (hasIoDriver && !driverParked) {
             driverParked = true;
             execMu.Unlock();
-            st.mu.Lock();
+            blockMu.Lock();
             alreadyWoken := st.woken;
-            st.mu.Unlock();
+            blockMu.Unlock();
             if (!alreadyWoken) {
                 parkInIoDriver();
             } else {
@@ -504,18 +504,18 @@ func BlockOn<T>(f Future<T>) T {
         }
         execMu.Unlock();
 
-        st.mu.Lock();
+        blockMu.Lock();
         if (st.woken) {
-            st.mu.Unlock();
+            blockMu.Unlock();
             if (registeredBw) removeBlockWaiter(st);
             continue;
         }
         st.parked = true;
         st.wg.Add(1);
-        st.mu.Unlock();
+        blockMu.Unlock();
         st.wg.Wait();
         if (registeredBw) removeBlockWaiter(st);
-        st.mu.Lock();
-        st.mu.Unlock();
+        blockMu.Lock();
+        blockMu.Unlock();
     }
 }
