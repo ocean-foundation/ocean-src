@@ -300,11 +300,20 @@ struct timeoutFuture<T> {
 func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     outerWaker := cx.Waker();
     asyncMu.Lock();
+    if (isSleepCanceledLocked(t.timer)) {
+        t.timer.canceled = false;
+        t.timer.started = false;
+        t.timer.timeoutWaker = Optional<*timeoutWakerState>.none;
+        t.timer.gen++;
+    }
     t.childWaker.parent = outerWaker;
     outerTw, hasOuter := activeTimeoutWakers[outerWaker.data -> int];
     if (hasOuter) {
         t.childWaker.parentTimeout = Optional<*timeoutWakerState>.value(outerTw);
         t.timer.timeoutWaker = Optional<*timeoutWakerState>.value(outerTw);
+    } else {
+        t.childWaker.parentTimeout = Optional<*timeoutWakerState>.none;
+        t.timer.timeoutWaker = Optional<*timeoutWakerState>.none;
     }
     activeTimeoutWakers[t.childWaker -> int] = t.childWaker;
     asyncMu.Unlock();
