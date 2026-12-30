@@ -51,7 +51,7 @@ import "sync";
     pollIn: const i16 = 256;
     pollOut: const i16 = 16;
     solSocket: const i32 = 65535;
-    soReuseAddr: const i32 = 4;
+    soExclusiveAddrUse: const i32 = -5; // ~SO_REUSEADDR in Winsock2.h
     soError: const i32 = 4103;
     struct wsaDataBuf { raw buffer<u8, 512>; }
     struct ws2API {
@@ -271,11 +271,25 @@ func getSocketError(fd int) i32 {
     }
 }
 
+// Fixed stripe mutexes avoid leaking per-socket native sync.Mutex resources.
+sockLockStripes: const int = 64;
+sockLocks: [64]sync.Mutex;
+
 struct sockHandle {
-    mu sync.Mutex;
+    stripe int;
     fd int;
     closed bool;
 }
+
+func newSockHandle(fd int) *sockHandle {
+    h := new(sockHandle);
+    h.stripe = (fd >= 0 ? fd : 0) & (sockLockStripes - 1);
+    h.fd = fd;
+    return h;
+}
+
+func lockHandle(h *sockHandle) { sockLocks[h.stripe].Lock(); }
+func unlockHandle(h *sockHandle) { sockLocks[h.stripe].Unlock(); }
 
 // TcpStream is an async TCP connection.
 struct TcpStream {
@@ -296,9 +310,9 @@ func (l TcpListener) Addr() string {
 // Close closes the TCP listener and wakes any pending Accept futures.
 func (l TcpListener) Close() {
     if ((l.handle -> int) == 0) return;
-    l.handle.mu.Lock();
+    lockHandle(l.handle);
     if (l.handle.closed) {
-        l.handle.mu.Unlock();
+        unlockHandle(l.handle);
         return;
     }
     fd := l.handle.fd;
@@ -309,16 +323,16 @@ func (l TcpListener) Close() {
         @target(linux, macos) { _ = extern.close(fd -> i32); }
         @target(windows) { _ = ws2.closeSock(fd -> u64); }
     }
-    l.handle.mu.Unlock();
+    unlockHandle(l.handle);
     for (i := 0; i < len(toWake); i++) toWake[i].wake();
 }
 
 // Close closes the TCP stream and wakes any pending Read/Write futures.
 func (s TcpStream) Close() {
     if ((s.handle -> int) == 0) return;
-    s.handle.mu.Lock();
+    lockHandle(s.handle);
     if (s.handle.closed) {
-        s.handle.mu.Unlock();
+        unlockHandle(s.handle);
         return;
     }
     fd := s.handle.fd;
@@ -329,7 +343,7 @@ func (s TcpStream) Close() {
         @target(linux, macos) { _ = extern.close(fd -> i32); }
         @target(windows) { _ = ws2.closeSock(fd -> u64); }
     }
-    s.handle.mu.Unlock();
+    unlockHandle(s.handle);
     for (i := 0; i < len(toWake); i++) toWake[i].wake();
 }
 
@@ -351,7 +365,7 @@ func Listen(addr string) Result<TcpListener> {
         if (raw == (~(0 -> u64))) return Result<TcpListener>.error("net: socket failed");
         fd = raw -> int;
         one: i32 = 1;
-        _ = ws2.setSockOpt(raw, solSocket, soReuseAddr, (&one) -> (*const void), 4);
+        _ = ws2.setSockOpt(raw, solSocket, soExclusiveAddrUse, (&one) -> (*const void), 4);
     }
     if (!setNonBlocking(fd)) {
         closeRawSock(fd);
@@ -386,8 +400,7 @@ func Listen(addr string) Result<TcpListener> {
         _ = ws2.getSockName(fd -> u64, (&boundSa) -> (*void), &slen);
     }
     boundAddr := formatIPv4(boundSa.addr) + ":" + io.Sprint(ntohs(boundSa.port) -> int);
-    h := new(sockHandle);
-    h.fd = fd;
+    h := newSockHandle(fd);
     return Result<TcpListener>.value(TcpListener{h, boundAddr});
 }
 
@@ -399,9 +412,9 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     if ((f.handle -> int) == 0) {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
-    f.handle.mu.Lock();
+    lockHandle(f.handle);
     if (f.handle.closed || f.handle.fd < 0) {
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
     fd := f.handle.fd;
@@ -419,23 +432,25 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (raw != (~(0 -> u64))) clientFd = raw -> int;
     }
     if (clientFd >= 0) {
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         _ = setNonBlocking(clientFd);
         @target(macos) {
             one: i32 = 1;
             _ = extern.setsockopt(clientFd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
         }
-        ch := new(sockHandle);
-        ch.fd = clientFd;
+        ch := newSockHandle(clientFd);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
     }
     err := lastSockErr();
     if (isWouldBlock(err)) {
-        reactorRegisterRead(fd, cx.Waker());
-        f.handle.mu.Unlock();
+        regOk := reactorRegisterRead(fd, cx.Waker());
+        unlockHandle(f.handle);
+        if (!regOk) {
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+        }
         return Poll<Result<TcpStream>>.pending;
     }
-    f.handle.mu.Unlock();
+    unlockHandle(f.handle);
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: accept failed"));
 }
 
@@ -490,14 +505,17 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             rc = ws2.connect(fd -> u64, (&sa) -> (*const void), 16);
         }
         if (rc == 0) {
-            ch := new(sockHandle);
-            ch.fd = fd;
+            ch := newSockHandle(fd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
         }
         err := lastSockErr();
         if (isInProgress(err)) {
             f.fd = fd;
-            reactorRegisterWrite(fd, cx.Waker());
+            if (!reactorRegisterWrite(fd, cx.Waker())) {
+                f.fd = -1;
+                closeRawSock(fd);
+                return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+            }
             return Poll<Result<TcpStream>>.pending;
         }
         closeRawSock(fd);
@@ -508,7 +526,12 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     // (writability or error) before checking SO_ERROR so spurious polls from
     // JoinAll/Timeout do not return an unconnected TcpStream.
     if (!isConnectReady(f.fd)) {
-        reactorRegisterWrite(f.fd, cx.Waker());
+        if (!reactorRegisterWrite(f.fd, cx.Waker())) {
+            fd := f.fd;
+            f.fd = -1;
+            closeRawSock(fd);
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+        }
         return Poll<Result<TcpStream>>.pending;
     }
     soErr := getSocketError(f.fd);
@@ -519,8 +542,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
     }
     reactorDeregister(f.fd);
-    ch := new(sockHandle);
-    ch.fd = f.fd;
+    ch := newSockHandle(f.fd);
     f.fd = -1;
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
 }
@@ -542,9 +564,9 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
     capN := f.maxBytes > 0 ? f.maxBytes : 4096;
     buf: [capN]i8;
 
-    f.handle.mu.Lock();
+    lockHandle(f.handle);
     if (f.handle.closed || f.handle.fd < 0) {
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
     fd := f.handle.fd;
@@ -556,18 +578,21 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         n = ws2.recv(fd -> u64, buf.data, capN -> i32, 0) -> int;
     }
     if (n >= 0) {
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         out := []i8{};
         for (i := 0; i < n; i++) out.append(buf[i]);
         return Poll<Result<[]i8>>.ready(Result<[]i8>.value(out));
     }
     err := lastSockErr();
     if (isWouldBlock(err)) {
-        reactorRegisterRead(fd, cx.Waker());
-        f.handle.mu.Unlock();
+        regOk := reactorRegisterRead(fd, cx.Waker());
+        unlockHandle(f.handle);
+        if (!regOk) {
+            return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: reactor registration failed"));
+        }
         return Poll<Result<[]i8>>.pending;
     }
-    f.handle.mu.Unlock();
+    unlockHandle(f.handle);
     return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: read failed"));
 }
 
@@ -587,9 +612,9 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
     if ((f.handle -> int) == 0) {
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
-    f.handle.mu.Lock();
+    lockHandle(f.handle);
     if (f.handle.closed || f.handle.fd < 0) {
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
     fd := f.handle.fd;
@@ -609,19 +634,22 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
             continue;
         }
         if (n == 0) {
-            f.handle.mu.Unlock();
+            unlockHandle(f.handle);
             return Poll<Result<int>>.ready(Result<int>.error("net: short write"));
         }
         err := lastSockErr();
         if (isWouldBlock(err)) {
-            reactorRegisterWrite(fd, cx.Waker());
-            f.handle.mu.Unlock();
+            regOk := reactorRegisterWrite(fd, cx.Waker());
+            unlockHandle(f.handle);
+            if (!regOk) {
+                return Poll<Result<int>>.ready(Result<int>.error("net: reactor registration failed"));
+            }
             return Poll<Result<int>>.pending;
         }
-        f.handle.mu.Unlock();
+        unlockHandle(f.handle);
         return Poll<Result<int>>.ready(Result<int>.error("net: write failed"));
     }
-    f.handle.mu.Unlock();
+    unlockHandle(f.handle);
     return Poll<Result<int>>.ready(Result<int>.value(f.offset));
 }
 
