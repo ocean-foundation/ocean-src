@@ -1,0 +1,121 @@
+@target(native)
+package net;
+
+import "runtime";
+import "testing";
+
+async func echoServerOnce(listener TcpListener) Result<string> {
+    connRes := listener.Accept().await();
+    if (connRes.hasError()) return Result<string>.error(connRes.error());
+    conn := connRes.unwrap();
+    msgRes := conn.ReadString(1024).await();
+    if (msgRes.hasError()) {
+        conn.Close();
+        return Result<string>.error(msgRes.error());
+    }
+    msg := msgRes.unwrap();
+    wRes := conn.WriteString("echo:" + msg).await();
+    conn.Close();
+    if (wRes.hasError()) return Result<string>.error(wRes.error());
+    return Result<string>.value(msg);
+}
+
+@test func TestTcpEchoAsync(t *testing.T) {
+    lRes := Listen("127.0.0.1:0");
+    if (lRes.hasError()) { t.Error("Listen failed: " + lRes.error()); return; }
+    listener := lRes.unwrap();
+    addr := listener.Addr();
+
+    srvHandle := runtime.Spawn<Result<string>>(echoServerOnce(listener));
+
+    cRes := Dial(addr).await();
+    if (cRes.hasError()) {
+        listener.Close();
+        _ = srvHandle.await();
+        t.Error("Dial failed: " + cRes.error() + " addr=" + addr);
+        return;
+    }
+    client := cRes.unwrap();
+    wRes := client.WriteString("hello-async").await();
+    if (wRes.hasError()) {
+        client.Close();
+        listener.Close();
+        _ = srvHandle.await();
+        t.Error("WriteString failed: " + wRes.error());
+        return;
+    }
+    replyRes := client.ReadString(1024).await();
+    client.Close();
+    srvRes := srvHandle.await();
+    listener.Close();
+
+    if (replyRes.hasError()) { t.Error("ReadString failed: " + replyRes.error()); return; }
+    if (replyRes.unwrap() != "echo:hello-async") {
+        t.Error("expected 'echo:hello-async', got '" + replyRes.unwrap() + "'");
+    }
+    if (srvRes.hasError()) { t.Error("server failed: " + srvRes.error()); return; }
+    if (srvRes.unwrap() != "hello-async") {
+        t.Error("expected server to receive 'hello-async', got '" + srvRes.unwrap() + "'");
+    }
+    if (!reactorDrivenByRuntime) {
+        t.Error("expected default native runtime to accept SetIoDriver");
+    }
+}
+
+async func echoServerMulti(listener TcpListener, count int) Result<int> {
+    served := 0;
+    for (i := 0; i < count; i++) {
+        connRes := listener.Accept().await();
+        if (connRes.hasError()) return Result<int>.error(connRes.error());
+        conn := connRes.unwrap();
+        msgRes := conn.ReadString(256).await();
+        if (msgRes.hasError()) {
+            conn.Close();
+            return Result<int>.error(msgRes.error());
+        }
+        wRes := conn.WriteString(msgRes.unwrap()).await();
+        conn.Close();
+        if (wRes.hasError()) return Result<int>.error(wRes.error());
+        served++;
+    }
+    return Result<int>.value(served);
+}
+
+@test func TestTcpMultiClientAndErrors(t *testing.T) {
+    bad := Listen("not-a-valid-addr");
+    if (!bad.hasError()) t.Error("expected Listen on invalid addr to fail");
+
+    badDial := Dial("invalid").await();
+    if (!badDial.hasError()) t.Error("expected Dial on invalid addr to fail");
+
+    lRes := Listen("127.0.0.1:0");
+    if (lRes.hasError()) { t.Error("Listen failed: " + lRes.error()); return; }
+    listener := lRes.unwrap();
+    addr := listener.Addr();
+
+    srv := runtime.Spawn<Result<int>>(echoServerMulti(listener, 3));
+    for (i := 0; i < 3; i++) {
+        cRes := Dial(addr).await();
+        if (cRes.hasError()) {
+            listener.Close();
+            _ = srv.await();
+            t.Error("Dial failed: " + cRes.error());
+            return;
+        }
+        c := cRes.unwrap();
+        _ = c.WriteString("ping").await();
+        r := c.ReadString(64).await();
+        c.Close();
+        if (r.hasError() || r.unwrap() != "ping") {
+            listener.Close();
+            _ = srv.await();
+            t.Error("echo mismatch");
+            return;
+        }
+    }
+    srvRes := srv.await();
+    listener.Close();
+    if (srvRes.hasError() || srvRes.unwrap() != 3) {
+        t.Error("expected server to handle 3 clients");
+    }
+}
