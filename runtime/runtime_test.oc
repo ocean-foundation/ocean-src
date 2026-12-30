@@ -1,0 +1,140 @@
+@target(native)
+package runtime;
+
+import "sync";
+import "testing";
+
+async func addAsync(a int, b int) int {
+    YieldNow().await();
+    return a + b;
+}
+
+async func voidTask(counter *int, mu *sync.Mutex) {
+    YieldNow().await();
+    mu.Lock();
+    *counter = *counter + 1;
+    mu.Unlock();
+}
+
+async func incTask(counter *int, mu *sync.Mutex) int {
+    YieldNow().await();
+    mu.Lock();
+    *counter = *counter + 1;
+    v := *counter;
+    mu.Unlock();
+    return v;
+}
+
+@test func TestBlockOnAndYield(t *testing.T) {
+    got := BlockOn<int>(addAsync(20, 22));
+    if (got != 42) t.Errorf("expected 42, got {}", got);
+    // Sync .await() should also lower through runtime.BlockOn.
+    got2 := addAsync(10, 5).await();
+    if (got2 != 15) t.Errorf("expected 15, got {}", got2);
+}
+
+@test func TestSpawnAndJoinHandle(t *testing.T) {
+    h1 := Spawn<int>(addAsync(10, 20));
+    h2 := Spawn<int>(addAsync(100, 200));
+    v1 := h1.await();
+    v2 := h2.await();
+    if (v1 != 30) t.Errorf("expected 30, got {}", v1);
+    if (v2 != 300) t.Errorf("expected 300, got {}", v2);
+}
+
+@test func TestSpawnConcurrentAndVoidAwait(t *testing.T) {
+    mu: sync.Mutex;
+    count := 0;
+    voidTask(&count, &mu).await();
+    h1 := Spawn<int>(incTask(&count, &mu));
+    h2 := Spawn<int>(incTask(&count, &mu));
+    _ = h1.await();
+    _ = h2.await();
+    mu.Destroy();
+    if (count != 3) t.Errorf("expected count 3, got {}", count);
+}
+
+struct mockDriverState {
+    mu sync.Mutex;
+    parks int;
+    polls int;
+    unparks int;
+    waker Optional<Waker>;
+    parked bool;
+    unparked bool;
+    wg sync.WaitGroup;
+}
+
+struct mockDriver {
+    st *mockDriverState;
+}
+
+func (d mockDriver) Park() {
+    st := d.st;
+    st.mu.Lock();
+    st.parks++;
+    w := st.waker;
+    st.waker = Optional<Waker>.none;
+    if (w.hasValue()) {
+        st.mu.Unlock();
+        w.unwrap().wake();
+        return;
+    }
+    if (st.unparked) {
+        st.unparked = false;
+        st.mu.Unlock();
+        return;
+    }
+    st.parked = true;
+    st.wg.Add(1);
+    st.mu.Unlock();
+    st.wg.Wait();
+    st.mu.Lock();
+    st.mu.Unlock();
+}
+
+func (d mockDriver) Poll() {
+    st := d.st;
+    st.mu.Lock();
+    st.polls++;
+    st.mu.Unlock();
+}
+
+func (d mockDriver) Unpark() {
+    st := d.st;
+    st.mu.Lock();
+    st.unparks++;
+    if (st.parked) {
+        st.parked = false;
+        st.wg.Done();
+    } else {
+        st.unparked = true;
+    }
+    st.mu.Unlock();
+}
+
+struct ioWaitFuture {
+    st *mockDriverState;
+    armed bool;
+}
+
+func (f *ioWaitFuture) poll(cx *Context) Poll<int> {
+    if (f.armed) return Poll<int>.ready(99);
+    f.armed = true;
+    f.st.mu.Lock();
+    f.st.waker = Optional<Waker>.value(cx.Waker());
+    f.st.mu.Unlock();
+    return Poll<int>.pending;
+}
+
+@test func TestSetIoDriver(t *testing.T) {
+    st := new(mockDriverState);
+    ok := SetIoDriver(mockDriver{st});
+    if (!ok) t.Error("expected native SetIoDriver to return true");
+    got := BlockOn<int>(ioWaitFuture{st, false});
+    if (got != 99) t.Errorf("expected 99, got {}", got);
+    st.mu.Lock();
+    parks := st.parks;
+    st.mu.Unlock();
+    if (parks < 1) t.Errorf("expected at least 1 Park call, got {}", parks);
+}

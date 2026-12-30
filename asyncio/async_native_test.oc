@@ -1,0 +1,109 @@
+@target(native)
+package asyncio;
+
+import "os";
+import "os/exec";
+import "testing";
+import "time";
+
+async func computeVal(x int) int {
+    Yield().await();
+    return x * 2;
+}
+
+async func slowVal(ms int, v int) int {
+    Sleep(ms * time.Millisecond).await();
+    return v;
+}
+
+@test func TestYieldAndJoinAll(t *testing.T) {
+    Yield().await();
+    futs := []Future<int>{};
+    futs.append(computeVal(1));
+    futs.append(computeVal(2));
+    futs.append(computeVal(3));
+    vals := JoinAll<int>(futs).await();
+    if (len(vals) != 3) { t.Errorf("expected 3 results, got {}", len(vals)); return; }
+    if (vals[0] != 2 || vals[1] != 4 || vals[2] != 6) {
+        t.Errorf("unexpected JoinAll results: {}, {}, {}", vals[0], vals[1], vals[2]);
+    }
+    empty := JoinAll<int>([]Future<int>{}).await();
+    if (len(empty) != 0) t.Errorf("expected 0 results for empty JoinAll, got {}", len(empty));
+}
+
+@test func TestSleepAndTimeout(t *testing.T) {
+    start := time.Monotonic();
+    Sleep(30 * time.Millisecond).await();
+    elapsed := time.Monotonic() - start;
+    if (elapsed < 10 * time.Millisecond) {
+        t.Errorf("Sleep returned too early: {} ns", elapsed);
+    }
+
+    // Fast future completes before timeout.
+    okRes := Timeout<int>(2 * time.Second, computeVal(21)).await();
+    if (okRes.hasError()) {
+        t.Errorf("expected fast Timeout to succeed, got: {}", okRes.error());
+    } else if (okRes.unwrap() != 42) {
+        t.Errorf("expected 42, got {}", okRes.unwrap());
+    }
+
+    // Slow future times out.
+    errRes := Timeout<int>(20 * time.Millisecond, slowVal(400, 7)).await();
+    if (!errRes.hasError()) {
+        t.Errorf("expected slow Timeout to fail, got value {}", errRes.unwrap());
+    }
+}
+
+@test func TestSpawnBlockingAndFileIO(t *testing.T) {
+    v := SpawnBlocking<int>(func() int { return 123; }).await();
+    if (v != 123) t.Errorf("expected 123, got {}", v);
+
+    tmpRes := os.CreateTemp("ocean-async-test-");
+    if (tmpRes.hasError()) { t.Error("CreateTemp failed: " + tmpRes.error()); return; }
+    path := tmpRes.unwrap();
+    defer func() { _ = os.Remove(path); }();
+
+    wRes := WriteFile(path, "hello async file").await();
+    if (wRes.hasError()) { t.Error("WriteFile failed: " + wRes.error()); return; }
+
+    rRes := ReadFile(path).await();
+    if (rRes.hasError()) { t.Error("ReadFile failed: " + rRes.error()); return; }
+    if (rRes.unwrap() != "hello async file") {
+        t.Error("ReadFile mismatch: " + rRes.unwrap());
+    }
+
+    openRes := Open(path, os.FileMode.Read).await();
+    if (openRes.hasError()) { t.Error("Open failed: " + openRes.error()); return; }
+    f := openRes.unwrap();
+    chunkRes := f.Readchunk(5).await();
+    if (chunkRes.hasError()) { f.Close(); t.Error("Readchunk failed: " + chunkRes.error()); return; }
+    if ((chunkRes.unwrap() -> string) != "hello") {
+        f.Close();
+        t.Error("Readchunk mismatch: " + (chunkRes.unwrap() -> string));
+        return;
+    }
+
+    // Close while a queued read is in flight: Close returns immediately,
+    // subsequent ops fail immediately, and the in-flight read finishes cleanly.
+    inFlight := f.Readall();
+    f.Close();
+    afterClose := f.Readchunk(1).await();
+    if (!afterClose.hasError()) {
+        t.Error("expected Readchunk after Close to fail");
+    }
+    restRes := inFlight.await();
+    if (restRes.hasError()) {
+        t.Error("in-flight Readall failed: " + restRes.error());
+    } else if ((restRes.unwrap() -> string) != "hello async file") {
+        t.Error("in-flight Readall mismatch: " + (restRes.unwrap() -> string));
+    }
+}
+
+@test func TestWaitProcess(t *testing.T) {
+    @target(linux, macos) {
+        cmd := exec.Command("/bin/sh", "-c", "exit 0");
+        res := Wait(&cmd).await();
+        if (res.hasError()) { t.Error("Wait failed: " + res.error()); return; }
+        if (res.unwrap() != 0) t.Errorf("expected exit code 0, got {}", res.unwrap());
+    }
+}

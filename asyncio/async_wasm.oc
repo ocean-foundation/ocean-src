@@ -1,0 +1,63 @@
+@target(wasm)
+package asyncio;
+
+import "os";
+import "os/exec";
+import "runtime";
+
+struct wasmBlockingFuture<T> {
+    fn func() T;
+    done bool;
+}
+
+func (f *wasmBlockingFuture<T>) poll(cx *Context) Poll<T> {
+    _ = cx;
+    if (f.done) panic "async: SpawnBlocking future polled after completion";
+    f.done = true;
+    return Poll<T>.ready(f.fn());
+}
+
+// SpawnBlocking runs fn inline on Wasm.
+func SpawnBlocking<T>(fn func() T) Future<T> {
+    return wasmBlockingFuture<T>{fn, false};
+}
+
+// Sleep yields once on Wasm.
+func Sleep(ns int) Future<void> {
+    _ = ns;
+    return runtime.YieldNow();
+}
+
+struct wasmTimeoutFuture<T> {
+    fut Future<T>;
+}
+
+func (t *wasmTimeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
+    match (t.fut.poll(cx)) {
+        Poll<T>.ready(v) => { return Poll<Result<T>>.ready(Result<T>.value(v)); }
+        Poll<T>.pending => { return Poll<Result<T>>.pending; }
+    }
+}
+
+// Timeout polls f to completion on Wasm.
+func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
+    _ = ns;
+    return wasmTimeoutFuture<T>{f};
+}
+
+struct File {}
+
+async func wasmStrErr() Result<string> { return Result<string>.error("async: unsupported on wasm"); }
+async func wasmIntErr() Result<int> { return Result<int>.error("async: unsupported on wasm"); }
+async func wasmFileErr() Result<File> { return Result<File>.error("async: unsupported on wasm"); }
+async func wasmBytesErr() Result<[]i8> { return Result<[]i8>.error("async: unsupported on wasm"); }
+
+func ReadFile(path string) Future<Result<string>> { _ = path; return wasmStrErr(); }
+func WriteFile(path string, text string) Future<Result<int>> { _ = path; _ = text; return wasmIntErr(); }
+func Open(path string, mode os.FileMode) Future<Result<File>> { _ = path; _ = mode; return wasmFileErr(); }
+func Stdin() Result<File> { return Result<File>.error("async: unsupported on wasm"); }
+func (f File) Readchunk(n int) Future<Result<[]i8>> { _ = n; return wasmBytesErr(); }
+func (f File) Readall() Future<Result<[]i8>> { return wasmBytesErr(); }
+func (f File) Write(text string) Future<Result<int>> { _ = text; return wasmIntErr(); }
+func (f File) Close() {}
+func Wait(cmd *exec.Cmd) Future<Result<int>> { _ = cmd; return wasmIntErr(); }

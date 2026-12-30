@@ -194,7 +194,6 @@ func Open(path string, mode FileMode) Result<File> {
     if (result == -4096) return Result<File>.error("opening is unsupported on this architecture/platform");
     if (result < 0) return Result<File>.error("could not open file");
     file := registerFile(result, readable, writable);
-    index := file.slot;
-    files[index].binary = binary;
+    setFileBinary(file, binary);
     return Result<File>.value(file);
 }
