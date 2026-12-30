@@ -17,19 +17,12 @@ struct fdEntry {
     closed bool;
 }
 
-maxWakersPerDir: const int = 64;
-
 func appendUniqueWaker(list []Waker, w Waker) []Waker {
     for (i := 0; i < len(list); i++) {
         if (list[i].data == w.data) {
             list[i] = w;
             return list;
         }
-    }
-    if (len(list) >= maxWakersPerDir) {
-        // Bound retained wakers if callers abandon registrations (e.g. repeated
-        // Timeout(0, Read)) without removing other recent live waiters.
-        list = list[1:];
     }
     list.append(w);
     return list;
