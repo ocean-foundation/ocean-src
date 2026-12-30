@@ -1,0 +1,287 @@
+@target(native)
+package asyncio;
+
+import "os";
+import "os/exec";
+import "sync";
+import "threads";
+import "time";
+
+// ---- SpawnBlocking ----
+
+struct blockingState<T> {
+    mu sync.Mutex;
+    done bool;
+    taken bool;
+    result Poll<T>;
+    waker Optional<Waker>;
+}
+
+struct blockingFuture<T> {
+    state *blockingState<T>;
+}
+
+func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
+    st := f.state;
+    st.mu.Lock();
+    if (st.done) {
+        if (st.taken) {
+            st.mu.Unlock();
+            panic "async: SpawnBlocking future polled after completion";
+        }
+        st.taken = true;
+        res := st.result;
+        st.result = Poll<T>.pending;
+        st.mu.Unlock();
+        return res;
+    }
+    st.waker = Optional<Waker>.value(cx.Waker());
+    st.mu.Unlock();
+    return Poll<T>.pending;
+}
+
+// SpawnBlocking runs a blocking synchronous function on a dedicated OS thread
+// and returns a Future that resolves to its return value.
+func SpawnBlocking<T>(fn func() T) Future<T> {
+    st := new(blockingState<T>);
+    st.result = Poll<T>.pending;
+    _ = threads.Spawn(func() {
+        val := fn();
+        st.mu.Lock();
+        st.result = Poll<T>.ready(val);
+        st.done = true;
+        w := st.waker;
+        st.waker = Optional<Waker>.none;
+        st.mu.Unlock();
+        if (w.hasValue()) {
+            w.unwrap().wake();
+        }
+    });
+    return blockingFuture<T>{st};
+}
+
+// ---- Sleep & Timeout ----
+
+timerSliceNs: const int = 5000000; // 5ms cancellation granularity
+
+struct sleepState {
+    mu sync.Mutex;
+    started bool;
+    done bool;
+    canceled bool;
+    durationNs int;
+    waker Optional<Waker>;
+}
+
+func startSleepTimer(st *sleepState) {
+    st.mu.Lock();
+    if (st.started || st.done || st.canceled) {
+        st.mu.Unlock();
+        return;
+    }
+    st.started = true;
+    dur := st.durationNs;
+    st.mu.Unlock();
+
+    if (dur <= 0) {
+        st.mu.Lock();
+        st.done = true;
+        w := st.waker;
+        st.waker = Optional<Waker>.none;
+        st.mu.Unlock();
+        if (w.hasValue()) w.unwrap().wake();
+        return;
+    }
+
+    _ = threads.Spawn(func() {
+        deadline := time.Monotonic() + dur;
+        for (;;) {
+            st.mu.Lock();
+            isCanceled := st.canceled;
+            st.mu.Unlock();
+            if (isCanceled) return;
+
+            now := time.Monotonic();
+            rem := deadline - now;
+            if (rem <= 0) break;
+            step := rem > timerSliceNs ? timerSliceNs : rem;
+            time.Sleep(step);
+        }
+        st.mu.Lock();
+        if (st.canceled) {
+            st.mu.Unlock();
+            return;
+        }
+        st.done = true;
+        w := st.waker;
+        st.waker = Optional<Waker>.none;
+        st.mu.Unlock();
+        if (w.hasValue()) {
+            w.unwrap().wake();
+        }
+    });
+}
+
+func cancelSleepTimer(st *sleepState) {
+    st.mu.Lock();
+    st.canceled = true;
+    st.waker = Optional<Waker>.none;
+    st.mu.Unlock();
+}
+
+struct sleepFuture {
+    state *sleepState;
+}
+
+func (f *sleepFuture) poll(cx *Context) Poll<void> {
+    st := f.state;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return Poll<void>.ready;
+    }
+    st.waker = Optional<Waker>.value(cx.Waker());
+    alreadyStarted := st.started;
+    st.mu.Unlock();
+    if (!alreadyStarted) {
+        startSleepTimer(st);
+    }
+    st.mu.Lock();
+    isDone := st.done;
+    st.mu.Unlock();
+    if (isDone) return Poll<void>.ready;
+    return Poll<void>.pending;
+}
+
+// Sleep returns a Future that completes after at least ns nanoseconds.
+func Sleep(ns int) Future<void> {
+    st := new(sleepState);
+    st.durationNs = ns;
+    if (ns <= 0) st.done = true;
+    return sleepFuture{st};
+}
+
+struct timeoutFuture<T> {
+    fut Future<T>;
+    timer *sleepState;
+}
+
+func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
+    match (t.fut.poll(cx)) {
+        Poll<T>.ready(v) => {
+            cancelSleepTimer(t.timer);
+            return Poll<Result<T>>.ready(Result<T>.value(v));
+        }
+        Poll<T>.pending => {}
+    }
+
+    st := t.timer;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return Poll<Result<T>>.ready(Result<T>.error("async: timeout"));
+    }
+    st.waker = Optional<Waker>.value(cx.Waker());
+    alreadyStarted := st.started;
+    st.mu.Unlock();
+    if (!alreadyStarted) {
+        startSleepTimer(st);
+    }
+    st.mu.Lock();
+    expired := st.done;
+    st.mu.Unlock();
+    if (expired) {
+        return Poll<Result<T>>.ready(Result<T>.error("async: timeout"));
+    }
+    return Poll<Result<T>>.pending;
+}
+
+// Timeout races f against a timer of ns nanoseconds, returning an error if the
+// deadline elapses before f completes.
+func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
+    st := new(sleepState);
+    st.durationNs = ns;
+    if (ns <= 0) st.done = true;
+    return timeoutFuture<T>{f, st};
+}
+
+// ---- File & Stream I/O ----
+
+// File is an async wrapper around os.File that offloads blocking file I/O to
+// SpawnBlocking.
+struct File {
+    @private inner os.File;
+}
+
+// ReadFile reads the entire file at path asynchronously.
+func ReadFile(path string) Future<Result<string>> {
+    return SpawnBlocking<Result<string>>(func() Result<string> {
+        return os.ReadFile(path);
+    });
+}
+
+// WriteFile writes text to path asynchronously.
+func WriteFile(path string, text string) Future<Result<int>> {
+    return SpawnBlocking<Result<int>>(func() Result<int> {
+        return os.WriteFile(path, text);
+    });
+}
+
+// Open opens path in mode asynchronously.
+func Open(path string, mode os.FileMode) Future<Result<File>> {
+    return SpawnBlocking<Result<File>>(func() Result<File> {
+        res := os.Open(path, mode);
+        if (res.hasError()) return Result<File>.error(res.error());
+        return Result<File>.value(File{res.unwrap()});
+    });
+}
+
+// Stdin returns an async File handle wrapping standard input.
+func Stdin() Result<File> {
+    res := os.Stdin();
+    if (res.hasError()) return Result<File>.error(res.error());
+    return Result<File>.value(File{res.unwrap()});
+}
+
+// Readchunk reads up to n bytes asynchronously.
+func (f File) Readchunk(n int) Future<Result<[]i8>> {
+    inner := f.inner;
+    return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
+        return inner.Readchunk(n);
+    });
+}
+
+// Readall reads the entire file asynchronously.
+func (f File) Readall() Future<Result<[]i8>> {
+    inner := f.inner;
+    return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
+        return inner.Readall();
+    });
+}
+
+// Write writes text to the file asynchronously.
+func (f File) Write(text string) Future<Result<int>> {
+    inner := f.inner;
+    return SpawnBlocking<Result<int>>(func() Result<int> {
+        return inner.Write(text);
+    });
+}
+
+// Close closes the underlying file handle.
+func (f File) Close() {
+    f.inner.Close();
+}
+
+// ---- Processes ----
+
+// Wait asynchronously waits for cmd to complete and returns its exit code.
+// If cmd has already been started, it awaits cmd.Process; otherwise it runs cmd.
+func Wait(cmd *exec.Cmd) Future<Result<int>> {
+    return SpawnBlocking<Result<int>>(func() Result<int> {
+        if (cmd.Process.hasValue()) {
+            proc := cmd.Process.unwrap();
+            return proc.Wait();
+        }
+        return cmd.Run();
+    });
+}
