@@ -4,9 +4,11 @@ package http;
 import "sync";
 import "time";
 
-@target(linux, macos) {
-    extern *void dlopen(buffer<const i8> filename, i32 flags);
-    extern *void dlsym(*void handle, buffer<const i8> symbol);
+@target(!static) {
+    @target(linux, macos) {
+        extern *void dlopen(buffer<const i8> filename, i32 flags);
+        extern *void dlsym(*void handle, buffer<const i8> symbol);
+    }
 }
 @target(windows) {
     extern *void LoadLibraryA(buffer<const i8> filename);
@@ -28,6 +30,45 @@ tls13ProtoVersion: const int = 0x0304;
 
 @target(!windows) { type cLong = int; type cULong = uint; }
 @target(windows) { type cLong = i32; type cULong = u32; }
+
+@target(static) {
+    extern *void TLS_server_method();
+    extern *void SSL_CTX_new(*void method);
+    extern void SSL_CTX_free(*void ctx);
+    extern i32 SSL_CTX_use_certificate_chain_file(*void ctx, buffer<const i8> file);
+    extern i32 SSL_CTX_use_PrivateKey_file(*void ctx, buffer<const i8> file, i32 kind);
+    extern i32 SSL_CTX_use_certificate(*void ctx, *void x);
+    extern i32 SSL_CTX_use_PrivateKey(*void ctx, *void pkey);
+    extern i32 SSL_CTX_check_private_key(*void ctx);
+    extern cLong SSL_CTX_ctrl(*void ctx, i32 cmd, cLong larg, *void parg);
+    extern i32 SSL_CTX_load_verify_locations(*void ctx, buffer<const i8> caFile, buffer<const i8> caPath);
+    extern *void SSL_CTX_get_cert_store(*void ctx);
+    extern void SSL_CTX_set_verify(*void ctx, i32 mode, *void callback);
+    extern *void SSL_new(*void ctx);
+    extern void SSL_free(*void ssl);
+    extern i32 SSL_set_fd(*void ssl, i32 fd);
+    extern i32 SSL_accept(*void ssl);
+    extern i32 SSL_read(*void ssl, buffer<i8> buf, i32 num);
+    extern i32 SSL_write(*void ssl, buffer<const i8> buf, i32 num);
+    extern i32 SSL_shutdown(*void ssl);
+    extern i32 SSL_get_error(*void ssl, i32 ret);
+    extern i32 SSL_version(*void ssl);
+    extern buffer<const i8> SSL_get_servername(*void ssl, i32 kind);
+    extern *void SSL_get_current_cipher(*void ssl);
+    extern buffer<const i8> SSL_CIPHER_get_name(*void cipher);
+    extern void SSL_get0_alpn_selected(*void ssl, *buffer<const i8> data, *u32 length);
+    extern cLong SSL_get_verify_result(*void ssl);
+    extern *void SSL_get0_peer_certificate(*void ssl);
+    extern void X509_free(*void a);
+    extern *void BIO_new_mem_buf(buffer<const i8> buf, i32 length);
+    extern i32 BIO_free(*void a);
+    extern *void PEM_read_bio_X509(*void bp, *void x, *void cb, *void u);
+    extern *void PEM_read_bio_PrivateKey(*void bp, *void x, *void cb, *void u);
+    extern void EVP_PKEY_free(*void pkey);
+    extern i32 X509_STORE_add_cert(*void store, *void x);
+    extern cULong ERR_peek_last_error();
+    extern void ERR_clear_error();
+}
 
 struct opensslAPI {
     loaded bool;
@@ -74,24 +115,93 @@ sslInitMutex: sync.Mutex;
 sslProcs: opensslAPI;
 
 func openDynamicLib(name string) *void {
-    @target(linux, macos) {
-        if (name == "") return extern.dlopen(zero(buffer<const i8>), 1);
-        cstr := (name + "\0") -> []i8;
-        return extern.dlopen(cstr.data, 1);
+    @target(!static) {
+        @target(linux, macos) {
+            if (name == "") return extern.dlopen(zero(buffer<const i8>), 1);
+            cstr := (name + "\0") -> []i8;
+            return extern.dlopen(cstr.data, 1);
+        }
     }
     @target(windows) {
         if (name == "") return zero(*void);
         cstr := (name + "\0") -> []i8;
         return extern.LoadLibraryA(cstr.data);
     }
+    @target(static) {
+        @target(linux, macos) {
+            _ = name;
+            return zero(*void);
+        }
+    }
 }
 
 func lookupSym(handle *void, name string) *void {
-    cstr := (name + "\0") -> []i8;
-    @target(linux, macos) { return extern.dlsym(handle, cstr.data); }
-    @target(windows) { return extern.GetProcAddress(handle, cstr.data); }
+    @target(!static) {
+        @target(linux, macos) {
+            cstr := (name + "\0") -> []i8;
+            return extern.dlsym(handle, cstr.data);
+        }
+    }
+    @target(windows) {
+        cstr := (name + "\0") -> []i8;
+        return extern.GetProcAddress(handle, cstr.data);
+    }
+    @target(static) {
+        @target(linux, macos) {
+            _ = handle;
+            _ = name;
+            return zero(*void);
+        }
+    }
 }
 
+@target(static) {
+    func loadOpenSSL() bool {
+        sslInitMutex.Lock(); defer sslInitMutex.Unlock();
+        if (sslProcs.loaded) return true;
+        sslProcs.tlsServerMethod = &extern.TLS_server_method;
+        sslProcs.ctxNew = &extern.SSL_CTX_new;
+        sslProcs.ctxFree = &extern.SSL_CTX_free;
+        sslProcs.ctxUseCertChainFile = &extern.SSL_CTX_use_certificate_chain_file;
+        sslProcs.ctxUsePrivateKeyFile = &extern.SSL_CTX_use_PrivateKey_file;
+        sslProcs.ctxUseCert = &extern.SSL_CTX_use_certificate;
+        sslProcs.ctxUsePrivateKey = &extern.SSL_CTX_use_PrivateKey;
+        sslProcs.ctxCheckPrivateKey = &extern.SSL_CTX_check_private_key;
+        sslProcs.ctxCtrl = &extern.SSL_CTX_ctrl;
+        sslProcs.ctxLoadVerifyLocations = &extern.SSL_CTX_load_verify_locations;
+        sslProcs.ctxGetCertStore = &extern.SSL_CTX_get_cert_store;
+        sslProcs.ctxSetVerify = &extern.SSL_CTX_set_verify;
+        sslProcs.sslNew = &extern.SSL_new;
+        sslProcs.sslFree = &extern.SSL_free;
+        sslProcs.sslSetFd = &extern.SSL_set_fd;
+        sslProcs.sslAccept = &extern.SSL_accept;
+        sslProcs.sslRead = &extern.SSL_read;
+        sslProcs.sslWrite = &extern.SSL_write;
+        sslProcs.sslShutdown = &extern.SSL_shutdown;
+        sslProcs.sslGetError = &extern.SSL_get_error;
+        sslProcs.sslVersion = &extern.SSL_version;
+        sslProcs.sslGetServername = &extern.SSL_get_servername;
+        sslProcs.sslGetCurrentCipher = &extern.SSL_get_current_cipher;
+        sslProcs.sslCipherGetName = &extern.SSL_CIPHER_get_name;
+        sslProcs.sslGetAlpnSelected = &extern.SSL_get0_alpn_selected;
+        sslProcs.sslGetVerifyResult = &extern.SSL_get_verify_result;
+        sslProcs.sslGetPeerCert = &extern.SSL_get0_peer_certificate;
+        sslProcs.peerCertOwned = false;
+        sslProcs.x509Free = &extern.X509_free;
+        sslProcs.bioNewMemBuf = &extern.BIO_new_mem_buf;
+        sslProcs.bioFree = &extern.BIO_free;
+        sslProcs.pemReadBioX509 = &extern.PEM_read_bio_X509;
+        sslProcs.pemReadBioPrivateKey = &extern.PEM_read_bio_PrivateKey;
+        sslProcs.evpPkeyFree = &extern.EVP_PKEY_free;
+        sslProcs.x509StoreAddCert = &extern.X509_STORE_add_cert;
+        sslProcs.errPeekLastError = &extern.ERR_peek_last_error;
+        sslProcs.errClearError = &extern.ERR_clear_error;
+        sslProcs.loaded = true;
+        return true;
+    }
+}
+
+@target(!static) {
 func sslLibCandidates() []string {
     @target(linux) {
         return []string{"", "libssl.so.4", "libssl.so.3", "libssl.so.1.1", "libssl.so"};
@@ -282,6 +392,7 @@ func loadOpenSSL() bool {
         return true;
     }
     return false;
+}
 }
 
 func sslCtxCtrl(ctx *void, cmd i32, value int, parg *void) bool {

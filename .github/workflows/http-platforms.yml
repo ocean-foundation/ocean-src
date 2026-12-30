@@ -27,11 +27,17 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
           # Use self-hosted QEMU riscv64 runners for internal runs; keep external PRs and forks on GitHub Actions.
           USE_SELFHOST_RUNNER: ${{ github.repository == 'ocean-foundation/ocean-src' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           set -euo pipefail
-          ref=$(gh api "repos/$OCEAN_REPO/commits/main" --jq .sha)
+          ocean_branch=main
+          if [[ "$BASE_REF" == "stable" || "$REF_NAME" == "stable" ]]; then
+            ocean_branch=stable
+          fi
+          ref=$(gh api "repos/$OCEAN_REPO/commits/$ocean_branch" --jq .sha)
           bootstrap_tag=$(gh api --paginate "repos/$OCEAN_REPO/releases?per_page=100" |
             jq -ser '[.[][] | select(.draft == false and .published_at != null)] |
               max_by(.published_at).tag_name // error("No published Ocean compiler release")')
