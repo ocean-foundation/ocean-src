@@ -13,22 +13,15 @@ func (file File) IsBinary() bool {
 // Used by scanners to invalidate buffered data after an explicit Setpos.
 func (file File) SeekVersion() int {
     lockFileRegistry();
-    if (!isOpenLocked(file)) {
-        unlockFileRegistry();
-        return panic "file is closed";
-    }
-    v := files[file.slot].seekVersion;
-    unlockFileRegistry();
-    return v;
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return panic "file is closed";
+    return files[file.slot].seekVersion;
 }
 
 // Read panics if the file is closed, lacks read access, or has already reported EOF.
 func (file File) Read() Result<int> {
     if (!file.CanRead()) return panic "stream is not readable";
-    lockFileRegistry();
-    ended := isOpenLocked(file) && files[file.slot].readEnded;
-    unlockFileRegistry();
-    if (ended) return panic "read past EOF";
+    if (getFileReadEnded(file)) return panic "read past EOF";
     bytes := try file.Readchunk(1);
     return .value(len(bytes) == 0 ? -1 : (bytes[0]->u8)->int);
 }
@@ -68,29 +61,16 @@ func (file File) Readall() Result<[]i8> {
     if (!file.CanRead()) return panic "stream is not readable";
     handle := file.NativeHandle();
     saved := try seekFile(handle, 0, 1);
-    lockFileRegistry();
-    savedEnd := isOpenLocked(file) && files[file.slot].readEnded;
-    unlockFileRegistry();
+    savedEnd := getFileReadEnded(file);
     _ = try seekFile(handle, 0, 0);
     bytes := file.Readend();
     // Restore even if the read failed; do not leave a failed Readall at EOF.
     restored := seekFile(handle, saved, 0);
     if (restored.hasError()) {
-        lockFileRegistry();
-        if (isOpenLocked(file)) {
-            files[file.slot].readEnded = false;
-            if (files[file.slot].seekVersion == 9223372036854775807) {
-                unlockFileRegistry();
-                return panic "file seek version exhausted";
-            }
-            files[file.slot].seekVersion++;
-        }
-        unlockFileRegistry();
+        bumpFileSeekVersion(file);
         return .error("restoring file position: " + restored.error());
     }
-    lockFileRegistry();
-    if (isOpenLocked(file)) files[file.slot].readEnded = savedEnd;
-    unlockFileRegistry();
+    setFileReadEnded(file, savedEnd);
     return bytes;
 }
 
@@ -102,14 +82,5 @@ func (file File) Setpos(position int) {
     if (position > measured.unwrap()) return panic "file position out of bounds";
     moved := seekFile(file.NativeHandle(), position, 0);
     if (moved.hasError()) return panic moved.error();
-    lockFileRegistry();
-    if (isOpenLocked(file)) {
-        if (files[file.slot].seekVersion == 9223372036854775807) {
-            unlockFileRegistry();
-            return panic "file seek version exhausted";
-        }
-        files[file.slot].seekVersion++;
-        files[file.slot].readEnded = false;
-    }
-    unlockFileRegistry();
+    bumpFileSeekVersion(file);
 }

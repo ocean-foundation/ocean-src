@@ -78,13 +78,46 @@ func (file File) CanWrite() bool {
 // closed.
 func (file File) NativeHandle() int {
     lockFileRegistry();
-    if (!isOpenLocked(file)) {
-        unlockFileRegistry();
-        return panic "file is closed";
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return panic "file is closed";
+    return files[file.slot].handle;
+}
+
+func setFileBinary(file File, binary bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) files[file.slot].binary = binary;
+}
+
+func getFileReadEnded(file File) bool {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    return isOpenLocked(file) && files[file.slot].readEnded;
+}
+
+func setFileReadEnded(file File, ended bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) files[file.slot].readEnded = ended;
+}
+
+func bumpFileSeekVersion(file File) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) {
+        if (files[file.slot].seekVersion == 9223372036854775807) return panic "file seek version exhausted";
+        files[file.slot].seekVersion++;
+        files[file.slot].readEnded = false;
     }
+}
+
+func markFileClosed(file File) (int, bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return -1, false;
     h := files[file.slot].handle;
-    unlockFileRegistry();
-    return h;
+    files[file.slot].closed = true;
+    return h, true;
 }
 
 // standardFile opens standard stream number (0, 1 or 2).
@@ -296,9 +329,7 @@ func (file File) Readchunk(n int) Result<[]i8> {
     }
     if (result == -4096) return Result<[]i8>.error("reading is unsupported on this architecture/platform");
     if (result < 0 || result > n) return Result<[]i8>.error("stream read failed");
-    lockFileRegistry();
-    if (isOpenLocked(file)) files[file.slot].readEnded = result == 0;
-    unlockFileRegistry();
+    setFileReadEnded(file, result == 0);
     output := []i8{};
     for (i := 0; i < result; i++) output.append(bytes[i]);
     return Result<[]i8>.value(output);
@@ -769,9 +800,7 @@ func (file File) Write(text string) Result<int> {
         if (written == -4) continue;
         if (written <= 0 || written > count) return Result<int>.error("stream write failed");
         offset += written;
-        lockFileRegistry();
-        if (isOpenLocked(file)) files[file.slot].readEnded = false;
-        unlockFileRegistry();
+        setFileReadEnded(file, false);
     }
     return Result<int>.value(offset);
 }
@@ -779,14 +808,8 @@ func (file File) Write(text string) Result<int> {
 // Close closes the native handle and invalidates every copy of file.
 // Closing a closed file does nothing; a native failure panics.
 func (file File) Close() {
-    lockFileRegistry();
-    if (!isOpenLocked(file)) {
-        unlockFileRegistry();
-        return;
-    }
-    handle := files[file.slot].handle;
-    files[file.slot].closed = true;
-    unlockFileRegistry();
+    handle, wasOpen := markFileClosed(file);
+    if (!wasOpen) return;
     result := -4096;
     asm x86_64/linux {
         mov eax, 3
