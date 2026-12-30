@@ -17,6 +17,7 @@ struct fdEntry {
     closed bool;
 }
 
+reactorInitMu: sync.Mutex;
 reactorMu: sync.Mutex;
 reactorInited: bool = false;
 reactorDrivenByRuntime: bool = false;
@@ -281,17 +282,29 @@ reactorUnparked: bool = false;
 }
 
 @target(windows) {
+    winParkWg: sync.WaitGroup;
+    winParked: bool = false;
+
     func osReactorInit() {
         _ = loadWinsock();
     }
 
     func osReactorSyncFd(fd int, oldInterest i32, newInterest i32) {
-        _ = fd; _ = oldInterest; _ = newInterest;
+        _ = fd; _ = oldInterest;
+        if (newInterest != 0 && winParked) {
+            winParked = false;
+            reactorUnparked = true;
+            winParkWg.Done();
+        }
     }
 
     func osReactorUnpark() {
         reactorMu.Lock();
         reactorUnparked = true;
+        if (winParked) {
+            winParked = false;
+            winParkWg.Done();
+        }
         reactorMu.Unlock();
     }
 
@@ -311,10 +324,21 @@ reactorUnparked: bool = false;
             if ((ent.interest & interestWrite) != 0) ev |= pollOut;
             fds.append(pollFd{fd -> u64, ev, 0});
         }
-        reactorMu.Unlock();
         if (len(fds) == 0) {
+            if (timeoutMs < 0) {
+                winParked = true;
+                winParkWg.Add(1);
+                reactorMu.Unlock();
+                winParkWg.Wait();
+                reactorMu.Lock();
+                reactorUnparked = false;
+                reactorMu.Unlock();
+                return;
+            }
+            reactorMu.Unlock();
             return;
         }
+        reactorMu.Unlock();
         waitMs: i32 = timeoutMs < 0 ? 5 : timeoutMs;
         n := ws2.wsaPoll(&fds[0], len(fds) -> u32, waitMs);
         if (n <= 0) return;
@@ -361,10 +385,17 @@ func (d reactorDriver) Unpark() {
     osReactorUnpark();
 }
 
+func hasActiveInterestsLocked() bool {
+    for (_, ent := range reactorEntries) {
+        if (ent.interest != 0) return true;
+    }
+    return false;
+}
+
 func fallbackReactorLoop() {
     for (;;) {
         reactorMu.Lock();
-        if (len(reactorEntries) == 0) {
+        if (!hasActiveInterestsLocked()) {
             reactorThreadRunning = false;
             reactorMu.Unlock();
             return;
@@ -380,13 +411,25 @@ func ensureReactor() {
         reactorMu.Unlock();
         return;
     }
-    osReactorInit();
-    reactorInited = true;
     reactorMu.Unlock();
+
+    reactorInitMu.Lock();
+    reactorMu.Lock();
+    if (reactorInited) {
+        reactorMu.Unlock();
+        reactorInitMu.Unlock();
+        return;
+    }
+    osReactorInit();
+    reactorMu.Unlock();
+
     driven := runtime.SetIoDriver(reactorDriver{});
+
     reactorMu.Lock();
     reactorDrivenByRuntime = driven;
+    reactorInited = true;
     reactorMu.Unlock();
+    reactorInitMu.Unlock();
 }
 
 func ensureFallbackThreadLocked() bool {
@@ -437,11 +480,14 @@ func reactorRegisterWrite(fd int, w Waker) {
     }
 }
 
-func reactorDeregister(fd int) {
-    if (!reactorInited) return;
+func reactorDeregisterCollect(fd int) []Waker {
     toWake := []Waker{};
     shouldUnpark := false;
     reactorMu.Lock();
+    if (!reactorInited) {
+        reactorMu.Unlock();
+        return toWake;
+    }
     ent, ok := reactorEntries[fd];
     if (ok) {
         if (ent.interest != 0) {
@@ -450,7 +496,7 @@ func reactorDeregister(fd int) {
         if (ent.readWaker.hasValue()) toWake.append(ent.readWaker.unwrap());
         if (ent.writeWaker.hasValue()) toWake.append(ent.writeWaker.unwrap());
         delete(reactorEntries, fd);
-        if (!reactorDrivenByRuntime && len(reactorEntries) == 0 && reactorThreadRunning) {
+        if (!reactorDrivenByRuntime && !hasActiveInterestsLocked() && reactorThreadRunning) {
             shouldUnpark = true;
         }
     }
@@ -458,6 +504,11 @@ func reactorDeregister(fd int) {
     if (shouldUnpark) {
         osReactorUnpark();
     }
+    return toWake;
+}
+
+func reactorDeregister(fd int) {
+    toWake := reactorDeregisterCollect(fd);
     for (i := 0; i < len(toWake); i++) {
         toWake[i].wake();
     }
