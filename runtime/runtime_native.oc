@@ -76,23 +76,31 @@ blockWaiters: []*blockState = []*blockState{};
 exitedWorkers: []int = []int{};
 hasIoDriver: bool = false;
 ioDriver: IoDriver;
+parkedDriver: IoDriver;
 driverParked: bool = false;
 
-// SetIoDriver registers an optional OS I/O driver with the native runtime.
-// Returns true on the default native runtime, indicating that idle runtime
-// workers will drive Park()/Poll()/Unpark() directly.
+// SetIoDriver registers (or replaces) an optional OS I/O driver with the native
+// runtime. Returns true on the default native runtime, indicating that idle
+// runtime workers will drive Park()/Poll()/Unpark() directly. If a thread is
+// currently parked in a previously registered driver, it is unparked so it
+// switches cleanly to the new driver.
 func SetIoDriver(driver IoDriver) bool {
     execMu.Lock();
+    shouldUnparkOld := hasIoDriver && driverParked;
+    oldDrv := parkedDriver;
     hasIoDriver = true;
     ioDriver = driver;
     execMu.Unlock();
+    if (shouldUnparkOld) {
+        oldDrv.Unpark();
+    }
     return true;
 }
 
 func unparkIoDriverIfParked() {
     execMu.Lock();
     shouldUnpark := hasIoDriver && driverParked;
-    drv := ioDriver;
+    drv := parkedDriver;
     execMu.Unlock();
     if (shouldUnpark) {
         drv.Unpark();
@@ -103,6 +111,7 @@ func tryClaimIoDriver() bool {
     execMu.Lock();
     if (hasIoDriver && !driverParked) {
         driverParked = true;
+        parkedDriver = ioDriver;
         execMu.Unlock();
         return true;
     }
@@ -155,7 +164,7 @@ func handoffIoDriverIfFree() {
 
 func parkInIoDriver() {
     execMu.Lock();
-    drv := ioDriver;
+    drv := parkedDriver;
     execMu.Unlock();
     drv.Park();
     execMu.Lock();
@@ -184,7 +193,8 @@ func maybePollIoDriver() {
         return;
     }
     driverParked = true;
-    drv := ioDriver;
+    parkedDriver = ioDriver;
+    drv := parkedDriver;
     execMu.Unlock();
     drv.Poll();
     execMu.Lock();
@@ -204,7 +214,7 @@ func wakeAllIdleWorkers() {
     }
     waiters = []*workerWaiter{};
     shouldUnpark := hasIoDriver && driverParked;
-    drv := ioDriver;
+    drv := parkedDriver;
     execMu.Unlock();
     if (shouldUnpark) {
         drv.Unpark();
@@ -237,7 +247,7 @@ func pushTask(node *taskNode) {
     shouldUnpark := false;
     execMu.Lock();
     runQueue.append(node);
-    drv := ioDriver;
+    drv := parkedDriver;
     if (len(waiters) > 0) {
         last := len(waiters) - 1;
         w := waiters[last];
@@ -379,7 +389,8 @@ func workerLoop() {
         // No runnable task yet; park inside IoDriver if registered and unoccupied.
         if (hasIoDriver && !driverParked) {
             driverParked = true;
-            drv := ioDriver;
+            parkedDriver = ioDriver;
+            drv := parkedDriver;
             execMu.Unlock();
             drv.Park();
             execMu.Lock();
@@ -510,6 +521,7 @@ func BlockOn<T>(f Future<T>) T {
         execMu.Lock();
         if (hasIoDriver && !driverParked) {
             driverParked = true;
+            parkedDriver = ioDriver;
             execMu.Unlock();
             blockMu.Lock();
             alreadyWoken := st.woken;
