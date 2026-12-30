@@ -131,12 +131,22 @@ func removeBlockWaiter(st *blockState) {
     execMu.Unlock();
 }
 
+func handoffIoDriverLocked() Optional<*blockState> {
+    if (!hasIoDriver || driverParked) return Optional<*blockState>.none;
+    if (activeTasks > 0 && len(waiters) > 0) {
+        last := len(waiters) - 1;
+        w := waiters[last];
+        waiters = waiters[:last];
+        w.woken = true;
+        w.wg.Done();
+        return Optional<*blockState>.none;
+    }
+    return popBlockWaiterLocked();
+}
+
 func handoffIoDriverIfFree() {
     execMu.Lock();
-    bw := Optional<*blockState>.none;
-    if (hasIoDriver && !driverParked) {
-        bw = popBlockWaiterLocked();
-    }
+    bw := handoffIoDriverLocked();
     execMu.Unlock();
     if (bw.hasValue()) {
         wakeBlock(bw.unwrap() -> (*void));
@@ -150,7 +160,7 @@ func parkInIoDriver() {
     drv.Park();
     execMu.Lock();
     driverParked = false;
-    bw := popBlockWaiterLocked();
+    bw := handoffIoDriverLocked();
     execMu.Unlock();
     if (bw.hasValue()) {
         wakeBlock(bw.unwrap() -> (*void));
@@ -160,7 +170,7 @@ func parkInIoDriver() {
 func releaseIoDriver() {
     execMu.Lock();
     driverParked = false;
-    bw := popBlockWaiterLocked();
+    bw := handoffIoDriverLocked();
     execMu.Unlock();
     if (bw.hasValue()) {
         wakeBlock(bw.unwrap() -> (*void));
@@ -179,7 +189,7 @@ func maybePollIoDriver() {
     drv.Poll();
     execMu.Lock();
     driverParked = false;
-    bw := popBlockWaiterLocked();
+    bw := handoffIoDriverLocked();
     execMu.Unlock();
     if (bw.hasValue()) {
         wakeBlock(bw.unwrap() -> (*void));
@@ -352,7 +362,7 @@ func workerLoop() {
             drv.Park();
             execMu.Lock();
             driverParked = false;
-            bw := popBlockWaiterLocked();
+            bw := handoffIoDriverLocked();
             execMu.Unlock();
             if (bw.hasValue()) {
                 wakeBlock(bw.unwrap() -> (*void));
