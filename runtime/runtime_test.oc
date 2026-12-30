@@ -27,10 +27,10 @@ async func incTask(counter *int, mu *sync.Mutex) int {
 
 @test func TestBlockOnAndYield(t *testing.T) {
     got := BlockOn<int>(addAsync(20, 22));
-    if (got != 42) t.Errorf("expected 42, got %d", got);
+    if (got != 42) t.Errorf("expected 42, got {}", got);
     // Sync .await() should also lower through runtime.BlockOn.
     got2 := addAsync(10, 5).await();
-    if (got2 != 15) t.Errorf("expected 15, got %d", got2);
+    if (got2 != 15) t.Errorf("expected 15, got {}", got2);
 }
 
 @test func TestSpawnAndJoinHandle(t *testing.T) {
@@ -38,8 +38,8 @@ async func incTask(counter *int, mu *sync.Mutex) int {
     h2 := Spawn<int>(addAsync(100, 200));
     v1 := h1.await();
     v2 := h2.await();
-    if (v1 != 30) t.Errorf("expected 30, got %d", v1);
-    if (v2 != 300) t.Errorf("expected 300, got %d", v2);
+    if (v1 != 30) t.Errorf("expected 30, got {}", v1);
+    if (v2 != 300) t.Errorf("expected 300, got {}", v2);
 }
 
 @test func TestSpawnConcurrentAndVoidAwait(t *testing.T) {
@@ -51,7 +51,7 @@ async func incTask(counter *int, mu *sync.Mutex) int {
     _ = h1.await();
     _ = h2.await();
     mu.Destroy();
-    if (count != 3) t.Errorf("expected count 3, got %d", count);
+    if (count != 3) t.Errorf("expected count 3, got {}", count);
 }
 
 struct mockDriverState {
@@ -132,9 +132,9 @@ func (f *ioWaitFuture) poll(cx *Context) Poll<int> {
     ok := SetIoDriver(mockDriver{st});
     if (!ok) t.Error("expected native SetIoDriver to return true");
     got := BlockOn<int>(ioWaitFuture{st, false});
-    if (got != 99) t.Errorf("expected 99, got %d", got);
+    if (got != 99) t.Errorf("expected 99, got {}", got);
     st.mu.Lock();
     parks := st.parks;
     st.mu.Unlock();
-    if (parks < 1) t.Errorf("expected at least 1 Park call, got %d", parks);
+    if (parks < 1) t.Errorf("expected at least 1 Park call, got {}", parks);
 }

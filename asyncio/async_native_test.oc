@@ -23,40 +23,40 @@ async func slowVal(ms int, v int) int {
     futs.append(computeVal(2));
     futs.append(computeVal(3));
     vals := JoinAll<int>(futs).await();
-    if (len(vals) != 3) { t.Errorf("expected 3 results, got %d", len(vals)); return; }
+    if (len(vals) != 3) { t.Errorf("expected 3 results, got {}", len(vals)); return; }
     if (vals[0] != 2 || vals[1] != 4 || vals[2] != 6) {
-        t.Errorf("unexpected JoinAll results: %d, %d, %d", vals[0], vals[1], vals[2]);
+        t.Errorf("unexpected JoinAll results: {}, {}, {}", vals[0], vals[1], vals[2]);
     }
     empty := JoinAll<int>([]Future<int>{}).await();
-    if (len(empty) != 0) t.Errorf("expected 0 results for empty JoinAll, got %d", len(empty));
+    if (len(empty) != 0) t.Errorf("expected 0 results for empty JoinAll, got {}", len(empty));
 }
 
 @test func TestSleepAndTimeout(t *testing.T) {
     start := time.Monotonic();
-    Sleep(15 * time.Millisecond).await();
+    Sleep(30 * time.Millisecond).await();
     elapsed := time.Monotonic() - start;
     if (elapsed < 10 * time.Millisecond) {
-        t.Errorf("Sleep returned too early: %d ns", elapsed);
+        t.Errorf("Sleep returned too early: {} ns", elapsed);
     }
 
     // Fast future completes before timeout.
     okRes := Timeout<int>(2 * time.Second, computeVal(21)).await();
     if (okRes.hasError()) {
-        t.Errorf("expected fast Timeout to succeed, got: %s", okRes.error());
+        t.Errorf("expected fast Timeout to succeed, got: {}", okRes.error());
     } else if (okRes.unwrap() != 42) {
-        t.Errorf("expected 42, got %d", okRes.unwrap());
+        t.Errorf("expected 42, got {}", okRes.unwrap());
     }
 
     // Slow future times out.
-    errRes := Timeout<int>(15 * time.Millisecond, slowVal(100, 7)).await();
+    errRes := Timeout<int>(20 * time.Millisecond, slowVal(400, 7)).await();
     if (!errRes.hasError()) {
-        t.Errorf("expected slow Timeout to fail, got value %d", errRes.unwrap());
+        t.Errorf("expected slow Timeout to fail, got value {}", errRes.unwrap());
     }
 }
 
 @test func TestSpawnBlockingAndFileIO(t *testing.T) {
     v := SpawnBlocking<int>(func() int { return 123; }).await();
-    if (v != 123) t.Errorf("expected 123, got %d", v);
+    if (v != 123) t.Errorf("expected 123, got {}", v);
 
     tmpRes := os.CreateTemp("ocean-async-test-");
     if (tmpRes.hasError()) { t.Error("CreateTemp failed: " + tmpRes.error()); return; }
@@ -104,6 +104,6 @@ async func slowVal(ms int, v int) int {
         cmd := exec.Command("/bin/sh", "-c", "exit 0");
         res := Wait(&cmd).await();
         if (res.hasError()) { t.Error("Wait failed: " + res.error()); return; }
-        if (res.unwrap() != 0) t.Errorf("expected exit code 0, got %d", res.unwrap());
+        if (res.unwrap() != 0) t.Errorf("expected exit code 0, got {}", res.unwrap());
     }
 }
