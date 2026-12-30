@@ -7,10 +7,15 @@ import "sync";
 import "threads";
 import "time";
 
+// Shared package-level mutexes avoid allocating and leaking native sync.Mutex
+// resources per SpawnBlocking/Sleep/Timeout operation, and serialize access to
+// os's process-global file registry across concurrent async file operations.
+asyncMu: sync.Mutex;
+osFileMu: sync.Mutex;
+
 // ---- SpawnBlocking ----
 
 struct blockingState<T> {
-    mu sync.Mutex;
     done bool;
     taken bool;
     result Poll<T>;
@@ -23,20 +28,20 @@ struct blockingFuture<T> {
 
 func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     st := f.state;
-    st.mu.Lock();
+    asyncMu.Lock();
     if (st.done) {
         if (st.taken) {
-            st.mu.Unlock();
-            panic "async: SpawnBlocking future polled after completion";
+            asyncMu.Unlock();
+            panic "asyncio: SpawnBlocking future polled after completion";
         }
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
-        st.mu.Unlock();
+        asyncMu.Unlock();
         return res;
     }
     st.waker = Optional<Waker>.value(cx.Waker());
-    st.mu.Unlock();
+    asyncMu.Unlock();
     return Poll<T>.pending;
 }
 
@@ -47,12 +52,12 @@ func SpawnBlocking<T>(fn func() T) Future<T> {
     st.result = Poll<T>.pending;
     _ = threads.Spawn(func() {
         val := fn();
-        st.mu.Lock();
+        asyncMu.Lock();
         st.result = Poll<T>.ready(val);
         st.done = true;
         w := st.waker;
         st.waker = Optional<Waker>.none;
-        st.mu.Unlock();
+        asyncMu.Unlock();
         if (w.hasValue()) {
             w.unwrap().wake();
         }
@@ -65,7 +70,6 @@ func SpawnBlocking<T>(fn func() T) Future<T> {
 timerSliceNs: const int = 5000000; // 5ms cancellation granularity
 
 struct sleepState {
-    mu sync.Mutex;
     started bool;
     done bool;
     canceled bool;
@@ -74,21 +78,21 @@ struct sleepState {
 }
 
 func startSleepTimer(st *sleepState) {
-    st.mu.Lock();
+    asyncMu.Lock();
     if (st.started || st.done || st.canceled) {
-        st.mu.Unlock();
+        asyncMu.Unlock();
         return;
     }
     st.started = true;
     dur := st.durationNs;
-    st.mu.Unlock();
+    asyncMu.Unlock();
 
     if (dur <= 0) {
-        st.mu.Lock();
+        asyncMu.Lock();
         st.done = true;
         w := st.waker;
         st.waker = Optional<Waker>.none;
-        st.mu.Unlock();
+        asyncMu.Unlock();
         if (w.hasValue()) w.unwrap().wake();
         return;
     }
@@ -96,9 +100,9 @@ func startSleepTimer(st *sleepState) {
     _ = threads.Spawn(func() {
         deadline := time.Monotonic() + dur;
         for (;;) {
-            st.mu.Lock();
+            asyncMu.Lock();
             isCanceled := st.canceled;
-            st.mu.Unlock();
+            asyncMu.Unlock();
             if (isCanceled) return;
 
             now := time.Monotonic();
@@ -107,15 +111,15 @@ func startSleepTimer(st *sleepState) {
             step := rem > timerSliceNs ? timerSliceNs : rem;
             time.Sleep(step);
         }
-        st.mu.Lock();
+        asyncMu.Lock();
         if (st.canceled) {
-            st.mu.Unlock();
+            asyncMu.Unlock();
             return;
         }
         st.done = true;
         w := st.waker;
         st.waker = Optional<Waker>.none;
-        st.mu.Unlock();
+        asyncMu.Unlock();
         if (w.hasValue()) {
             w.unwrap().wake();
         }
@@ -123,10 +127,10 @@ func startSleepTimer(st *sleepState) {
 }
 
 func cancelSleepTimer(st *sleepState) {
-    st.mu.Lock();
+    asyncMu.Lock();
     st.canceled = true;
     st.waker = Optional<Waker>.none;
-    st.mu.Unlock();
+    asyncMu.Unlock();
 }
 
 struct sleepFuture {
@@ -135,20 +139,20 @@ struct sleepFuture {
 
 func (f *sleepFuture) poll(cx *Context) Poll<void> {
     st := f.state;
-    st.mu.Lock();
+    asyncMu.Lock();
     if (st.done) {
-        st.mu.Unlock();
+        asyncMu.Unlock();
         return Poll<void>.ready;
     }
     st.waker = Optional<Waker>.value(cx.Waker());
     alreadyStarted := st.started;
-    st.mu.Unlock();
+    asyncMu.Unlock();
     if (!alreadyStarted) {
         startSleepTimer(st);
     }
-    st.mu.Lock();
+    asyncMu.Lock();
     isDone := st.done;
-    st.mu.Unlock();
+    asyncMu.Unlock();
     if (isDone) return Poll<void>.ready;
     return Poll<void>.pending;
 }
@@ -176,22 +180,22 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
 
     st := t.timer;
-    st.mu.Lock();
+    asyncMu.Lock();
     if (st.done) {
-        st.mu.Unlock();
-        return Poll<Result<T>>.ready(Result<T>.error("async: timeout"));
+        asyncMu.Unlock();
+        return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     st.waker = Optional<Waker>.value(cx.Waker());
     alreadyStarted := st.started;
-    st.mu.Unlock();
+    asyncMu.Unlock();
     if (!alreadyStarted) {
         startSleepTimer(st);
     }
-    st.mu.Lock();
+    asyncMu.Lock();
     expired := st.done;
-    st.mu.Unlock();
+    asyncMu.Unlock();
     if (expired) {
-        return Poll<Result<T>>.ready(Result<T>.error("async: timeout"));
+        return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     return Poll<Result<T>>.pending;
 }
@@ -208,7 +212,7 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
 // ---- File & Stream I/O ----
 
 // File is an async wrapper around os.File that offloads blocking file I/O to
-// SpawnBlocking.
+// SpawnBlocking and serializes access to os's process-global file registry.
 struct File {
     @private inner os.File;
 }
@@ -216,6 +220,8 @@ struct File {
 // ReadFile reads the entire file at path asynchronously.
 func ReadFile(path string) Future<Result<string>> {
     return SpawnBlocking<Result<string>>(func() Result<string> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         return os.ReadFile(path);
     });
 }
@@ -223,6 +229,8 @@ func ReadFile(path string) Future<Result<string>> {
 // WriteFile writes text to path asynchronously.
 func WriteFile(path string, text string) Future<Result<int>> {
     return SpawnBlocking<Result<int>>(func() Result<int> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         return os.WriteFile(path, text);
     });
 }
@@ -230,6 +238,8 @@ func WriteFile(path string, text string) Future<Result<int>> {
 // Open opens path in mode asynchronously.
 func Open(path string, mode os.FileMode) Future<Result<File>> {
     return SpawnBlocking<Result<File>>(func() Result<File> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         res := os.Open(path, mode);
         if (res.hasError()) return Result<File>.error(res.error());
         return Result<File>.value(File{res.unwrap()});
@@ -238,6 +248,8 @@ func Open(path string, mode os.FileMode) Future<Result<File>> {
 
 // Stdin returns an async File handle wrapping standard input.
 func Stdin() Result<File> {
+    osFileMu.Lock();
+    defer osFileMu.Unlock();
     res := os.Stdin();
     if (res.hasError()) return Result<File>.error(res.error());
     return Result<File>.value(File{res.unwrap()});
@@ -247,6 +259,8 @@ func Stdin() Result<File> {
 func (f File) Readchunk(n int) Future<Result<[]i8>> {
     inner := f.inner;
     return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         return inner.Readchunk(n);
     });
 }
@@ -255,6 +269,8 @@ func (f File) Readchunk(n int) Future<Result<[]i8>> {
 func (f File) Readall() Future<Result<[]i8>> {
     inner := f.inner;
     return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         return inner.Readall();
     });
 }
@@ -263,12 +279,16 @@ func (f File) Readall() Future<Result<[]i8>> {
 func (f File) Write(text string) Future<Result<int>> {
     inner := f.inner;
     return SpawnBlocking<Result<int>>(func() Result<int> {
+        osFileMu.Lock();
+        defer osFileMu.Unlock();
         return inner.Write(text);
     });
 }
 
 // Close closes the underlying file handle.
 func (f File) Close() {
+    osFileMu.Lock();
+    defer osFileMu.Unlock();
     f.inner.Close();
 }
 
