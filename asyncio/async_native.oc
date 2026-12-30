@@ -67,6 +67,8 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     tw, ok := activeTimeoutWakers[wk.data -> int];
     if (ok) {
         st.timeoutWaker = Optional<*timeoutWakerState>.value(tw);
+    } else {
+        st.timeoutWaker = Optional<*timeoutWakerState>.none;
     }
     asyncMu.Unlock();
     return Poll<T>.pending;
@@ -83,6 +85,7 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
         canceled := st.timeoutWaker.hasValue() && isTimeoutCanceledLocked(st.timeoutWaker.unwrap());
         if (canceled) {
             st.done = true;
+            st.taken = true;
             st.waker = Optional<Waker>.none;
             cb := st.onCancel;
             exitedThreads.append(threads.CurrentID());
@@ -250,7 +253,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
         reapExitedThreads();
         return Poll<void>.ready;
     }
-    if (st.canceled) {
+    if (isSleepCanceledLocked(st)) {
         // Restart cleanly with a new generation if re-polled after cancellation.
         st.canceled = false;
         st.started = false;
@@ -262,6 +265,8 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     tw, ok := activeTimeoutWakers[wk.data -> int];
     if (ok) {
         st.timeoutWaker = Optional<*timeoutWakerState>.value(tw);
+    } else {
+        st.timeoutWaker = Optional<*timeoutWakerState>.none;
     }
     alreadyStarted := st.started;
     asyncMu.Unlock();
