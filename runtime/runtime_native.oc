@@ -73,6 +73,7 @@ runQueue: []*taskNode = []*taskNode{};
 runHead: int = 0;
 waiters: []*workerWaiter = []*workerWaiter{};
 blockWaiters: []*blockState = []*blockState{};
+exitedWorkers: []int = []int{};
 hasIoDriver: bool = false;
 ioDriver: IoDriver;
 driverParked: bool = false;
@@ -210,7 +211,28 @@ func wakeAllIdleWorkers() {
     }
 }
 
+func reapExitedWorkers() {
+    execMu.Lock();
+    if (len(exitedWorkers) == 0) {
+        execMu.Unlock();
+        return;
+    }
+    ready := []int{};
+    stillRunning := []int{};
+    for (i := 0; i < len(exitedWorkers); i++) {
+        id := exitedWorkers[i];
+        if (threads.IsDone(id)) ready.append(id);
+        else stillRunning.append(id);
+    }
+    exitedWorkers = stillRunning;
+    execMu.Unlock();
+    for (i := 0; i < len(ready); i++) {
+        threads.Await(ready[i]);
+    }
+}
+
 func pushTask(node *taskNode) {
+    reapExitedWorkers();
     spawnWorker := false;
     shouldUnpark := false;
     execMu.Lock();
@@ -342,6 +364,7 @@ func workerLoop() {
         // Exit cleanly when no spawned tasks remain so process shutdown joins immediately.
         if (activeTasks <= 0) {
             activeWorkers--;
+            exitedWorkers.append(threads.CurrentID());
             bw := Optional<*blockState>.none;
             if (hasIoDriver && !driverParked) {
                 bw = popBlockWaiterLocked();
@@ -457,6 +480,7 @@ func BlockOn<T>(f Future<T>) T {
                 st.wg.Destroy();
                 blockMu.Unlock();
                 handoffIoDriverIfFree();
+                reapExitedWorkers();
                 return v;
             }
             Poll<T>.pending => {}
