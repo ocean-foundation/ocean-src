@@ -111,7 +111,7 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
         val := fn();
         asyncMu.Lock();
         canceled := st.timeoutWaker.hasValue() && isTimeoutCanceledLocked(st.timeoutWaker.unwrap());
-        if (canceled) {
+        if (canceled && st.onCancel.hasValue()) {
             st.done = true;
             st.taken = true;
             st.waker = Optional<Waker>.none;
@@ -567,11 +567,23 @@ func Open(path string, mode os.FileMode) Future<Result<File>> {
     );
 }
 
+// stdinOp is the shared operation state for every Stdin() wrapper so concurrent
+// calls serialize through the same queue and observe Close() consistently.
+stdinOp: *fileOpState;
+stdinOpReady: bool = false;
+
 // Stdin returns an async File handle wrapping standard input.
 func Stdin() Result<File> {
     res := os.Stdin();
     if (res.hasError()) return Result<File>.error(res.error());
-    return Result<File>.value(wrapOsFile(res.unwrap()));
+    asyncMu.Lock();
+    if (!stdinOpReady) {
+        stdinOp = wrapOsFile(res.unwrap()).op;
+        stdinOpReady = true;
+    }
+    op := stdinOp;
+    asyncMu.Unlock();
+    return Result<File>.value(File{op});
 }
 
 // Readchunk reads up to n bytes asynchronously.
