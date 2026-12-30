@@ -73,6 +73,7 @@ activeWorkers: int = 0;
 runQueue: []*taskNode = []*taskNode{};
 runHead: int = 0;
 waiters: []*workerWaiter = []*workerWaiter{};
+blockWaiters: []*blockState = []*blockState{};
 hasIoDriver: bool = false;
 ioDriver: IoDriver;
 driverParked: bool = false;
@@ -109,6 +110,27 @@ func tryClaimIoDriver() bool {
     return false;
 }
 
+func popBlockWaiterLocked() Optional<*blockState> {
+    if (len(blockWaiters) == 0) return Optional<*blockState>.none;
+    last := len(blockWaiters) - 1;
+    bw := blockWaiters[last];
+    blockWaiters = blockWaiters[:last];
+    return Optional<*blockState>.value(bw);
+}
+
+func removeBlockWaiter(st *blockState) {
+    execMu.Lock();
+    for (i := 0; i < len(blockWaiters); i++) {
+        if (blockWaiters[i] == st) {
+            last := len(blockWaiters) - 1;
+            blockWaiters[i] = blockWaiters[last];
+            blockWaiters = blockWaiters[:last];
+            break;
+        }
+    }
+    execMu.Unlock();
+}
+
 func parkInIoDriver() {
     execMu.Lock();
     drv := ioDriver;
@@ -116,13 +138,21 @@ func parkInIoDriver() {
     drv.Park();
     execMu.Lock();
     driverParked = false;
+    bw := popBlockWaiterLocked();
     execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
 }
 
 func releaseIoDriver() {
     execMu.Lock();
     driverParked = false;
+    bw := popBlockWaiterLocked();
     execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
 }
 
 func maybePollIoDriver() {
@@ -137,7 +167,11 @@ func maybePollIoDriver() {
     drv.Poll();
     execMu.Lock();
     driverParked = false;
+    bw := popBlockWaiterLocked();
     execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
 }
 
 func wakeAllIdleWorkers() {
@@ -299,7 +333,11 @@ func workerLoop() {
             drv.Park();
             execMu.Lock();
             driverParked = false;
+            bw := popBlockWaiterLocked();
             execMu.Unlock();
+            if (bw.hasValue()) {
+                wakeBlock(bw.unwrap() -> (*void));
+            }
             continue;
         }
 
@@ -385,6 +423,7 @@ func BlockOn<T>(f Future<T>) T {
 
         match (f.poll(&cx)) {
             Poll<T>.ready(v) => {
+                removeBlockWaiter(st);
                 st.mu.Lock();
                 st.done = true;
                 st.mu.Unlock();
@@ -412,15 +451,40 @@ func BlockOn<T>(f Future<T>) T {
             continue;
         }
 
+        // Register as a blockWaiter while IoDriver is occupied so we wake up
+        // to take over IoDriver if the current holder exits or releases it.
+        execMu.Lock();
+        if (hasIoDriver && !driverParked) {
+            driverParked = true;
+            execMu.Unlock();
+            st.mu.Lock();
+            alreadyWoken := st.woken;
+            st.mu.Unlock();
+            if (!alreadyWoken) {
+                parkInIoDriver();
+            } else {
+                releaseIoDriver();
+            }
+            continue;
+        }
+        registeredBw := false;
+        if (hasIoDriver) {
+            blockWaiters.append(st);
+            registeredBw = true;
+        }
+        execMu.Unlock();
+
         st.mu.Lock();
         if (st.woken) {
             st.mu.Unlock();
+            if (registeredBw) removeBlockWaiter(st);
             continue;
         }
         st.parked = true;
         st.wg.Add(1);
         st.mu.Unlock();
         st.wg.Wait();
+        if (registeredBw) removeBlockWaiter(st);
         st.mu.Lock();
         st.mu.Unlock();
     }

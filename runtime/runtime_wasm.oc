@@ -91,6 +91,13 @@ func drainOneWasmTask() bool {
     if (wasmHead >= len(wasmQueue)) {
         wasmQueue = []*taskNode{};
         wasmHead = 0;
+    } else if (wasmHead >= 64 && wasmHead * 2 >= len(wasmQueue)) {
+        rem := []*taskNode{};
+        for (i := wasmHead; i < len(wasmQueue); i++) {
+            rem.append(wasmQueue[i]);
+        }
+        wasmQueue = rem;
+        wasmHead = 0;
     }
     if (node.done) return true;
     node.scheduled = false;
@@ -117,21 +124,26 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
 
 struct wasmBlockFlag {
     woken bool;
+    done bool;
 }
 
 func wakeWasmBlock(raw *void) {
     flag := raw -> (*wasmBlockFlag);
+    if (flag.done) return;
     flag.woken = true;
 }
 
 // BlockOn drives a future to completion cooperatively on Wasm.
 func BlockOn<T>(f Future<T>) T {
-    flag: wasmBlockFlag;
-    cx := Context{Waker{(&flag) -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
+    flag := new(wasmBlockFlag);
+    cx := Context{Waker{flag -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
     for (;;) {
         flag.woken = false;
         match (f.poll(&cx)) {
-            Poll<T>.ready(v) => { return v; }
+            Poll<T>.ready(v) => {
+                flag.done = true;
+                return v;
+            }
             Poll<T>.pending => {}
         }
         if (flag.woken) continue;
