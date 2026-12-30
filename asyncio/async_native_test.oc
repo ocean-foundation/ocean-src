@@ -76,10 +76,26 @@ async func slowVal(ms int, v int) int {
     if (openRes.hasError()) { t.Error("Open failed: " + openRes.error()); return; }
     f := openRes.unwrap();
     chunkRes := f.Readchunk(5).await();
-    f.Close();
-    if (chunkRes.hasError()) { t.Error("Readchunk failed: " + chunkRes.error()); return; }
+    if (chunkRes.hasError()) { f.Close(); t.Error("Readchunk failed: " + chunkRes.error()); return; }
     if ((chunkRes.unwrap() -> string) != "hello") {
+        f.Close();
         t.Error("Readchunk mismatch: " + (chunkRes.unwrap() -> string));
+        return;
+    }
+
+    // Close while a queued read is in flight: Close returns immediately,
+    // subsequent ops fail immediately, and the in-flight read finishes cleanly.
+    inFlight := f.Readall();
+    f.Close();
+    afterClose := f.Readchunk(1).await();
+    if (!afterClose.hasError()) {
+        t.Error("expected Readchunk after Close to fail");
+    }
+    restRes := inFlight.await();
+    if (restRes.hasError()) {
+        t.Error("in-flight Readall failed: " + restRes.error());
+    } else if ((restRes.unwrap() -> string) != "hello async file") {
+        t.Error("in-flight Readall mismatch: " + (restRes.unwrap() -> string));
     }
 }
 

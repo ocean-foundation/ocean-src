@@ -41,10 +41,28 @@ struct blockingState<T> {
     waker Optional<Waker>;
     timeoutWaker Optional<*timeoutWakerState>;
     onCancel Optional<func(T)>;
+    registeredTimeout *timeoutWakerState;
 }
 
 struct blockingFuture<T> {
     state *blockingState<T>;
+}
+
+func runBlockingCancelCleanup<T>(st *blockingState<T>) {
+    asyncMu.Lock();
+    if (!st.done || st.taken || !st.onCancel.hasValue()) {
+        asyncMu.Unlock();
+        return;
+    }
+    st.taken = true;
+    res := st.result;
+    st.result = Poll<T>.pending;
+    cb := st.onCancel.unwrap();
+    asyncMu.Unlock();
+    match (res) {
+        Poll<T>.ready(v) => { cb(v); }
+        Poll<T>.pending => {}
+    }
 }
 
 func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
@@ -67,6 +85,10 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     tw, ok := activeTimeoutWakers[wk.data -> int];
     if (ok) {
         st.timeoutWaker = Optional<*timeoutWakerState>.value(tw);
+        if (st.onCancel.hasValue() && (st.registeredTimeout -> int) != (tw -> int)) {
+            st.registeredTimeout = tw;
+            tw.cleanups.append(func() { runBlockingCancelCleanup<T>(st); });
+        }
     } else {
         st.timeoutWaker = Optional<*timeoutWakerState>.none;
     }
@@ -125,9 +147,24 @@ struct timeoutWakerState {
     parent Waker;
     canceled bool;
     parentTimeout Optional<*timeoutWakerState>;
+    registeredParent *timeoutWakerState;
+    cleanups []func();
 }
 
 activeTimeoutWakers: map[int]*timeoutWakerState = map[int]*timeoutWakerState{};
+
+func runTimeoutCleanups(list []func()) {
+    for (i := 0; i < len(list); i++) {
+        list[i]();
+    }
+}
+
+func cancelTimeoutWakerLocked(tw *timeoutWakerState) []func() {
+    tw.canceled = true;
+    out := tw.cleanups;
+    tw.cleanups = []func(){};
+    return out;
+}
 
 func isTimeoutCanceledLocked(tw *timeoutWakerState) bool {
     cur := tw;
@@ -311,6 +348,16 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     if (hasOuter) {
         t.childWaker.parentTimeout = Optional<*timeoutWakerState>.value(outerTw);
         t.timer.timeoutWaker = Optional<*timeoutWakerState>.value(outerTw);
+        if ((t.childWaker.registeredParent -> int) != (outerTw -> int)) {
+            t.childWaker.registeredParent = outerTw;
+            childTw := t.childWaker;
+            outerTw.cleanups.append(func() {
+                asyncMu.Lock();
+                cList := cancelTimeoutWakerLocked(childTw);
+                asyncMu.Unlock();
+                runTimeoutCleanups(cList);
+            });
+        }
     } else {
         t.childWaker.parentTimeout = Optional<*timeoutWakerState>.none;
         t.timer.timeoutWaker = Optional<*timeoutWakerState>.none;
@@ -332,6 +379,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
             cancelSleepTimer(t.timer);
             asyncMu.Lock();
             t.childWaker.canceled = true;
+            t.childWaker.cleanups = []func(){};
             asyncMu.Unlock();
             reapExitedThreads();
             return Poll<Result<T>>.ready(Result<T>.value(v));
@@ -342,8 +390,9 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     st := t.timer;
     asyncMu.Lock();
     if (st.done) {
-        t.childWaker.canceled = true;
+        cList := cancelTimeoutWakerLocked(t.childWaker);
         asyncMu.Unlock();
+        runTimeoutCleanups(cList);
         reapExitedThreads();
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
@@ -355,11 +404,13 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
     asyncMu.Lock();
     expired := st.done;
+    cList := []func(){};
     if (expired) {
-        t.childWaker.canceled = true;
+        cList = cancelTimeoutWakerLocked(t.childWaker);
     }
     asyncMu.Unlock();
     if (expired) {
+        runTimeoutCleanups(cList);
         reapExitedThreads();
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
@@ -373,28 +424,94 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
     st.durationNs = ns;
     if (ns <= 0) st.done = true;
     tw := new(timeoutWakerState);
+    tw.cleanups = []func(){};
     return timeoutFuture<T>{f, st, tw};
 }
 
 // ---- File & Stream I/O ----
 
-// Per-file stripe locks serialize concurrent multi-step operations (such as
-// Readall/Readchunk/Write) on the same underlying os.File without blocking
-// unrelated files (e.g. Stdin vs regular files).
-fileLockStripes: const int = 64;
-fileLocks: [64]sync.Mutex;
+// fileOpState serializes multi-step operations (Readchunk/Readall/Write) per
+// file identity without per-file native mutex leaks or hash-stripe collisions,
+// and defers os.File.Close() until any in-flight operation completes so Close()
+// never blocks the executor or races with a cached native descriptor.
+struct fileOpState {
+    inner os.File;
+    busy bool;
+    closing bool;
+    closed bool;
+    queue []func();
+}
 
 // File is an async wrapper around os.File that offloads blocking file I/O to
-// SpawnBlocking.
+// dedicated background threads serialized per file identity.
 struct File {
-    @private inner os.File;
-    @private stripe int;
+    @private op *fileOpState;
 }
 
 func wrapOsFile(f os.File) File {
-    h := f.NativeHandle();
-    stripe := (h >= 0 ? h : 0) & (fileLockStripes - 1);
-    return File{f, stripe};
+    op := new(fileOpState);
+    op.inner = f;
+    op.queue = []func(){};
+    return File{op};
+}
+
+func runFileOpWorker(op *fileOpState) {
+    for (;;) {
+        asyncMu.Lock();
+        if (len(op.queue) == 0) {
+            op.busy = false;
+            shouldClose := op.closing && !op.closed;
+            if (shouldClose) op.closed = true;
+            inner := op.inner;
+            exitedThreads.append(threads.CurrentID());
+            asyncMu.Unlock();
+            if (shouldClose) inner.Close();
+            return;
+        }
+        job := op.queue[0];
+        op.queue = op.queue[1:];
+        asyncMu.Unlock();
+        job();
+    }
+}
+
+func enqueueFileOp<T>(op *fileOpState, closedErr T, fn func(os.File) T) Future<T> {
+    reapExitedThreads();
+    st := new(blockingState<T>);
+    st.result = Poll<T>.pending;
+    if ((op -> int) == 0) {
+        st.result = Poll<T>.ready(closedErr);
+        st.done = true;
+        return blockingFuture<T>{st};
+    }
+    spawnWorker := false;
+    asyncMu.Lock();
+    if (op.closing || op.closed) {
+        st.result = Poll<T>.ready(closedErr);
+        st.done = true;
+        asyncMu.Unlock();
+        return blockingFuture<T>{st};
+    }
+    inner := op.inner;
+    op.queue.append(func() {
+        val := fn(inner);
+        asyncMu.Lock();
+        st.result = Poll<T>.ready(val);
+        st.done = true;
+        w := st.waker;
+        st.waker = Optional<Waker>.none;
+        asyncMu.Unlock();
+        if (w.hasValue()) w.unwrap().wake();
+    });
+    if (!op.busy) {
+        op.busy = true;
+        spawnWorker = true;
+    }
+    asyncMu.Unlock();
+    if (spawnWorker) {
+        _ = threads.Spawn(func() { runFileOpWorker(op); });
+    }
+    return blockingFuture<T>{st};
 }
 
 // ReadFile reads the entire file at path asynchronously.
@@ -436,40 +553,42 @@ func Stdin() Result<File> {
 
 // Readchunk reads up to n bytes asynchronously.
 func (f File) Readchunk(n int) Future<Result<[]i8>> {
-    inner := f.inner;
-    stripe := f.stripe;
-    return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
-        fileLocks[stripe].Lock();
-        defer fileLocks[stripe].Unlock();
+    return enqueueFileOp<Result<[]i8>>(f.op, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
         return inner.Readchunk(n);
     });
 }
 
 // Readall reads the entire file asynchronously.
 func (f File) Readall() Future<Result<[]i8>> {
-    inner := f.inner;
-    stripe := f.stripe;
-    return SpawnBlocking<Result<[]i8>>(func() Result<[]i8> {
-        fileLocks[stripe].Lock();
-        defer fileLocks[stripe].Unlock();
+    return enqueueFileOp<Result<[]i8>>(f.op, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
         return inner.Readall();
     });
 }
 
 // Write writes text to the file asynchronously.
 func (f File) Write(text string) Future<Result<int>> {
-    inner := f.inner;
-    stripe := f.stripe;
-    return SpawnBlocking<Result<int>>(func() Result<int> {
-        fileLocks[stripe].Lock();
-        defer fileLocks[stripe].Unlock();
+    return enqueueFileOp<Result<int>>(f.op, Result<int>.error("asyncio: file closed"), func(inner os.File) Result<int> {
         return inner.Write(text);
     });
 }
 
-// Close closes the underlying file handle.
+// Close closes the underlying file handle. If an async operation is currently
+// in flight on f, Close returns immediately and the native handle is closed as
+// soon as queued operations finish; new operations are rejected immediately.
 func (f File) Close() {
-    f.inner.Close();
+    op := f.op;
+    if ((op -> int) == 0) return;
+    asyncMu.Lock();
+    if (op.closing || op.closed) {
+        asyncMu.Unlock();
+        return;
+    }
+    op.closing = true;
+    closeNow := !op.busy;
+    if (closeNow) op.closed = true;
+    inner := op.inner;
+    asyncMu.Unlock();
+    if (closeNow) inner.Close();
 }
 
 // ---- Processes ----
