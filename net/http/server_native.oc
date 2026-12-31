@@ -372,56 +372,6 @@ func prepareResponseWire(res Response, method string, keepAlive bool, streamMode
     return wire, ka;
 }
 
-// ---- Deferred Ownership Reclamation for Timed-Out Requests ----
-
-leaseMu: sync.Mutex;
-
-struct cancelLease {
-    refs int;
-    cancel *Cancellation;
-}
-
-cancelLeases: map[int]*cancelLease = map[int]*cancelLease{};
-
-func createCancelLease(c *Cancellation) *cancelLease {
-    lease := new(cancelLease);
-    lease.refs = 1;
-    lease.cancel = c;
-    leaseMu.Lock();
-    cancelLeases[c -> int] = lease;
-    leaseMu.Unlock();
-    return lease;
-}
-
-func retainCancelLease(c *Cancellation) *cancelLease {
-    if (c == zero(*Cancellation)) return zero(*cancelLease);
-    leaseMu.Lock();
-    lease, ok := cancelLeases[c -> int];
-    if (ok) lease.refs++;
-    leaseMu.Unlock();
-    return ok ? lease : zero(*cancelLease);
-}
-
-func releaseCancelLease(lease *cancelLease) {
-    if (lease == zero(*cancelLease)) return;
-    leaseMu.Lock();
-    lease.refs--;
-    shouldFree := lease.refs == 0;
-    if (shouldFree) delete(cancelLeases, lease.cancel -> int);
-    leaseMu.Unlock();
-    if (shouldFree) {
-        lease.cancel.destroy();
-        free(lease.cancel);
-        free(lease);
-    }
-}
-
-func appendRequestCleanup(parent *Request, child *Request) {
-    leaseMu.Lock();
-    parent.cleanupReqs.append(child);
-    leaseMu.Unlock();
-}
-
 func freeRequestTree(req *Request) {
     if (req == zero(*Request)) return;
     for (i := 0; i < len(req.cleanupReqs); i++) {
@@ -430,23 +380,7 @@ func freeRequestTree(req *Request) {
     free(req);
 }
 
-func releaseRequestTree(root *Request) {
-    if (root == zero(*Request)) return;
-    leaseMu.Lock();
-    root.pendingUsers--;
-    shouldFree := root.pendingUsers == 0;
-    leaseMu.Unlock();
-    if (shouldFree) freeRequestTree(root);
-}
-
-func cleanupRequestIfSafe(c *asyncConn, req *Request) {
-    _ = c;
-    releaseRequestTree(req);
-}
-
 async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
-    req.rootReq = req;
-    req.pendingUsers = 1;
     keepAlive := req.Proto == "HTTP/1.1";
     if (headerHasTokenPtr(&req.Header, "Connection", "close")) keepAlive = false;
     else if (req.Proto == "HTTP/1.0" && headerHasTokenPtr(&req.Header, "Connection", "keep-alive")) keepAlive = true;
@@ -474,11 +408,11 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         keepAlive = finalKeep;
         wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
         if (wHead.hasError()) {
-            cleanupRequestIfSafe(c, req);
+            freeRequestTree(req);
             return false;
         }
         if (noBody) {
-            cleanupRequestIfSafe(c, req);
+            freeRequestTree(req);
             return keepAlive;
         }
 
@@ -495,7 +429,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         wasClosed := writer.closed || writer.writing;
         writer.closed = true;
         free(writer);
-        cleanupRequestIfSafe(c, req);
+        freeRequestTree(req);
         if (wasClosed) return false;
         if (useChunked) {
             term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
@@ -506,7 +440,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
 
     // Fast buffered response path: single write of status + headers + body.
     wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, 0);
-    cleanupRequestIfSafe(c, req);
+    freeRequestTree(req);
     wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
     if (wRes.hasError()) return false;
     return finalKeep;
@@ -780,7 +714,6 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
 }
 
 async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
-    lease := createCancelLease(connCancel);
     conn := new(asyncConn);
     conn.tcp = stream;
     remoteAddr := stream.RemoteAddr();
@@ -791,7 +724,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
-            releaseCancelLease(lease);
+            connCancel.destroy();
+            free(connCancel);
             return false;
         }
         tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
@@ -806,7 +740,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
-            releaseCancelLease(lease);
+            connCancel.destroy();
+            free(connCancel);
             return false;
         }
         conn.tls = tRes.unwrap();
@@ -828,7 +763,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
     connClose(conn).await();
     free(conn);
     state.unregisterConn(connId);
-    releaseCancelLease(lease);
+    connCancel.destroy();
+    free(connCancel);
     return true;
 }
 
@@ -1094,82 +1030,12 @@ func serverShutdown(s *Server, timeout int) Future<Result<bool>> {
     return serverShutdownAsync(s, timeout);
 }
 
-struct timeoutTaskState {
-    done bool;
-    timedOut bool;
-    res Response;
-    waker Optional<Waker>;
-}
-
-struct timeoutTaskFuture {
-    st *timeoutTaskState;
-}
-
-func (f *timeoutTaskFuture) poll(cx *Context) Poll<Response> {
-    leaseMu.Lock();
-    if (f.st.done) {
-        res := f.st.res;
-        f.st.res = Response{};
-        leaseMu.Unlock();
-        return Poll<Response>.ready(res);
-    }
-    f.st.waker = Optional<Waker>.value(cx.Waker());
-    leaseMu.Unlock();
-    return Poll<Response>.pending;
-}
-
-async func runTimedHandlerWorker(req *Request, next Next, st *timeoutTaskState, root *Request, lease *cancelLease) bool {
-    nextFn := func(r *Request) Future<Response> { return next.Run(r); };
-    shf := safeHandlerFuture{handler: nextFn -> HandlerFunc, req: req, logFn: Optional<func(string)>.none};
-    res := shf.await();
-
-    leaseMu.Lock();
-    wasTimedOut := st.timedOut;
-    st.done = true;
-    w := Optional<Waker>.none;
-    if (!wasTimedOut) {
-        st.res = res;
-        w = st.waker;
-        st.waker = Optional<Waker>.none;
-    }
-    leaseMu.Unlock();
-
-    if (w.hasValue()) w.unwrap().wake();
-    if (wasTimedOut) free(st);
-    releaseRequestTree(root);
-    releaseCancelLease(lease);
-    return true;
-}
-
 async func runHandlerWithTimeoutAsync(req *Request, next Next, timeoutNs int) Response {
     if (timeoutNs <= 0) return next.Run(req).await();
-
-    root := req.rootReq;
-    if (root != zero(*Request)) {
-        leaseMu.Lock();
-        root.pendingUsers++;
-        leaseMu.Unlock();
-    }
-    lease := retainCancelLease(req.Cancel);
-    st := new(timeoutTaskState);
-    runtime.SpawnDetached<bool>(runTimedHandlerWorker(req, next, st, root, lease));
-
-    r := asyncio.Timeout<Response>(timeoutNs, timeoutTaskFuture{st}).await();
+    r := asyncio.Timeout<Response>(timeoutNs, next.Run(req)).await();
     if (r.hasError()) {
-        leaseMu.Lock();
-        if (st.done) {
-            res := st.res;
-            st.res = Response{};
-            leaseMu.Unlock();
-            free(st);
-            return res;
-        }
-        st.timedOut = true;
-        st.waker = Optional<Waker>.none;
-        leaseMu.Unlock();
         return ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
     }
-    free(st);
     return r.unwrap();
 }
 

@@ -526,10 +526,27 @@ func serveFileSync(r *Request, filePath string) Response {
     return NotFoundResponse();
 }
 
+func snapshotFileRequest(r *Request) Request {
+    h: Header;
+    for (k, vals := range r.Header.values) {
+        for (_, v := range vals) {
+            h.Add(k, v);
+        }
+    }
+    return Request{
+        Method: r.Method,
+        URL: r.URL,
+        Header: h,
+        Path: r.Path,
+        RawQuery: r.RawQuery,
+        origPath: r.origPath
+    };
+}
+
 // ServeFile asynchronously reads and serves the named file without blocking
 // the coroutine runtime worker pool.
 func ServeFile(r *Request, filePath string) Future<Response> {
-    reqCopy := *r;
+    reqCopy := snapshotFileRequest(r);
     path := filePath;
     return asyncio.SpawnBlocking<Response>(func() Response {
         return serveFileSync(&reqCopy, path);
@@ -558,7 +575,7 @@ func FileServer(rootDir string) Handler {
         if (!isSafeRelativeSubpath(rel)) {
             return readyResponse(ErrorResponse(StatusForbidden, "403 forbidden"));
         }
-        reqCopy := *r;
+        reqCopy := snapshotFileRequest(r);
         rootCopy := root;
         relCopy := rel;
         return asyncio.SpawnBlocking<Response>(func() Response {

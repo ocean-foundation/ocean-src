@@ -437,12 +437,11 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2 := new(Request);
     *r2 = *req;
     r2.cleanupReqs = []*Request{};
-    r2.pendingUsers = 0;
     if (r2.origPath == "") r2.origPath = p;
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-    appendRequestCleanup(req, r2);
+    req.cleanupReqs.append(r2);
     return next.Serve(r2).await();
 }
 

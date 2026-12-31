@@ -53,10 +53,6 @@ func serverShutdown(s *Server, timeout int) Future<Result<bool>> {
     return wasmServerOk();
 }
 
-func appendRequestCleanup(parent *Request, child *Request) {
-    parent.cleanupReqs.append(child);
-}
-
 func runHandlerWithTimeout(req *Request, next Next, timeoutNs int) Future<Response> {
     _ = timeoutNs;
     return next.Run(req);
