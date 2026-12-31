@@ -80,10 +80,8 @@ func DeferUntilTaskBlockingIdle(taskWaker Waker, fn func()) {
     asyncMu.Lock();
     ownerKey := resolveRootWakerIdLocked(taskWaker);
     matched := []*blockingWorkerSlot{};
-    if (ownerKey != 0) {
-        for (_, slot := range activeBlockingWorkers) {
-            if (slot.ownerWakerId == ownerKey || slot.ownerWakerId == 0) matched.append(slot);
-        }
+    for (_, slot := range activeBlockingWorkers) {
+        if (slot.ownerWakerId == ownerKey || slot.ownerWakerId == 0) matched.append(slot);
     }
     if (len(matched) == 0) {
         asyncMu.Unlock();
@@ -145,6 +143,7 @@ func claimBlockingCancelLocked<T>(st *blockingState<T>) Optional<func()> {
     }
     st.taken = true;
     delete(liveBlocking, st.id);
+    unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
     st.registeredTimeoutId = 0;
     res := st.result;
     st.result = Poll<T>.pending;
@@ -161,10 +160,10 @@ func claimBlockingCancelLocked<T>(st *blockingState<T>) Optional<func()> {
     });
 }
 
-func cancelBlockingById<T>(st *blockingState<T>, id int) {
+func cancelBlockingById<T>(st *blockingState<T>, id int, expectedWkKey int) {
     asyncMu.Lock();
     _, alive := liveBlocking[id];
-    if (!alive) {
+    if (!alive || (st.registeredTaskWaker.data -> int) != expectedWkKey) {
         asyncMu.Unlock();
         return;
     }
@@ -202,7 +201,7 @@ func applyBlockingTaskWakerCleanup<T>(st *blockingState<T>, id int, wk Waker, ha
         runtime.UnregisterWakerCleanup(oldTaskWk, id);
     }
     if (!hasTw && newKey != 0 && newKey != oldKey) {
-        runtime.RegisterWakerCleanup(wk, id, func() { cancelBlockingById<T>(st, id); });
+        runtime.RegisterWakerCleanup(wk, id, func() { cancelBlockingById<T>(st, id, newKey); });
     }
 }
 
