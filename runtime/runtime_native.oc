@@ -206,17 +206,11 @@ func handoffIoDriverIfFree() {
 }
 
 func parkInIoDriver() {
+    defer releaseIoDriver();
     execMu.Lock();
     drv := parkedDriver;
     execMu.Unlock();
     drv.Park();
-    execMu.Lock();
-    driverParked = false;
-    bw := handoffIoDriverLocked();
-    execMu.Unlock();
-    if (bw.hasValue()) {
-        wakeBlock(bw.unwrap() -> (*void));
-    }
 }
 
 func releaseIoDriver() {
@@ -239,14 +233,8 @@ func maybePollIoDriver() {
     parkedDriver = ioDriver;
     drv := parkedDriver;
     execMu.Unlock();
+    defer releaseIoDriver();
     drv.Poll();
-    execMu.Lock();
-    driverParked = false;
-    bw := handoffIoDriverLocked();
-    execMu.Unlock();
-    if (bw.hasValue()) {
-        wakeBlock(bw.unwrap() -> (*void));
-    }
 }
 
 func wakeAllIdleWorkers() {
@@ -305,7 +293,16 @@ func pushTask(node *taskNode) {
     }
     execMu.Unlock();
     if (spawnWorker) {
+        spawned := false;
+        defer func() {
+            if (!spawned) {
+                execMu.Lock();
+                if (activeWorkers > 0) activeWorkers--;
+                execMu.Unlock();
+            }
+        }();
         _ = threads.Spawn(workerLoop);
+        spawned = true;
     }
     if (shouldUnpark) {
         drv.Unpark();

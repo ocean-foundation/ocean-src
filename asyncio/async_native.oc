@@ -512,7 +512,16 @@ func scheduleSleepTimerLocked(st *sleepState) (bool, Optional<Waker>) {
 
 func spawnSharedTimerThread() {
     reapExitedThreads();
+    spawned := false;
+    defer func() {
+        if (!spawned) {
+            asyncMu.Lock();
+            timerThreadRunning = false;
+            asyncMu.Unlock();
+        }
+    }();
     _ = threads.Spawn(timerLoop);
+    spawned = true;
 }
 
 func syncSleepTimeoutCleanupLocked(st *sleepState, wk Waker) {
@@ -940,7 +949,31 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
     }
     asyncMu.Unlock();
     if (spawnWorker) {
+        spawned := false;
+        defer func() {
+            if (!spawned) {
+                asyncMu.Lock();
+                workerOp.busy = false;
+                if (len(workerOp.queue) > 0) {
+                    workerOp.queue = workerOp.queue[:len(workerOp.queue) - 1];
+                }
+                delete(liveBlocking, id);
+                shouldClose := workerOp.closing && !workerOp.closed;
+                if (shouldClose) {
+                    workerOp.closed = true;
+                    delete(liveFileOps, workerOp.id);
+                }
+                innerClose := workerOp.inner;
+                asyncMu.Unlock();
+                free(st);
+                if (shouldClose) {
+                    innerClose.Close();
+                    free(workerOp);
+                }
+            }
+        }();
         _ = threads.Spawn(func() { runFileOpWorker(workerOp); });
+        spawned = true;
     }
     return blockingFuture<T>{st, id};
 }

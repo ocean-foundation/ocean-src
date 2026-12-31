@@ -419,6 +419,14 @@ func TimeoutMiddleware(timeoutNs int) Middleware {
     return fn -> Middleware;
 }
 
+func freeRequestTree(req *Request) {
+    if (req == zero(*Request)) return;
+    for (i := 0; i < len(req.cleanupReqs); i++) {
+        freeRequestTree(req.cleanupReqs[i]);
+    }
+    free(req);
+}
+
 async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     p := requestPath(req);
     if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
@@ -441,8 +449,13 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-    req.cleanupReqs.append(r2);
-    return next.Serve(r2).await();
+    res := next.Serve(r2).await();
+    if (res.stream.hasValue()) {
+        req.cleanupReqs.append(r2);
+    } else {
+        freeRequestTree(r2);
+    }
+    return res;
 }
 
 // StripPrefix returns a Handler that strips prefix from req.Path (and req.URL)

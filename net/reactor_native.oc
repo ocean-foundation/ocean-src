@@ -479,6 +479,20 @@ func ensureFallbackThreadLocked() bool {
     return true;
 }
 
+func spawnFallbackReactorThread() {
+    reapFallbackThreads();
+    spawned := false;
+    defer func() {
+        if (!spawned) {
+            reactorMu.Lock();
+            reactorThreadRunning = false;
+            reactorMu.Unlock();
+        }
+    }();
+    _ = threads.Spawn(fallbackReactorLoop);
+    spawned = true;
+}
+
 func reactorRegisterRead(fd int, w Waker) bool {
     ensureReactor();
     spawnFallback := false;
@@ -506,8 +520,7 @@ func reactorRegisterRead(fd int, w Waker) bool {
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
     if (spawnFallback) {
-        reapFallbackThreads();
-        _ = threads.Spawn(fallbackReactorLoop);
+        spawnFallbackReactorThread();
     }
     return true;
 }
@@ -539,8 +552,7 @@ func reactorRegisterWrite(fd int, w Waker) bool {
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
     if (spawnFallback) {
-        reapFallbackThreads();
-        _ = threads.Spawn(fallbackReactorLoop);
+        spawnFallbackReactorThread();
     }
     return true;
 }

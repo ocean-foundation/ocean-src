@@ -382,14 +382,6 @@ func prepareResponseWire(res Response, method string, keepAlive bool, streamMode
     return wire, ka;
 }
 
-func freeRequestTree(req *Request) {
-    if (req == zero(*Request)) return;
-    for (i := 0; i < len(req.cleanupReqs); i++) {
-        freeRequestTree(req.cleanupReqs[i]);
-    }
-    free(req);
-}
-
 async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
     keepAlive := req.Proto == "HTTP/1.1";
     if (headerHasTokenPtr(&req.Header, "Connection", "close")) keepAlive = false;
