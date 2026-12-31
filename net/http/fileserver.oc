@@ -111,38 +111,43 @@ struct byteRange {
 }
 
 // parseSingleByteRange parses "bytes=start-end", "bytes=start-", or "bytes=-suffix".
-func parseSingleByteRange(header string, total int) Optional<byteRange> {
-    if (total <= 0) return .none;
+// Returns (status, range) where status is:
+//   0 = unsupported range unit or multi-range (ignore Range header, return 200 OK per RFC 9110 §14.2)
+//   1 = valid satisfiable single byte range (return 206 Partial Content)
+//   2 = syntactically invalid or unsatisfiable bytes= range (return 416 Range Not Satisfiable)
+func parseSingleByteRange(header string, total int) (int, byteRange) {
+    empty := byteRange{start: 0, end: 0};
     raw := trim(header);
-    if (len(raw) < 7 || lower(raw[:6]) != "bytes=") return .none;
+    if (len(raw) < 7 || lower(raw[:6]) != "bytes=") return 0, empty;
     spec := trim(raw[6:]);
-    if (index(spec, ",") >= 0) return .none;
+    if (index(spec, ",") >= 0) return 0, empty;
+    if (total <= 0) return 2, empty;
     dash := index(spec, "-");
-    if (dash < 0) return .none;
+    if (dash < 0) return 2, empty;
     left := trim(spec[:dash]);
     right := trim(spec[dash + 1:]);
-    if (left == "" && right == "") return .none;
+    if (left == "" && right == "") return 2, empty;
     if (left == "") {
         n := decimal(right);
-        if (n.hasError()) return .none;
+        if (n.hasError()) return 2, empty;
         suffix := n.unwrap();
-        if (suffix <= 0) return .none;
+        if (suffix <= 0) return 2, empty;
         start := suffix >= total ? 0 : total - suffix;
-        return .value(byteRange{start: start, end: total - 1});
+        return 1, byteRange{start: start, end: total - 1};
     }
     sRes := decimal(left);
-    if (sRes.hasError()) return .none;
+    if (sRes.hasError()) return 2, empty;
     start := sRes.unwrap();
-    if (start >= total) return .none;
+    if (start >= total) return 2, empty;
     end := total - 1;
     if (right != "") {
         eRes := decimal(right);
-        if (eRes.hasError()) return .none;
+        if (eRes.hasError()) return 2, empty;
         end = eRes.unwrap();
-        if (end < start) return .none;
+        if (end < start) return 2, empty;
         if (end >= total) end = total - 1;
     }
-    return .value(byteRange{start: start, end: end});
+    return 1, byteRange{start: start, end: end};
 }
 
 func weakETagMatches(ifNoneMatch string, etag string) bool {
@@ -181,19 +186,20 @@ func ServeContent(r *Request, name string, data string) Response {
     }
     rangeHdr := r.Header.Get("Range");
     if (r.Method == MethodGet && rangeHdr != "") {
-        rng := parseSingleByteRange(rangeHdr, len(data));
-        if (!rng.hasValue()) {
+        rStatus, br := parseSingleByteRange(rangeHdr, len(data));
+        if (rStatus == 2) {
             return ErrorResponse(StatusRangeNotSatisfiable, "416 range not satisfiable")
                 .WithHeader("Content-Range", "bytes */" + io.Sprint(len(data)));
         }
-        br := rng.unwrap();
-        slice := data[br.start:br.end + 1];
-        return NewResponse(StatusPartialContent, slice)
-            .WithHeader("Content-Type", ct)
-            .WithHeader("ETag", etag)
-            .WithHeader("Accept-Ranges", "bytes")
-            .WithHeader("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)))
-            .WithHeader("Content-Length", io.Sprint(len(slice)));
+        if (rStatus == 1) {
+            slice := data[br.start:br.end + 1];
+            return NewResponse(StatusPartialContent, slice)
+                .WithHeader("Content-Type", ct)
+                .WithHeader("ETag", etag)
+                .WithHeader("Accept-Ranges", "bytes")
+                .WithHeader("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)))
+                .WithHeader("Content-Length", io.Sprint(len(slice)));
+        }
     }
     body := r.Method == MethodHead ? "" : data;
     return NewResponse(StatusOK, body)

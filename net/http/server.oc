@@ -997,8 +997,6 @@ func (s *Server) ServeTLS(certFile string, keyFile string) Future<Result<bool>> 
 
 async func serverListenAndServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
     if (useTLS && s.Addr == "") s.Addr = ":443";
-    res := s.Listen();
-    if (res.hasError()) return Result<bool>.error(res.error());
     return serverServe(s, useTLS, certFile, keyFile).await();
 }
 
@@ -1024,16 +1022,22 @@ func Serve(listener net.TcpListener, handler Handler) Future<Result<bool>> {
     return serverServeListener(listener, handler);
 }
 
+async func listenAndServeOwnedAsync(addr string, useTLS bool, certFile string, keyFile string, handler Handler) Result<bool> {
+    s := NewServer(addr, handler);
+    res := serverListenAndServeAsync(s, useTLS, certFile, keyFile).await();
+    serverDestroyState(s);
+    free(s);
+    return res;
+}
+
 // ListenAndServe binds addr and serves HTTP using handler.
 func ListenAndServe(addr string, handler Handler) Future<Result<bool>> {
-    s := NewServer(addr, handler);
-    return s.ListenAndServe();
+    return listenAndServeOwnedAsync(addr, false, "", "", handler);
 }
 
 // ListenAndServeTLS binds addr and serves HTTPS using handler and PEM files.
 func ListenAndServeTLS(addr string, certFile string, keyFile string, handler Handler) Future<Result<bool>> {
-    s := NewServer(addr, handler);
-    return s.ListenAndServeTLS(certFile, keyFile);
+    return listenAndServeOwnedAsync(addr, true, certFile, keyFile, handler);
 }
 
 // ---- Wire Serialization & Parsing ----

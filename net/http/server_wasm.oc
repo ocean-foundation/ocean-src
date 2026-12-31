@@ -39,6 +39,10 @@ func serverServeListener(listener net.TcpListener, handler Handler) Future<Resul
     return wasmServerErr();
 }
 
+func serverDestroyState(s *Server) {
+    _ = s;
+}
+
 func serverClose(s *Server) Result<bool> {
     _ = s;
     return Result<bool>.value(true);

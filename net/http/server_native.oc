@@ -443,9 +443,17 @@ func (b *connBuf) findCRLF() int {
 }
 
 // parseChunkSizeLine parses a chunk size hex line (ignoring optional ";ext").
+// Rejects bare CR/LF anywhere in the line and leading whitespace before hex digits.
 func parseChunkSizeLine(line string) Result<int> {
+    for (i := 0; i < len(line); i++) {
+        if (line[i] == '\r' || line[i] == '\n') return Result<int>.error("http: invalid chunk size");
+    }
     semi := index(line, ";");
-    raw := trim(semi >= 0 ? line[:semi] : line);
+    raw := semi >= 0 ? line[:semi] : line;
+    // Allow optional BWS only after the chunk-size (before ';'), never before chunk-size.
+    end := len(raw);
+    for (end > 0 && (raw[end - 1] == ' ' || raw[end - 1] == '\t')) end--;
+    raw = raw[:end];
     if (len(raw) == 0) return Result<int>.error("http: invalid chunk size");
     size := 0;
     for (i := 0; i < len(raw); i++) {
@@ -904,7 +912,19 @@ func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Future
     return serverServeAsync(s, useTLS, certFile, keyFile);
 }
 
-func serverServeListener(listener net.TcpListener, handler Handler) Future<Result<bool>> {
+func serverDestroyState(s *Server) {
+    if (s == zero(*Server)) return;
+    serverInitMu.Lock();
+    st := s.state;
+    s.state = zero(*serverState);
+    serverInitMu.Unlock();
+    if (st != zero(*serverState)) {
+        st.mu.Destroy();
+        free(st);
+    }
+}
+
+async func serverServeListenerAsync(listener net.TcpListener, handler Handler) Result<bool> {
     s := NewServer(listener.Addr(), handler);
     st := ensureServerState(s);
     st.mu.Lock();
@@ -912,7 +932,14 @@ func serverServeListener(listener net.TcpListener, handler Handler) Future<Resul
     st.hasListener = true;
     st.boundAddr = listener.Addr();
     st.mu.Unlock();
-    return serverServeAsync(s, false, "", "");
+    res := serverServeAsync(s, false, "", "").await();
+    serverDestroyState(s);
+    free(s);
+    return res;
+}
+
+func serverServeListener(listener net.TcpListener, handler Handler) Future<Result<bool>> {
+    return serverServeListenerAsync(listener, handler);
 }
 
 func serverClose(s *Server) Result<bool> {

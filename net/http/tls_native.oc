@@ -3,6 +3,7 @@ package http;
 
 import "asyncio";
 import "net";
+import "os";
 import "sync";
 import "time";
 
@@ -501,7 +502,11 @@ func loadPrivateKeyPEM(ctx *void, pem string) bool {
     if ((bio -> int) == 0) return false;
     defer func() { sslProcs.bioFree(bio); }();
     clearSSLErrors();
-    pkey := sslProcs.pemReadBioPrivateKey(bio, zero(*void), zero(*void), zero(*void));
+    // Pass an empty NUL-terminated passphrase so encrypted keys fail immediately
+    // instead of blocking stdin via OpenSSL's PEM_def_callback.
+    emptyPass: [1]i8;
+    emptyPass[0] = 0;
+    pkey := sslProcs.pemReadBioPrivateKey(bio, zero(*void), zero(*void), (&emptyPass[0]) -> (*void));
     if ((pkey -> int) == 0) { clearSSLErrors(); return false; }
     ok := sslProcs.ctxUsePrivateKey(ctx, pkey) == 1;
     sslProcs.evpPkeyFree(pkey);
@@ -582,6 +587,13 @@ func newTLSServerContext(cfg TLSConfig, certFile string, keyFile string) Result<
         if (!loadPrivateKeyPEM(ctx, cfg.KeyPEM)) {
             sslProcs.ctxFree(ctx);
             return Result<*tlsServerContext>.error("http: failed to load TLS private key PEM");
+        }
+    } else if ((sslProcs.bioNewMemBuf -> int) != 0 && (sslProcs.pemReadBioPrivateKey -> int) != 0 &&
+               (sslProcs.ctxUsePrivateKey -> int) != 0) {
+        keyData := os.ReadFile(key);
+        if (keyData.hasError() || !loadPrivateKeyPEM(ctx, keyData.unwrap())) {
+            sslProcs.ctxFree(ctx);
+            return Result<*tlsServerContext>.error("http: failed to load TLS private key file");
         }
     } else {
         keyBuf := (key + "\0") -> []i8;
