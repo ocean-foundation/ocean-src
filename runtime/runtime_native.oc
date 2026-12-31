@@ -127,6 +127,7 @@ driverParked: bool = false;
 // currently parked in a previously registered driver, it is unparked so it
 // switches cleanly to the new driver.
 func SetIoDriver(driver IoDriver) bool {
+    if (driver == null) return false;
     execMu.Lock();
     shouldUnparkOld := hasIoDriver && driverParked;
     oldDrv := parkedDriver;
