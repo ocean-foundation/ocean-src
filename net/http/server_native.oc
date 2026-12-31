@@ -352,16 +352,16 @@ struct connConfig {
 
 func makeErrorBytes(code int, msg string) []i8 {
     res := ErrorResponse(code, msg);
-    return serializeResponseHead(&res, MethodGet, false, false);
+    return serializeResponseHead(&res, MethodGet, false, 0);
 }
 
 async func sendQuickError(c *asyncConn, code int, msg string, writeTimeout int, state *serverState) {
     _ = connWriteAll(c, makeErrorBytes(code, msg), writeTimeout, state).await();
 }
 
-func prepareResponseWire(res Response, method string, keepAlive bool, chunked bool) ([]i8, bool) {
+func prepareResponseWire(res Response, method string, keepAlive bool, streamMode int) ([]i8, bool) {
     ka := keepAlive && !headerHasTokenPtr(&res.Header, "Connection", "close");
-    wire := serializeResponseHead(&res, method, ka, chunked);
+    wire := serializeResponseHead(&res, method, ka, streamMode);
     return wire, ka;
 }
 
@@ -384,8 +384,12 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
     // Streaming / SSE response path.
     if (res.stream.hasValue()) {
         noBody := statusDisallowsBody(res.StatusCode > 0 ? res.StatusCode : StatusOK) || req.Method == MethodHead;
+        useChunked := !noBody && req.Proto == "HTTP/1.1";
+        rawStream := !noBody && !useChunked;
+        if (rawStream) keepAlive = false;
+        streamMode := noBody ? 0 : (useChunked ? 1 : 2);
         producer := res.stream.unwrap();
-        headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, !noBody);
+        headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, streamMode);
         keepAlive = finalKeep;
         wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
         if (wHead.hasError()) return false;
@@ -395,19 +399,23 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         wt := cfg.writeTimeout;
         stPtr := state;
         writer := new(BodyWriter);
+        writer.raw = rawStream;
         writer.sendFn = func(chunk []i8) Future<Result<bool>> {
             return connWriteAll(connPtr, chunk, wt, stPtr);
         };
         ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
         ssf.await();
         if (writer.closed) return false;
-        term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-        if (term.hasError()) return false;
+        writer.closed = true;
+        if (useChunked) {
+            term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+            if (term.hasError()) return false;
+        }
         return keepAlive;
     }
 
     // Fast buffered response path: single write of status + headers + body.
-    wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, false);
+    wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, 0);
     wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
     if (wRes.hasError()) return false;
     return finalKeep;
@@ -758,6 +766,7 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
     }
     if (!st.hasListener) {
         st.mu.Unlock();
+        if (useTLS && s.Addr == "") s.Addr = ":443";
         lRes := serverListen(s);
         if (lRes.hasError()) {
             if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();

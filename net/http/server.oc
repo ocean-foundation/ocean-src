@@ -96,10 +96,11 @@ func StatusText(code int) string {
 
 // ---- Async Streaming BodyWriter ----
 
-// BodyWriter streams HTTP/1.1 chunked response bodies (including SSE)
-// asynchronously over the underlying connection.
+// BodyWriter streams HTTP/1.1 chunked (or HTTP/1.0 close-delimited) response
+// bodies (including SSE) asynchronously over the underlying connection.
 struct BodyWriter {
     @private sendFn func([]i8) Future<Result<bool>>;
+    @private raw bool;
     @private closed bool;
 }
 
@@ -129,8 +130,8 @@ func buildChunkFrame(data []i8) []i8 {
 async func bodyWriterWriteBytesAsync(w *BodyWriter, data []i8) Result<int> {
     if (w.closed) return Result<int>.error("http: stream closed");
     if (len(data) == 0) return Result<int>.value(0);
-    frame := buildChunkFrame(data);
-    res := w.sendFn(frame).await();
+    payload := w.raw ? data : buildChunkFrame(data);
+    res := w.sendFn(payload).await();
     if (res.hasError()) {
         w.closed = true;
         return Result<int>.error(res.error());
@@ -808,7 +809,7 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
     bestHostSpec := false;
     bestExact := false;
     bestNonCatchAll := false;
-    bestMethodSpec := false;
+    bestMethodRank := -1;
     bestLiterals := -1;
     bestSegs := -1;
     bestLen := -1;
@@ -843,15 +844,17 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
         }
         if (!matched) continue;
 
-        methodMatch := e.method == "" || e.method == method || (method == MethodHead && e.method == MethodGet);
-        if (!methodMatch) {
+        methodRank := -1;
+        if (e.method == method) methodRank = 2;
+        else if (method == MethodHead && e.method == MethodGet) methodRank = 1;
+        else if (e.method == "") methodRank = 0;
+        if (methodRank < 0) {
             appendUnique(&allowedMethods, e.method);
             if (e.method == MethodGet) appendUnique(&allowedMethods, MethodHead);
             continue;
         }
 
         hostSpec := e.host != "";
-        methodSpec := e.method != "";
         patLen := len(e.pattern);
 
         better := false;
@@ -869,8 +872,8 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
             better = totalSegs > bestSegs;
         } else if (patLen != bestLen) {
             better = patLen > bestLen;
-        } else if (methodSpec != bestMethodSpec) {
-            better = methodSpec;
+        } else if (methodRank != bestMethodRank) {
+            better = methodRank > bestMethodRank;
         }
 
         if (better) {
@@ -878,7 +881,7 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
             bestHostSpec = hostSpec;
             bestExact = isExact;
             bestNonCatchAll = isNonCatchAll;
-            bestMethodSpec = methodSpec;
+            bestMethodRank = methodRank;
             bestLiterals = literals;
             bestSegs = totalSegs;
             bestLen = patLen;
@@ -963,6 +966,7 @@ func (s *Server) ServeTLS(certFile string, keyFile string) Future<Result<bool>> 
 }
 
 async func serverListenAndServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
+    if (useTLS && s.Addr == "") s.Addr = ":443";
     res := s.Listen();
     if (res.hasError()) return Result<bool>.error(res.error());
     return serverServe(s, useTLS, certFile, keyFile).await();
@@ -1037,11 +1041,15 @@ func statusDisallowsBody(code int) bool {
 }
 
 // serializeResponseHead serializes the HTTP/1.1 status line and headers into
-// a single byte slice, ready for either a full response or a chunked stream.
-func serializeResponseHead(res *Response, method string, keepAlive bool, chunked bool) []i8 {
+// a single byte slice. streamMode: 0 = buffered body, 1 = chunked stream (HTTP/1.1),
+// 2 = close-delimited raw stream (HTTP/1.0).
+func serializeResponseHead(res *Response, method string, keepAlive bool, streamMode int) []i8 {
     code := res.StatusCode > 0 ? res.StatusCode : StatusOK;
     reason := StatusText(code);
     noBody := statusDisallowsBody(code);
+    isStream := streamMode != 0;
+    chunked := streamMode == 1;
+    sendBufferedBody := !isStream && !noBody && method != MethodHead;
 
     out := []i8{};
     appendStr(&out, "HTTP/1.1 ");
@@ -1057,7 +1065,9 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
         if (!token(k)) continue;
         if (k == "transfer-encoding") continue;
         if (k == "content-length") {
-            if (chunked || noBody) continue;
+            // Derive Content-Length from buffered body whenever sending it, and omit for streams / no-body statuses.
+            // Preserve explicit Content-Length only for HEAD responses.
+            if (isStream || noBody || sendBufferedBody) continue;
             hasCL = true;
         }
         if (k == "content-type") hasCT = true;
@@ -1073,12 +1083,12 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
             appendStr(&out, "\r\n");
         }
     }
-    if (!hasCT && !noBody && (chunked || len(res.Body) > 0)) {
+    if (!hasCT && !noBody && (isStream || len(res.Body) > 0)) {
         appendStr(&out, "content-type: text/plain; charset=utf-8\r\n");
     }
     if (chunked && !noBody) {
         appendStr(&out, "transfer-encoding: chunked\r\n");
-    } else if (!noBody && !hasCL) {
+    } else if (!isStream && !noBody && !hasCL) {
         appendStr(&out, "content-length: ");
         appendInt(&out, len(res.Body));
         appendStr(&out, "\r\n");
@@ -1087,7 +1097,7 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
         appendStr(&out, keepAlive ? "connection: keep-alive\r\n" : "connection: close\r\n");
     }
     appendStr(&out, "\r\n");
-    if (!chunked && !noBody && method != MethodHead && len(res.Body) > 0) {
+    if (sendBufferedBody && len(res.Body) > 0) {
         appendStr(&out, res.Body);
     }
     return out;

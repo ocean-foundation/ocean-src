@@ -487,6 +487,7 @@ func (l TcpListener) Accept() Future<Result<TcpStream>> {
 
 struct dialFuture {
     addr string;
+    resolvedAddr string;
     started bool;
     fd int;
 }
@@ -508,6 +509,8 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error(parsed.error()));
         }
         p := parsed.unwrap();
+        resolved := formatIPv4(p.ip) + ":" + io.Sprint(p.port -> int);
+        f.resolvedAddr = resolved;
         fd := -1;
         @target(linux, macos) {
             fd = extern.socket(2, 1, 0) -> int;
@@ -537,7 +540,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (rc == 0) {
             ch := newSockHandle(fd);
             cx.ioCalls++;
-            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.addr}));
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, resolved}));
         }
         err := lastSockErr();
         if (isInProgress(err)) {
@@ -576,12 +579,12 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     ch := newSockHandle(f.fd);
     f.fd = -1;
     cx.ioCalls++;
-    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.addr}));
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.resolvedAddr}));
 }
 
 // Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").
 func Dial(addr string) Future<Result<TcpStream>> {
-    return dialFuture{addr, false, -1};
+    return dialFuture{addr, "", false, -1};
 }
 
 struct readFuture {

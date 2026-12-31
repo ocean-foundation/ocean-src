@@ -838,10 +838,10 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
         }
         data, rc, err := sslReadChunk(c.ssl, maxBytes);
         flushed := tlsFlushBio(c, deadline).await();
+        if (flushed.hasError()) return Result<[]i8>.error(flushed.error());
         if (rc > 0) {
             return Result<[]i8>.value(data);
         }
-        if (flushed.hasError()) return Result<[]i8>.error(flushed.error());
         if (err == sslErrorWantRead) {
             fed := tlsFeedBio(c, deadline).await();
             if (fed.hasError()) return Result<[]i8>.error(fed.error());
