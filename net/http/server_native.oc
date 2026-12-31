@@ -62,6 +62,7 @@ struct serverState {
     nextConnId int;
     activeStreams map[int]net.TcpStream;
     idleStreams map[int]net.TcpStream;
+    activeCancels map[int]*Cancellation;
     drainWakers []Waker;
     tlsCtx *tlsServerContext;
 }
@@ -70,6 +71,7 @@ func newServerState() *serverState {
     st := new(serverState);
     st.activeStreams = make(map[int]net.TcpStream);
     st.idleStreams = make(map[int]net.TcpStream);
+    st.activeCancels = make(map[int]*Cancellation);
     st.drainWakers = []Waker{};
     return st;
 }
@@ -96,7 +98,7 @@ func (st *serverState) isShuttingDown() bool {
     return st.shuttingDown;
 }
 
-func (st *serverState) registerConn(stream net.TcpStream, maxConns int) (int, bool) {
+func (st *serverState) registerConn(stream net.TcpStream, cancel *Cancellation, maxConns int) (int, bool) {
     st.mu.Lock();
     if (st.closing || st.shuttingDown || (maxConns > 0 && st.activeConns >= maxConns)) {
         st.mu.Unlock();
@@ -106,6 +108,7 @@ func (st *serverState) registerConn(stream net.TcpStream, maxConns int) (int, bo
     id := st.nextConnId;
     st.activeConns++;
     st.activeStreams[id] = stream;
+    st.activeCancels[id] = cancel;
     st.mu.Unlock();
     return id, true;
 }
@@ -132,6 +135,7 @@ func (st *serverState) unregisterConn(id int) {
     st.mu.Lock();
     delete(st.idleStreams, id);
     delete(st.activeStreams, id);
+    delete(st.activeCancels, id);
     if (st.activeConns > 0) st.activeConns--;
     if (st.activeConns == 0 && len(st.drainWakers) > 0) {
         toWake = st.drainWakers;
@@ -387,7 +391,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         useChunked := !noBody && req.Proto == "HTTP/1.1";
         rawStream := !noBody && !useChunked;
         if (rawStream) keepAlive = false;
-        streamMode := noBody ? 0 : (useChunked ? 1 : 2);
+        streamMode := noBody ? 3 : (useChunked ? 1 : 2);
         producer := res.stream.unwrap();
         headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, streamMode);
         keepAlive = finalKeep;
@@ -405,8 +409,10 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         };
         ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
         ssf.await();
-        if (writer.closed) return false;
+        wasClosed := writer.closed;
         writer.closed = true;
+        free(writer);
+        if (wasClosed) return false;
         if (useChunked) {
             term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
             if (term.hasError()) return false;
@@ -463,7 +469,7 @@ async func readLineIntoBuf(c *asyncConn, buf *connBuf, maxLineBytes int, readDea
             buf.consume(pos + 2);
             return Result<string>.value(line);
         }
-        if (maxLineBytes > 0 && buf.avail() > maxLineBytes) return Result<string>.error("http: line too large");
+        if (maxLineBytes > 0 && buf.avail() > maxLineBytes + 2) return Result<string>.error("http: line too large");
         rem := remainingTimeoutNs(readDeadline);
         if (rem < 0) return Result<string>.error("http: timeout exceeded");
         chunkRes := connRead(c, 16384, rem, state, false).await();
@@ -499,7 +505,7 @@ async func readChunkedBodyAsync(c *asyncConn, buf *connBuf, readDeadline int, ma
                 }
             }
         }
-        if (maxBodyBytes > 0 && (size > maxBodyBytes || len(decoded) > maxBodyBytes - size)) {
+        if (size > 9223372036854775807 - 2 || (maxBodyBytes > 0 && (size > maxBodyBytes || len(decoded) > maxBodyBytes - size))) {
             return Result<string>.error("http: request body too large");
         }
         need := size + 2;
@@ -546,7 +552,7 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
 
     headEnd := buf.findHeaderEnd();
     for (headEnd < 0) {
-        if (cfg.maxHeaderBytes > 0 && buf.avail() > cfg.maxHeaderBytes) {
+        if (cfg.maxHeaderBytes > 0 && buf.avail() > cfg.maxHeaderBytes + 4) {
             sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
             return false;
         }
@@ -587,22 +593,28 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
     teValues := headerValues(&req.Header, "Transfer-Encoding");
     clValues := headerValues(&req.Header, "Content-Length");
     if (len(teValues) > 0 && len(clValues) > 0) {
+        free(req);
         sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
         return false;
     }
 
     if (len(teValues) > 0) {
-        if (len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+            free(req);
             sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
             return false;
         }
         buf.consume(bodyStart);
-        if (req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() == 0) {
+        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() == 0) {
             wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-            if (wCont.hasError()) return false;
+            if (wCont.hasError()) {
+                free(req);
+                return false;
+            }
         }
         cBodyRes := readChunkedBodyAsync(c, buf, readDeadline, cfg.maxBodyBytes, state).await();
         if (cBodyRes.hasError()) {
+            free(req);
             errMsg := cBodyRes.error();
             if (errMsg == "http: request body too large") {
                 sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
@@ -614,28 +626,36 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             return false;
         }
         req.Body = cBodyRes.unwrap();
-        return serveOneRequest(c, connCancel, cfg, state, req).await();
+        keep := serveOneRequest(c, connCancel, cfg, state, req).await();
+        free(req);
+        return keep;
     }
 
     if (len(clValues) > 0) {
         clRes := parseContentLength(clValues);
         if (clRes.hasError()) {
+            free(req);
             sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
             return false;
         }
         length := clRes.unwrap();
         if (cfg.maxBodyBytes > 0 && length > cfg.maxBodyBytes) {
+            free(req);
             sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
             return false;
         }
         buf.consume(bodyStart);
         if (req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() < length) {
             wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-            if (wCont.hasError()) return false;
+            if (wCont.hasError()) {
+                free(req);
+                return false;
+            }
         }
         for (buf.avail() < length) {
             rem := remainingTimeoutNs(readDeadline);
             if (rem < 0) {
+                free(req);
                 sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
                 return false;
             }
@@ -644,42 +664,60 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             if (want < 4096) want = 4096;
             chunkRes := connRead(c, want, rem, state, false).await();
             if (chunkRes.hasError()) {
+                free(req);
                 if (chunkRes.error() == "http: timeout exceeded") {
                     sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
                 }
                 return false;
             }
             chunk := chunkRes.unwrap();
-            if (len(chunk) == 0) return false;
+            if (len(chunk) == 0) {
+                free(req);
+                return false;
+            }
             buf.appendBytes(chunk);
         }
         if (length > 0) {
             req.Body = buf.sliceString(0, length);
         }
         buf.consume(length);
-        return serveOneRequest(c, connCancel, cfg, state, req).await();
+        keep := serveOneRequest(c, connCancel, cfg, state, req).await();
+        free(req);
+        return keep;
     }
 
     buf.consume(bodyStart);
-    return serveOneRequest(c, connCancel, cfg, state, req).await();
+    keep := serveOneRequest(c, connCancel, cfg, state, req).await();
+    free(req);
+    return keep;
 }
 
-async func handleConnection(connId int, stream net.TcpStream, cfg *connConfig, state *serverState) bool {
+async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
     conn := new(asyncConn);
     conn.tcp = stream;
-    connCancel := new(Cancellation);
     remoteAddr := stream.RemoteAddr();
 
     if (cfg.tlsCtx != zero(*tlsServerContext)) {
         hsTimeout := cfg.readTimeout > 0 ? cfg.readTimeout : 15 * time.Second;
+        if (!state.markIdle(connId, stream)) {
+            stream.Close();
+            free(conn);
+            state.unregisterConn(connId);
+            connCancel.destroy();
+            free(connCancel);
+            return false;
+        }
         tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
+        state.clearIdle(connId);
         if (tRes.hasError()) {
             if (cfg.errorLog.hasValue() && tRes.error() != ErrServerClosed) {
                 cfg.errorLog.unwrap()("http: TLS handshake: " + tRes.error());
             }
-            connCancel.Cancel();
             stream.Close();
+            free(conn);
             state.unregisterConn(connId);
+            connCancel.destroy();
+            free(connCancel);
             return false;
         }
         conn.tls = tRes.unwrap();
@@ -696,9 +734,13 @@ async func handleConnection(connId int, stream net.TcpStream, cfg *connConfig, s
         firstReq = false;
     }
 
+    free(buf);
     connCancel.Cancel();
     connClose(conn).await();
+    free(conn);
     state.unregisterConn(connId);
+    connCancel.destroy();
+    free(connCancel);
     return true;
 }
 
@@ -814,12 +856,14 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
             continue;
         }
         stream := accRes.unwrap();
-        connId, ok := st.registerConn(stream, maxConns);
+        connCancel := new(Cancellation);
+        connId, ok := st.registerConn(stream, connCancel, maxConns);
         if (!ok) {
+            free(connCancel);
             stream.Close();
             continue;
         }
-        _ = runtime.Spawn<bool>(handleConnection(connId, stream, cfg, st));
+        _ = runtime.Spawn<bool>(handleConnection(connId, stream, connCancel, cfg, st));
     }
 
     // Signal shutdown and close idle connections so Serve exits cleanly even
@@ -836,9 +880,10 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
         idleToClose[i].Close();
     }
 
-    // Wait for all connection coroutines to finish before freeing tlsCtx.
+    // Wait for all connection coroutines to finish before freeing cfg and tlsCtx.
     df := drainFuture{state: st};
     _ = df.await();
+    free(cfg);
 
     st.mu.Lock();
     st.serving = false;
@@ -870,6 +915,7 @@ func serverClose(s *Server) Result<bool> {
     hasL := false;
     listener: net.TcpListener;
     toClose := []net.TcpStream{};
+    cancels := []*Cancellation{};
 
     st.mu.Lock();
     st.closing = true;
@@ -881,6 +927,13 @@ func serverClose(s *Server) Result<bool> {
     }
     for (_, stream := range st.activeStreams) {
         toClose.append(stream);
+    }
+    for (_, c := range st.activeCancels) {
+        cancels.append(c);
+    }
+    // Cancel under lock before releasing so activeCancels pointers remain valid.
+    for (i := 0; i < len(cancels); i++) {
+        cancels[i].Cancel();
     }
     st.mu.Unlock();
 

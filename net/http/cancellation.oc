@@ -13,6 +13,7 @@ import "time";
     func (c *Cancellation) Canceled() bool {
         c.mutex.Lock(); defer c.mutex.Unlock(); return c.canceled;
     }
+    func (c *Cancellation) destroy() { c.mutex.Destroy(); }
 }
 @target(wasm) {
     struct Cancellation { @private canceled bool; }
@@ -20,6 +21,7 @@ import "time";
     func (c *Cancellation) Cancel() { c.canceled = true; }
     // Canceled reports whether Cancel has been called.
     func (c *Cancellation) Canceled() bool { return c.canceled; }
+    func (c *Cancellation) destroy() {}
 }
 
 // WithCancel returns a copy of r that cancel can cancel.

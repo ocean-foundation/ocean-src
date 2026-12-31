@@ -20,6 +20,8 @@ import "time";
 // OpenSSL ABI constants.
 sslFiletypePEM: const i32 = 1;
 sslCtrlExtraChainCert: const i32 = 14;
+sslCtrlMode: const i32 = 33;
+sslModeAcceptMovingWriteBuffer: const int = 2;
 sslCtrlSetMinProtoVersion: const i32 = 123;
 sslCtrlSetMaxProtoVersion: const i32 = 124;
 sslVerifyPeer: const i32 = 1;
@@ -554,6 +556,7 @@ func newTLSServerContext(cfg TLSConfig, certFile string, keyFile string) Result<
     if ((method -> int) == 0) return Result<*tlsServerContext>.error("http: TLS_server_method failed");
     ctx := sslProcs.ctxNew(method);
     if ((ctx -> int) == 0) return Result<*tlsServerContext>.error("http: SSL_CTX_new failed");
+    _ = sslCtxCtrl(ctx, sslCtrlMode, sslModeAcceptMovingWriteBuffer, zero(*void));
     minVer := cfg.MinVersion != TLSVersion.Default ? tlsVersionCode(cfg.MinVersion) : tls12ProtoVersion;
     if (!sslCtxCtrl(ctx, sslCtrlSetMinProtoVersion, minVer, zero(*void))) {
         sslProcs.ctxFree(ctx);
@@ -628,6 +631,7 @@ func (c *tlsServerContext) close() {
         sslProcs.ctxFree(c.ctx);
         c.ctx = zero(*void);
     }
+    free(c);
 }
 
 struct tlsConn {
@@ -690,9 +694,9 @@ func sslAcceptOnce(ssl *void) (i32, i32) {
 }
 
 func sslWriteOnce(ssl *void, data []i8, sent int, chunk int) (i32, i32) {
-    slice := data[sent:];
+    ptr := (&data[sent]) -> (buffer<const i8>);
     clearSSLErrors();
-    rc := sslProcs.sslWrite(ssl, slice.data, chunk -> i32);
+    rc := sslProcs.sslWrite(ssl, ptr, chunk -> i32);
     if (rc > 0) return rc, 0;
     err := sslProcs.sslGetError(ssl, rc);
     if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
@@ -793,14 +797,16 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
 
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
-        if (state.isClosed()) {
+        if (state.isClosed() || state.isShuttingDown()) {
             conn.freeOnly();
+            free(conn);
             return Result<*tlsConn>.error(ErrServerClosed);
         }
         rc, err := sslAcceptOnce(ssl);
         flushed := tlsFlushBio(conn, deadline).await();
         if (flushed.hasError()) {
             conn.freeOnly();
+            free(conn);
             return Result<*tlsConn>.error(flushed.error());
         }
         if (rc == 1) break;
@@ -808,10 +814,12 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
             fed := tlsFeedBio(conn, deadline).await();
             if (fed.hasError()) {
                 conn.freeOnly();
+                free(conn);
                 return Result<*tlsConn>.error(fed.error());
             }
             if (fed.unwrap() == 0) {
                 conn.freeOnly();
+                free(conn);
                 return Result<*tlsConn>.error("http: TLS handshake EOF");
             }
             continue;
@@ -819,11 +827,13 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
         if (err == sslErrorWantWrite) {
             if (flushed.unwrap() == 0) {
                 conn.freeOnly();
+                free(conn);
                 return Result<*tlsConn>.error("http: TLS handshake stalled on write");
             }
             continue;
         }
         conn.freeOnly();
+        free(conn);
         return Result<*tlsConn>.error("http: TLS handshake failed");
     }
     populateTLSState(conn);
@@ -904,4 +914,5 @@ async func tlsCloseAsync(c *tlsConn) {
         _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();
         c.freeOnly();
     }
+    free(c);
 }

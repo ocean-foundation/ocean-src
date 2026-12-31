@@ -414,6 +414,9 @@ func maybeRedirectDirectory(r *Request) Optional<Response> {
 }
 
 func serveFileSync(r *Request, filePath string) Response {
+    if (r.Method != MethodGet && r.Method != MethodHead) {
+        return ErrorResponse(StatusMethodNotAllowed, "405 method not allowed").WithHeader("Allow", "GET, HEAD");
+    }
     if (filePath == "" || index(filePath, "\0") >= 0) {
         return NotFoundResponse();
     }
@@ -458,6 +461,9 @@ func FileServer(rootDir string) Handler {
     root := rootDir == "" ? "." : rootDir;
     for (len(root) > 1 && root[len(root) - 1] == '/') root = root[:len(root) - 1];
     fn := func(r *Request) Future<Response> {
+        if (r.Method != MethodGet && r.Method != MethodHead) {
+            return readyResponse(ErrorResponse(StatusMethodNotAllowed, "405 method not allowed").WithHeader("Allow", "GET, HEAD"));
+        }
         rawPath := requestPath(r);
         decoded := percentDecodePath(rawPath);
         if (decoded.hasError()) {

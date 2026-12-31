@@ -290,7 +290,8 @@ func (r Response) AddHeader(key string, value string) Response {
 
 // WithCookie returns a copy of r with a Set-Cookie header appended for c.
 func (r Response) WithCookie(c Cookie) Response {
-    r.Header.Add("Set-Cookie", c.String());
+    val := c.String();
+    if (val != "") r.Header.Add("Set-Cookie", val);
     return r;
 }
 
@@ -409,31 +410,41 @@ func TimeoutMiddleware(timeoutNs int) Middleware {
     return fn -> Middleware;
 }
 
+async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
+    p := requestPath(req);
+    if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
+        return NotFoundResponse();
+    }
+    if (pfx[len(pfx) - 1] != '/' && len(p) > len(pfx) && p[len(pfx)] != '/') {
+        return NotFoundResponse();
+    }
+    stripped := p[len(pfx):];
+    if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
+    rawQuery := req.RawQuery;
+    if (rawQuery == "") {
+        q := index(req.URL, "?");
+        if (q >= 0) rawQuery = req.URL[q + 1:];
+    }
+    r2 := new(Request);
+    *r2 = *req;
+    if (r2.origPath == "") r2.origPath = p;
+    r2.Path = stripped;
+    r2.RawQuery = rawQuery;
+    r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
+    res := next.Serve(r2).await();
+    free(r2);
+    return res;
+}
+
 // StripPrefix returns a Handler that strips prefix from req.Path (and req.URL)
-// before delegating to h. Requests not matching prefix receive 404 Not Found.
+// before delegating to h. Requests not matching prefix on a path-segment
+// boundary receive 404 Not Found.
 func StripPrefix(prefix string, h Handler) Handler {
     if (prefix == "") return h;
     pfx := prefix;
     next := h;
     fn := func(req *Request) Future<Response> {
-        p := requestPath(req);
-        if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
-            return readyResponse(NotFoundResponse());
-        }
-        stripped := p[len(pfx):];
-        if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
-        rawQuery := req.RawQuery;
-        if (rawQuery == "") {
-            q := index(req.URL, "?");
-            if (q >= 0) rawQuery = req.URL[q + 1:];
-        }
-        r2 := new(Request);
-        *r2 = *req;
-        if (r2.origPath == "") r2.origPath = p;
-        r2.Path = stripped;
-        r2.RawQuery = rawQuery;
-        r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-        return next.Serve(r2);
+        return stripPrefixAsync(pfx, next, req);
     };
     return fn -> HandlerFunc;
 }
@@ -676,42 +687,61 @@ func splitSegments(p string) []string {
     return segs;
 }
 
-func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, map[string]string) {
+func matchWildcardSegments(pattern string, pSegs []string, path string) (bool, int, int, bool, map[string]string) {
     empty: map[string]string;
-    rSegs := splitSegments(path);
+    if (len(path) == 0 || path[0] != '/') return false, 0, 0, false, empty;
+    patTrailing := len(pattern) > 1 && pattern[len(pattern) - 1] == '/';
+    pathTrailing := len(path) > 1 && path[len(path) - 1] == '/';
     literals := 0;
+
+    // Walk path segment by segment so trailing slashes and catch-all remainders are exact.
+    pos := 1;
+    n := len(path);
+    captured := []string{};
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
             if (len(ps) > 5 && ps[len(ps) - 4:len(ps) - 1] == "...") {
                 if (i != len(pSegs) - 1) return false, 0, 0, false, empty;
+                // Catch-all requires a slash separating the preceding prefix from the remainder.
+                if (pos > n) return false, 0, 0, false, empty;
                 params := make(map[string]string);
                 for (k := 0; k < i; k++) {
                     ks := pSegs[k];
                     if (len(ks) >= 3 && ks[0] == '{' && ks[len(ks) - 1] == '}') {
-                        params[ks[1:len(ks) - 1]] = rSegs[k];
+                        params[ks[1:len(ks) - 1]] = captured[k];
                     }
                 }
-                rest := "";
-                for (j := i; j < len(rSegs); j++) {
-                    if (j > i) rest += "/";
-                    rest += rSegs[j];
-                }
-                params[ps[1:len(ps) - 4]] = rest;
+                params[ps[1:len(ps) - 4]] = path[pos:];
                 return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, empty;
+            if (pos >= n) return false, 0, 0, false, empty;
+            slash := indexFrom(path, "/", pos);
+            seg := slash >= 0 ? path[pos:slash] : path[pos:];
+            if (seg == "") return false, 0, 0, false, empty;
+            captured.append(seg);
+            pos = slash >= 0 ? slash + 1 : n + 1;
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, empty;
+        if (pos >= n) return false, 0, 0, false, empty;
+        slash := indexFrom(path, "/", pos);
+        seg := slash >= 0 ? path[pos:slash] : path[pos:];
+        if (seg != ps) return false, 0, 0, false, empty;
+        captured.append(seg);
+        pos = slash >= 0 ? slash + 1 : n + 1;
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, empty;
+    if (patTrailing != pathTrailing) return false, 0, 0, false, empty;
+    if (patTrailing) {
+        if (pos != n) return false, 0, 0, false, empty;
+    } else {
+        if (pos != n + 1) return false, 0, 0, false, empty;
+    }
     params := make(map[string]string);
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
-            params[ps[1:len(ps) - 1]] = rSegs[i];
+            params[ps[1:len(ps) - 1]] = captured[i];
         }
     }
     return true, literals, len(pSegs), false, params;
@@ -826,7 +856,7 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
         totalSegs := 0;
         params: map[string]string;
         if (e.hasWildcard) {
-            mOk, lits, segs, catchAll, p := matchWildcardSegments(e.segments, path);
+            mOk, lits, segs, catchAll, p := matchWildcardSegments(e.pattern, e.segments, path);
             if (!mOk) continue;
             matched = true;
             isExact = false;
@@ -1042,7 +1072,7 @@ func statusDisallowsBody(code int) bool {
 
 // serializeResponseHead serializes the HTTP/1.1 status line and headers into
 // a single byte slice. streamMode: 0 = buffered body, 1 = chunked stream (HTTP/1.1),
-// 2 = close-delimited raw stream (HTTP/1.0).
+// 2 = close-delimited raw stream (HTTP/1.0), 3 = HEAD on streaming response.
 func serializeResponseHead(res *Response, method string, keepAlive bool, streamMode int) []i8 {
     code := res.StatusCode > 0 ? res.StatusCode : StatusOK;
     reason := StatusText(code);
@@ -1066,17 +1096,24 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, streamM
         if (k == "transfer-encoding") continue;
         if (k == "content-length") {
             // Derive Content-Length from buffered body whenever sending it, and omit for streams / no-body statuses.
-            // Preserve explicit Content-Length only for HEAD responses.
+            // Preserve a single valid explicit Content-Length only for HEAD responses.
             if (isStream || noBody || sendBufferedBody) continue;
-            hasCL = true;
+            for (_, v := range vals) {
+                if (hasCL || !safeValue(v)) continue;
+                parsed := decimal(trim(v));
+                if (parsed.hasError()) continue;
+                hasCL = true;
+                appendStr(&out, "content-length: ");
+                appendInt(&out, parsed.unwrap());
+                appendStr(&out, "\r\n");
+            }
+            continue;
         }
-        if (k == "content-type") hasCT = true;
-        if (k == "connection") {
-            if (!keepAlive) continue;
-            hasConn = true;
-        }
+        if (k == "connection" && !keepAlive) continue;
         for (_, v := range vals) {
             if (!safeValue(v)) continue;
+            if (k == "content-type") hasCT = true;
+            if (k == "connection") hasConn = true;
             appendStr(&out, k);
             appendStr(&out, ": ");
             appendStr(&out, v);
@@ -1192,7 +1229,7 @@ func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<i
     clValues := headerValues(&req.Header, "Content-Length");
     if (len(teValues) > 0 && len(clValues) > 0) return Result<int>.error("http: conflicting Transfer-Encoding and Content-Length");
     if (len(teValues) > 0) {
-        if (len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
             return Result<int>.error("http: unsupported Transfer-Encoding");
         }
         res := chunkEnd(text[bodyStart:]);
@@ -1226,7 +1263,7 @@ func parseRequest(text string, maxHeaderBytes int, maxBodyBytes int) Result<Requ
     clValues := headerValues(&req.Header, "Content-Length");
     if (len(teValues) > 0 && len(clValues) > 0) return Result<Request>.error("http: conflicting Transfer-Encoding and Content-Length");
     if (len(teValues) > 0) {
-        if (len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
             return Result<Request>.error("http: unsupported Transfer-Encoding");
         }
         chunkedRes := unchunk(text[bodyStart:]);

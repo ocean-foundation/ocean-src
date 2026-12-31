@@ -601,6 +601,7 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
     capN := f.maxBytes > 0 ? f.maxBytes : 4096;
+    if (capN > 1048576) capN = 1048576;
     buf: [capN]i8;
 
     lockHandle(f.handle);
@@ -666,13 +667,14 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
     wroteAny := false;
     for (f.offset < len(f.data)) {
         rem := len(f.data) - f.offset;
-        slice := f.data[f.offset:];
+        if (rem > 1048576) rem = 1048576;
+        ptr := (&f.data[f.offset]) -> (buffer<const i8>);
         n := -1;
         @target(linux, macos) {
-            n = extern.send(fd -> i32, slice.data, rem -> uint, sendFlags);
+            n = extern.send(fd -> i32, ptr, rem -> uint, sendFlags);
         }
         @target(windows) {
-            n = ws2.send(fd -> u64, slice.data, rem -> i32, 0) -> int;
+            n = ws2.send(fd -> u64, ptr, rem -> i32, 0) -> int;
         }
         if (n > 0) {
             f.offset += n;
