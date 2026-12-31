@@ -442,7 +442,7 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-    req.cleanupReqs.append(r2);
+    appendRequestCleanup(req, r2);
     return next.Serve(r2).await();
 }
 
@@ -764,17 +764,56 @@ func pathMatches(pattern string, path string) bool {
     return false;
 }
 
+func isDigitsOnly(s string) bool {
+    if (len(s) == 0) return false;
+    for (i := 0; i < len(s); i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+func validHostHeader(h string) bool {
+    if (len(h) == 0) return false;
+    if (h[0] == '[') {
+        close := index(h, "]");
+        if (close <= 1) return false;
+        for (i := 1; i < close; i++) {
+            c := h[i];
+            ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+            if (!ok) return false;
+        }
+        if (close + 1 == len(h)) return true;
+        return h[close + 1] == ':' && isDigitsOnly(h[close + 2:]);
+    }
+    colon := index(h, ":");
+    hostPart := colon >= 0 ? h[:colon] : h;
+    if (len(hostPart) == 0) return false;
+    for (i := 0; i < len(hostPart); i++) {
+        c := hostPart[i];
+        if (c <= ' ' || c >= 127 || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c == '[' || c == ']' || c == ':') {
+            return false;
+        }
+    }
+    if (colon >= 0) {
+        return isDigitsOnly(h[colon + 1:]);
+    }
+    return true;
+}
+
 func hostMatches(patternHost string, reqHost string) bool {
     if (patternHost == "") return true;
     h := lower(trim(reqHost));
+    if (!validHostHeader(h)) return false;
     if (h == patternHost) return true;
     if (len(h) > 0 && h[0] == '[') {
         close := index(h, "]");
-        if (close > 0 && h[:close + 1] == patternHost) return true;
+        if (close > 0 && (close + 1 == len(h) || (h[close + 1] == ':' && isDigitsOnly(h[close + 2:]))) && h[:close + 1] == patternHost) {
+            return true;
+        }
         return false;
     }
     colon := index(h, ":");
-    if (colon > 0 && h[:colon] == patternHost) return true;
+    if (colon > 0 && isDigitsOnly(h[colon + 1:]) && h[:colon] == patternHost) return true;
     return false;
 }
 
@@ -1214,6 +1253,7 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     if (proto == "HTTP/1.1" && len(hostVals) != 1) return Result<Request>.error("http: invalid Host header");
     req.Host = len(hostVals) > 0 ? hostVals[0] : "";
     if (proto == "HTTP/1.1" && req.Host == "") return Result<Request>.error("http: missing Host header");
+    if (req.Host != "" && !validHostHeader(req.Host)) return Result<Request>.error("http: invalid Host header");
     return Result<Request>.value(req);
 }
 

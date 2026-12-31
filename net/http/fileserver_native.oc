@@ -5,6 +5,23 @@ import "asyncio";
 import "internal/native";
 import "os";
 
+@target(linux) {
+    func isSearchableDirFd(fd i32) bool {
+        dotC := native.CString(".");
+        probe := native.openat(fd, dotC.data, fsODirectory | fsOCloexec | fsOSearch);
+        if (probe < 0) return false;
+        native.close(probe);
+        return true;
+    }
+}
+
+@target(macos) {
+    func isSearchableDirFd(fd i32) bool {
+        _ = fd;
+        return true;
+    }
+}
+
 func isSafeRelativeSubpath(p string) bool {
     if (len(p) == 0 || p[0] != '/' || index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
     @target(windows) {
@@ -157,7 +174,12 @@ func maybeRedirectDirectory(r *Request) Optional<Response> {
                     // Execute-only (search-only) directory without trailing slash:
                     // open with O_DIRECTORY | O_PATH/O_SEARCH so fstat can trigger the
                     // trailing-slash redirect without requiring directory read permission.
+                    // Verify search permission so chmod 0000 directories do not leak via O_PATH.
                     fd = native.openat(curDir, segC.data, fsODirectory | fsONoFollow | fsOCloexec | fsOSearch);
+                    if (fd >= 0 && !isSearchableDirFd(fd)) {
+                        native.close(fd);
+                        fd = -1;
+                    }
                 }
             }
             if (fd >= 0) {
@@ -430,7 +452,12 @@ func serveFileSync(r *Request, filePath string) Response {
         if (fd < 0 && native.Errno() == fsEacces) {
             // Search-only (execute-only) directory: retry with O_DIRECTORY | O_PATH/O_SEARCH
             // so fstat can trigger directory redirect or index.html lookup while still rejecting FIFOs.
+            // Verify search permission so chmod 0000 directories do not leak via O_PATH.
             fd = native.openat(fsAtFdCwd, cPath.data, fsODirectory | fsOCloexec | fsOSearch | fsONonBlock);
+            if (fd >= 0 && !isSearchableDirFd(fd)) {
+                native.close(fd);
+                fd = -1;
+            }
         }
         if (fd < 0) return NotFoundResponse();
         fdRef := fd;

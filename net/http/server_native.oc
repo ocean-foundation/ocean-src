@@ -416,6 +416,12 @@ func releaseCancelLease(lease *cancelLease) {
     }
 }
 
+func appendRequestCleanup(parent *Request, child *Request) {
+    leaseMu.Lock();
+    parent.cleanupReqs.append(child);
+    leaseMu.Unlock();
+}
+
 func freeRequestTree(req *Request) {
     if (req == zero(*Request)) return;
     for (i := 0; i < len(req.cleanupReqs); i++) {
@@ -486,7 +492,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         };
         ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
         ssf.await();
-        wasClosed := writer.closed;
+        wasClosed := writer.closed || writer.writing;
         writer.closed = true;
         free(writer);
         cleanupRequestIfSafe(c, req);
