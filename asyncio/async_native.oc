@@ -3,6 +3,7 @@ package asyncio;
 
 import "os";
 import "os/exec";
+import "runtime";
 import "sync";
 import "threads";
 import "time";
@@ -47,6 +48,35 @@ struct blockingState<T> {
 
 nextAsyncId: int = 1;
 liveBlocking: map[int]bool = map[int]bool{};
+inFlightBlocking: int = 0;
+onBlockingDrain: []func() = []func(){};
+
+// DeferUntilBlockingIdle invokes fn immediately if no SpawnBlocking workers
+// are currently running; otherwise defers fn until all active blocking workers
+// have finished. Used by net/http to keep connection cancellation tokens valid
+// while surviving blocking work may still inspect them.
+func DeferUntilBlockingIdle(fn func()) {
+    asyncMu.Lock();
+    if (inFlightBlocking == 0) {
+        asyncMu.Unlock();
+        fn();
+        return;
+    }
+    onBlockingDrain.append(fn);
+    asyncMu.Unlock();
+}
+
+func finishBlockingWorker() {
+    asyncMu.Lock();
+    if (inFlightBlocking > 0) inFlightBlocking--;
+    cbs := []func(){};
+    if (inFlightBlocking == 0 && len(onBlockingDrain) > 0) {
+        cbs = onBlockingDrain;
+        onBlockingDrain = []func(){};
+    }
+    asyncMu.Unlock();
+    for (i := 0; i < len(cbs); i++) cbs[i]();
+}
 
 struct blockingFuture<T> {
     state *blockingState<T>;
@@ -152,8 +182,10 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
     nextAsyncId++;
     st.id = id;
     liveBlocking[id] = true;
+    inFlightBlocking++;
     asyncMu.Unlock();
     _ = threads.Spawn(func() {
+        defer finishBlockingWorker();
         val := fn();
         asyncMu.Lock();
         canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
@@ -586,6 +618,7 @@ func cleanupTimeoutResources(twId int) {
     freeTimer := releaseSleepStateLocked(tm);
     asyncMu.Unlock();
     runTimeoutCleanups(cList);
+    runtime.RunWakerCleanups(Waker{twId -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)});
     free(tw);
     if (freeTimer) free(tm);
 }
@@ -638,6 +671,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
                 freeTimer := releaseSleepStateLocked(tm);
                 return Optional<func()>.value(func() {
                     runTimeoutCleanups(cList);
+                    runtime.RunWakerCleanups(Waker{childId -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)});
                     free(ctw);
                     if (freeTimer) free(tm);
                 });

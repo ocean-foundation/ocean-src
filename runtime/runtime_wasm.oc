@@ -242,3 +242,37 @@ func BlockOn<T>(f Future<T>) T {
         }
     }
 }
+
+wasmWakerCleanups: map[int]map[int]func() = map[int]map[int]func(){};
+
+func RegisterWakerCleanup(wk Waker, key int, fn func()) {
+    wkey := wk.data -> int;
+    if (wkey == 0 || key == 0) return;
+    bucket, ok := wasmWakerCleanups[wkey];
+    if (!ok) {
+        bucket = map[int]func(){};
+        wasmWakerCleanups[wkey] = bucket;
+    }
+    bucket[key] = fn;
+}
+
+func UnregisterWakerCleanup(wk Waker, key int) {
+    wkey := wk.data -> int;
+    if (wkey == 0 || key == 0) return;
+    bucket, ok := wasmWakerCleanups[wkey];
+    if (ok) {
+        delete(bucket, key);
+        if (len(bucket) == 0) delete(wasmWakerCleanups, wkey);
+    }
+}
+
+func RunWakerCleanups(wk Waker) {
+    wkey := wk.data -> int;
+    if (wkey == 0) return;
+    bucket, ok := wasmWakerCleanups[wkey];
+    if (!ok) return;
+    delete(wasmWakerCleanups, wkey);
+    list := []func(){};
+    for (_, fn := range bucket) list.append(fn);
+    for (i := 0; i < len(list); i++) list[i]();
+}

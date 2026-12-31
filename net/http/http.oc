@@ -153,6 +153,7 @@ struct Request {
     @private pathValues map[string]string;
     @private origPath string;
     @private cleanupReqs []*Request;
+    @private connTimedOut *bool;
 }
 
 // PathValue returns the value for a named wildcard segment matched by Router.

@@ -387,6 +387,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
     if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
 
     req.Cancel = connCancel;
+    req.connTimedOut = &c.timedOut;
     if (c.tls != zero(*tlsConn)) {
         req.TLS = Optional<ConnectionState>.value(c.tls.state);
     }
@@ -761,10 +762,21 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
     free(buf);
     connCancel.Cancel();
     connClose(conn).await();
+    hadTimeout := conn.timedOut;
     free(conn);
     state.unregisterConn(connId);
-    connCancel.destroy();
-    free(connCancel);
+    if (hadTimeout) {
+        // Keep connCancel alive until any in-flight SpawnBlocking work that
+        // copied req.Cancel has finished, then destroy and free it.
+        cancelPtr := connCancel;
+        asyncio.DeferUntilBlockingIdle(func() {
+            cancelPtr.destroy();
+            free(cancelPtr);
+        });
+    } else {
+        connCancel.destroy();
+        free(connCancel);
+    }
     return true;
 }
 
@@ -1034,6 +1046,7 @@ async func runHandlerWithTimeoutAsync(req *Request, next Next, timeoutNs int) Re
     if (timeoutNs <= 0) return next.Run(req).await();
     r := asyncio.Timeout<Response>(timeoutNs, next.Run(req)).await();
     if (r.hasError()) {
+        if (req.connTimedOut != zero(*bool)) *req.connTimedOut = true;
         return ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
     }
     return r.unwrap();

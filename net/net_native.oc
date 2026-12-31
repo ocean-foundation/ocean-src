@@ -497,16 +497,57 @@ func (l TcpListener) Accept() Future<Result<TcpStream>> {
     return acceptFuture{l.id};
 }
 
+dialMu: sync.Mutex;
+nextDialId: int = 1;
+pendingDials: map[int]int = map[int]int{};
+
+func registerPendingDial(fd int) int {
+    dialMu.Lock();
+    id := nextDialId;
+    nextDialId++;
+    pendingDials[id] = fd;
+    dialMu.Unlock();
+    return id;
+}
+
+func takePendingDial(id int) (int, bool) {
+    if (id == 0) return -1, false;
+    dialMu.Lock();
+    fd, ok := pendingDials[id];
+    if (ok) delete(pendingDials, id);
+    dialMu.Unlock();
+    return ok ? fd : -1, ok;
+}
+
+func cancelPendingDial(id int) {
+    fd, ok := takePendingDial(id);
+    if (!ok) return;
+    reactorDeregister(fd);
+    closeRawSock(fd);
+}
+
 struct dialFuture {
     addr string;
     resolvedAddr string;
     started bool;
-    fd int;
+    dialId int;
+    registeredWaker Waker;
+}
+
+func (f *dialFuture) syncDialWaker(wk Waker) {
+    if (f.dialId == 0) return;
+    if ((f.registeredWaker.data -> int) == (wk.data -> int)) return;
+    runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+    f.registeredWaker = wk;
+    id := f.dialId;
+    runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
 }
 
 func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     if (ioBudgetExhausted(cx)) {
-        cx.Waker().wake();
+        wk := cx.Waker();
+        if (f.started && f.dialId != 0) f.syncDialWaker(wk);
+        wk.wake();
         return Poll<Result<TcpStream>>.pending;
     }
     if (!f.started) {
@@ -556,10 +597,15 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         }
         err := lastSockErr();
         if (isInProgress(err)) {
-            f.fd = fd;
-            if (!reactorRegisterWrite(fd, cx.Waker())) {
-                f.fd = -1;
-                closeRawSock(fd);
+            id := registerPendingDial(fd);
+            f.dialId = id;
+            wk := cx.Waker();
+            f.registeredWaker = wk;
+            runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
+            if (!reactorRegisterWrite(fd, wk)) {
+                runtime.UnregisterWakerCleanup(wk, id);
+                cancelPendingDial(id);
+                f.dialId = 0;
                 return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
             }
             return Poll<Result<TcpStream>>.pending;
@@ -568,35 +614,52 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
     }
 
+    if (f.dialId == 0) {
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
+    dialMu.Lock();
+    fd, ok := pendingDials[f.dialId];
+    dialMu.Unlock();
+    if (!ok) {
+        f.dialId = 0;
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
+    wk := cx.Waker();
+    f.syncDialWaker(wk);
+
     // Second+ poll: verify the non-blocking connect has actually completed
     // (writability or error) before checking SO_ERROR so spurious polls from
     // JoinAll/Timeout do not return an unconnected TcpStream.
-    if (!isConnectReady(f.fd)) {
-        if (!reactorRegisterWrite(f.fd, cx.Waker())) {
-            fd := f.fd;
-            f.fd = -1;
-            closeRawSock(fd);
+    if (!isConnectReady(fd)) {
+        if (!reactorRegisterWrite(fd, wk)) {
+            runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+            cancelPendingDial(f.dialId);
+            f.dialId = 0;
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
         return Poll<Result<TcpStream>>.pending;
     }
-    soErr := getSocketError(f.fd);
+    runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+    fd2, stillOk := takePendingDial(f.dialId);
+    f.dialId = 0;
+    if (!stillOk) {
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
+    soErr := getSocketError(fd2);
     if (soErr != 0) {
-        fd := f.fd;
-        f.fd = -1;
-        closeRawSock(fd);
+        reactorDeregister(fd2);
+        closeRawSock(fd2);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
     }
-    reactorDeregister(f.fd);
-    cid := allocSockHandle(f.fd);
-    f.fd = -1;
+    reactorDeregister(fd2);
+    cid := allocSockHandle(fd2);
     cx.ioCalls++;
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.resolvedAddr}));
 }
 
 // Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").
 func Dial(addr string) Future<Result<TcpStream>> {
-    return dialFuture{addr, "", false, -1};
+    return dialFuture{addr, "", false, 0, Waker{}};
 }
 
 struct readFuture {
