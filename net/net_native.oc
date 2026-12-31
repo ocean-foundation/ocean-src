@@ -440,9 +440,10 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
     stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
     h, ok := sockTables[stripe][f.id];
     if (!ok || h.fd < 0) {
-        unlockStripe(stripe);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
     fd := h.fd;
@@ -459,6 +460,7 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (raw != (~(0 -> u64))) clientFd = raw -> int;
     }
     if (clientFd >= 0) {
+        stripeLocked = false;
         unlockStripe(stripe);
         if (!setNonBlocking(clientFd)) {
             closeRawSock(clientFd);
@@ -482,13 +484,11 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     err := lastSockErr();
     if (isWouldBlock(err)) {
         regOk := reactorRegisterRead(fd, cx.Waker());
-        unlockStripe(stripe);
         if (!regOk) {
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
         return Poll<Result<TcpStream>>.pending;
     }
-    unlockStripe(stripe);
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: accept failed"));
 }
 
@@ -621,8 +621,11 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     // Hold dialMu across isConnectReady + reactorRegisterWrite so a concurrent
     // cancelPendingDial cannot close and let the OS reuse fd mid-check.
     dialMu.Lock();
+    dialLocked := true;
+    defer func() { if (dialLocked) dialMu.Unlock(); }();
     fd, ok := pendingDials[f.dialId];
     if (!ok) {
+        dialLocked = false;
         dialMu.Unlock();
         runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
         f.dialId = 0;
@@ -634,6 +637,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     if (!isConnectReady(fd)) {
         if (!reactorRegisterWrite(fd, wk)) {
             delete(pendingDials, f.dialId);
+            dialLocked = false;
             dialMu.Unlock();
             runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
             f.dialId = 0;
@@ -641,11 +645,13 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             closeRawSock(fd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
+        dialLocked = false;
         dialMu.Unlock();
         f.syncDialWaker(wk);
         return Poll<Result<TcpStream>>.pending;
     }
     delete(pendingDials, f.dialId);
+    dialLocked = false;
     dialMu.Unlock();
     runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
     f.dialId = 0;
@@ -684,9 +690,10 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
     buf: [capN]i8;
 
     stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
     h, ok := sockTables[stripe][f.id];
     if (!ok || h.fd < 0) {
-        unlockStripe(stripe);
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
     fd := h.fd;
@@ -698,6 +705,7 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         n = ws2.recv(fd -> u64, buf.data, capN -> i32, 0) -> int;
     }
     if (n >= 0) {
+        stripeLocked = false;
         unlockStripe(stripe);
         out := []i8{};
         for (i := 0; i < n; i++) out.append(buf[i]);
@@ -707,13 +715,11 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
     err := lastSockErr();
     if (isWouldBlock(err)) {
         regOk := reactorRegisterRead(fd, cx.Waker());
-        unlockStripe(stripe);
         if (!regOk) {
             return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: reactor registration failed"));
         }
         return Poll<Result<[]i8>>.pending;
     }
-    unlockStripe(stripe);
     return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: read failed"));
 }
 
@@ -738,9 +744,10 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
     stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
     h, ok := sockTables[stripe][f.id];
     if (!ok || h.fd < 0) {
-        unlockStripe(stripe);
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
     fd := h.fd;
@@ -762,6 +769,7 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
             wroteAny = true;
             cx.ioCalls++;
             if (f.offset < len(f.data) && ioBudgetExhausted(cx)) {
+                stripeLocked = false;
                 unlockStripe(stripe);
                 cx.Waker().wake();
                 return Poll<Result<int>>.pending;
@@ -769,21 +777,19 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
             continue;
         }
         if (n == 0) {
-            unlockStripe(stripe);
             return Poll<Result<int>>.ready(Result<int>.error("net: short write"));
         }
         err := lastSockErr();
         if (isWouldBlock(err)) {
             regOk := reactorRegisterWrite(fd, cx.Waker());
-            unlockStripe(stripe);
             if (!regOk) {
                 return Poll<Result<int>>.ready(Result<int>.error("net: reactor registration failed"));
             }
             return Poll<Result<int>>.pending;
         }
-        unlockStripe(stripe);
         return Poll<Result<int>>.ready(Result<int>.error("net: write failed"));
     }
+    stripeLocked = false;
     unlockStripe(stripe);
     if (!wroteAny) cx.ioCalls++;
     return Poll<Result<int>>.ready(Result<int>.value(f.offset));

@@ -488,13 +488,18 @@ func ensureReactor() {
     reactorMu.Unlock();
 
     reactorInitMu.Lock();
+    defer reactorInitMu.Unlock();
     reactorMu.Lock();
     if (reactorInited) {
         reactorMu.Unlock();
-        reactorInitMu.Unlock();
         return;
     }
+    inited := false;
+    defer func() {
+        if (!inited) reactorMu.Unlock();
+    }();
     osReactorInit();
+    inited = true;
     reactorMu.Unlock();
 
     driven := runtime.SetIoDriver(reactorDriver{});
@@ -503,7 +508,6 @@ func ensureReactor() {
     reactorDrivenByRuntime = driven;
     reactorInited = true;
     reactorMu.Unlock();
-    reactorInitMu.Unlock();
 }
 
 func ensureFallbackThreadLocked() bool {
