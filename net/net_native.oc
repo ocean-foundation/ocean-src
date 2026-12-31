@@ -277,29 +277,50 @@ func getSocketError(fd int) i32 {
     }
 }
 
-// Fixed stripe mutexes avoid leaking per-socket native sync.Mutex resources.
+// Fixed stripe mutexes and per-stripe handle tables avoid leaking per-socket
+// native sync.Mutex resources and allow Close() to free sockHandle safely even
+// when TcpStream/TcpListener values are copied.
 sockLockStripes: const int = 64;
 sockLocks: [64]sync.Mutex;
+sockTables: [64]map[int]*sockHandle;
+sockIdMu: sync.Mutex;
+nextSockId: int = 1;
 
 struct sockHandle {
+    id int;
     stripe int;
     fd int;
-    closed bool;
 }
 
-func newSockHandle(fd int) *sockHandle {
+func allocSockHandle(fd int) int {
+    sockIdMu.Lock();
+    id := nextSockId;
+    nextSockId++;
+    sockIdMu.Unlock();
+    stripe := id & (sockLockStripes - 1);
     h := new(sockHandle);
-    h.stripe = (fd >= 0 ? fd : 0) & (sockLockStripes - 1);
+    h.id = id;
+    h.stripe = stripe;
     h.fd = fd;
-    return h;
+    sockLocks[stripe].Lock();
+    sockTables[stripe][id] = h;
+    sockLocks[stripe].Unlock();
+    return id;
 }
 
-func lockHandle(h *sockHandle) { sockLocks[h.stripe].Lock(); }
-func unlockHandle(h *sockHandle) { sockLocks[h.stripe].Unlock(); }
+func lockStripe(id int) int {
+    stripe := id & (sockLockStripes - 1);
+    sockLocks[stripe].Lock();
+    return stripe;
+}
+
+func unlockStripe(stripe int) {
+    sockLocks[stripe].Unlock();
+}
 
 // TcpStream is an async TCP connection.
 struct TcpStream {
-    @private handle *sockHandle;
+    @private id int;
     @private remoteAddr string;
 }
 
@@ -310,7 +331,7 @@ func (s TcpStream) RemoteAddr() string {
 
 // TcpListener accepts incoming async TCP connections.
 struct TcpListener {
-    @private handle *sockHandle;
+    @private id int;
     @private addr string;
 }
 
@@ -319,44 +340,34 @@ func (l TcpListener) Addr() string {
     return l.addr;
 }
 
-// Close closes the TCP listener and wakes any pending Accept futures.
-func (l TcpListener) Close() {
-    if ((l.handle -> int) == 0) return;
-    lockHandle(l.handle);
-    if (l.handle.closed) {
-        unlockHandle(l.handle);
+func closeSockId(id int) {
+    if (id <= 0) return;
+    stripe := lockStripe(id);
+    h, ok := sockTables[stripe][id];
+    if (!ok) {
+        unlockStripe(stripe);
         return;
     }
-    fd := l.handle.fd;
-    l.handle.closed = true;
-    l.handle.fd = -1;
+    fd := h.fd;
+    delete(sockTables[stripe], id);
     toWake := reactorDeregisterCollect(fd);
     if (fd >= 0) {
         @target(linux, macos) { _ = extern.close(fd -> i32); }
         @target(windows) { _ = ws2.closeSock(fd -> u64); }
     }
-    unlockHandle(l.handle);
+    unlockStripe(stripe);
+    free(h);
     for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
+// Close closes the TCP listener and wakes any pending Accept futures.
+func (l TcpListener) Close() {
+    closeSockId(l.id);
 }
 
 // Close closes the TCP stream and wakes any pending Read/Write futures.
 func (s TcpStream) Close() {
-    if ((s.handle -> int) == 0) return;
-    lockHandle(s.handle);
-    if (s.handle.closed) {
-        unlockHandle(s.handle);
-        return;
-    }
-    fd := s.handle.fd;
-    s.handle.closed = true;
-    s.handle.fd = -1;
-    toWake := reactorDeregisterCollect(fd);
-    if (fd >= 0) {
-        @target(linux, macos) { _ = extern.close(fd -> i32); }
-        @target(windows) { _ = ws2.closeSock(fd -> u64); }
-    }
-    unlockHandle(s.handle);
-    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    closeSockId(s.id);
 }
 
 // Listen binds and listens for TCP connections on addr (e.g. "127.0.0.1:0").
@@ -412,12 +423,12 @@ func Listen(addr string) Result<TcpListener> {
         _ = ws2.getSockName(fd -> u64, (&boundSa) -> (*void), &slen);
     }
     boundAddr := formatIPv4(boundSa.addr) + ":" + io.Sprint(ntohs(boundSa.port) -> int);
-    h := newSockHandle(fd);
-    return Result<TcpListener>.value(TcpListener{h, boundAddr});
+    id := allocSockHandle(fd);
+    return Result<TcpListener>.value(TcpListener{id, boundAddr});
 }
 
 struct acceptFuture {
-    handle *sockHandle;
+    id int;
 }
 
 func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
@@ -425,15 +436,16 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         cx.Waker().wake();
         return Poll<Result<TcpStream>>.pending;
     }
-    if ((f.handle -> int) == 0) {
+    if (f.id <= 0) {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
-    lockHandle(f.handle);
-    if (f.handle.closed || f.handle.fd < 0) {
-        unlockHandle(f.handle);
+    stripe := lockStripe(f.id);
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        unlockStripe(stripe);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
-    fd := f.handle.fd;
+    fd := h.fd;
 
     clientFd := -1;
     sa: sockaddrIn;
@@ -447,7 +459,7 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (raw != (~(0 -> u64))) clientFd = raw -> int;
     }
     if (clientFd >= 0) {
-        unlockHandle(f.handle);
+        unlockStripe(stripe);
         if (!setNonBlocking(clientFd)) {
             closeRawSock(clientFd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
@@ -463,26 +475,26 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             _ = ws2.setSockOpt(clientFd -> u64, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
         }
         peer := formatIPv4(sa.addr) + ":" + io.Sprint(ntohs(sa.port) -> int);
-        ch := newSockHandle(clientFd);
+        cid := allocSockHandle(clientFd);
         cx.ioCalls++;
-        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, peer}));
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, peer}));
     }
     err := lastSockErr();
     if (isWouldBlock(err)) {
         regOk := reactorRegisterRead(fd, cx.Waker());
-        unlockHandle(f.handle);
+        unlockStripe(stripe);
         if (!regOk) {
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
         return Poll<Result<TcpStream>>.pending;
     }
-    unlockHandle(f.handle);
+    unlockStripe(stripe);
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: accept failed"));
 }
 
 // Accept returns a Future that resolves to the next incoming TCP connection.
 func (l TcpListener) Accept() Future<Result<TcpStream>> {
-    return acceptFuture{l.handle};
+    return acceptFuture{l.id};
 }
 
 struct dialFuture {
@@ -538,9 +550,9 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             rc = ws2.connect(fd -> u64, (&sa) -> (*const void), 16);
         }
         if (rc == 0) {
-            ch := newSockHandle(fd);
+            cid := allocSockHandle(fd);
             cx.ioCalls++;
-            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, resolved}));
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, resolved}));
         }
         err := lastSockErr();
         if (isInProgress(err)) {
@@ -576,10 +588,10 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
     }
     reactorDeregister(f.fd);
-    ch := newSockHandle(f.fd);
+    cid := allocSockHandle(f.fd);
     f.fd = -1;
     cx.ioCalls++;
-    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.resolvedAddr}));
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.resolvedAddr}));
 }
 
 // Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").
@@ -588,7 +600,7 @@ func Dial(addr string) Future<Result<TcpStream>> {
 }
 
 struct readFuture {
-    handle *sockHandle;
+    id int;
     maxBytes int;
 }
 
@@ -597,19 +609,20 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         cx.Waker().wake();
         return Poll<Result<[]i8>>.pending;
     }
-    if ((f.handle -> int) == 0) {
+    if (f.id <= 0) {
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
     capN := f.maxBytes > 0 ? f.maxBytes : 4096;
     if (capN > 1048576) capN = 1048576;
     buf: [capN]i8;
 
-    lockHandle(f.handle);
-    if (f.handle.closed || f.handle.fd < 0) {
-        unlockHandle(f.handle);
+    stripe := lockStripe(f.id);
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        unlockStripe(stripe);
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
-    fd := f.handle.fd;
+    fd := h.fd;
     n := -1;
     @target(linux, macos) {
         n = extern.recv(fd -> i32, buf.data, capN -> uint, 0);
@@ -618,7 +631,7 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         n = ws2.recv(fd -> u64, buf.data, capN -> i32, 0) -> int;
     }
     if (n >= 0) {
-        unlockHandle(f.handle);
+        unlockStripe(stripe);
         out := []i8{};
         for (i := 0; i < n; i++) out.append(buf[i]);
         cx.ioCalls++;
@@ -627,24 +640,24 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
     err := lastSockErr();
     if (isWouldBlock(err)) {
         regOk := reactorRegisterRead(fd, cx.Waker());
-        unlockHandle(f.handle);
+        unlockStripe(stripe);
         if (!regOk) {
             return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: reactor registration failed"));
         }
         return Poll<Result<[]i8>>.pending;
     }
-    unlockHandle(f.handle);
+    unlockStripe(stripe);
     return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: read failed"));
 }
 
 // Read returns a Future that reads up to maxBytes from the stream.
 // An empty slice indicates EOF.
 func (s TcpStream) Read(maxBytes int) Future<Result<[]i8>> {
-    return readFuture{s.handle, maxBytes};
+    return readFuture{s.id, maxBytes};
 }
 
 struct writeFuture {
-    handle *sockHandle;
+    id int;
     data []i8;
     offset int;
 }
@@ -654,15 +667,16 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
         cx.Waker().wake();
         return Poll<Result<int>>.pending;
     }
-    if ((f.handle -> int) == 0) {
+    if (f.id <= 0) {
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
-    lockHandle(f.handle);
-    if (f.handle.closed || f.handle.fd < 0) {
-        unlockHandle(f.handle);
+    stripe := lockStripe(f.id);
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        unlockStripe(stripe);
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
-    fd := f.handle.fd;
+    fd := h.fd;
 
     wroteAny := false;
     for (f.offset < len(f.data)) {
@@ -681,36 +695,36 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
             wroteAny = true;
             cx.ioCalls++;
             if (f.offset < len(f.data) && ioBudgetExhausted(cx)) {
-                unlockHandle(f.handle);
+                unlockStripe(stripe);
                 cx.Waker().wake();
                 return Poll<Result<int>>.pending;
             }
             continue;
         }
         if (n == 0) {
-            unlockHandle(f.handle);
+            unlockStripe(stripe);
             return Poll<Result<int>>.ready(Result<int>.error("net: short write"));
         }
         err := lastSockErr();
         if (isWouldBlock(err)) {
             regOk := reactorRegisterWrite(fd, cx.Waker());
-            unlockHandle(f.handle);
+            unlockStripe(stripe);
             if (!regOk) {
                 return Poll<Result<int>>.ready(Result<int>.error("net: reactor registration failed"));
             }
             return Poll<Result<int>>.pending;
         }
-        unlockHandle(f.handle);
+        unlockStripe(stripe);
         return Poll<Result<int>>.ready(Result<int>.error("net: write failed"));
     }
-    unlockHandle(f.handle);
+    unlockStripe(stripe);
     if (!wroteAny) cx.ioCalls++;
     return Poll<Result<int>>.ready(Result<int>.value(f.offset));
 }
 
 // Write returns a Future that writes all bytes in data to the stream.
 func (s TcpStream) Write(data []i8) Future<Result<int>> {
-    return writeFuture{s.handle, data, 0};
+    return writeFuture{s.id, data, 0};
 }
 
 // WriteString returns a Future that writes text to the stream.

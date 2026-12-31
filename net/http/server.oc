@@ -432,18 +432,14 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     }
     r2 := new(Request);
     *r2 = *req;
+    r2.cleanupReqs = []*Request{};
+    r2.timedOut = false;
     if (r2.origPath == "") r2.origPath = p;
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-    res := next.Serve(r2).await();
-    if (res.stream.hasValue()) {
-        // Keep r2 alive until response streaming finishes (cleaned up by serveOneRequest).
-        res.cleanupReqs.append(r2);
-    } else if (!res.timedOut) {
-        free(r2);
-    }
-    return res;
+    req.cleanupReqs.append(r2);
+    return next.Serve(r2).await();
 }
 
 // StripPrefix returns a Handler that strips prefix from req.Path (and req.URL)

@@ -496,6 +496,7 @@ func reactorRegisterRead(fd int, w Waker) bool {
     if (!osReactorSyncFd(fd, oldInt, newInt)) {
         if (oldInt == 0 && len(ent.readWakers) == 0 && len(ent.writeWakers) == 0) {
             delete(reactorEntries, fd);
+            free(ent);
         }
         reactorMu.Unlock();
         return false;
@@ -528,6 +529,7 @@ func reactorRegisterWrite(fd int, w Waker) bool {
     if (!osReactorSyncFd(fd, oldInt, newInt)) {
         if (oldInt == 0 && len(ent.readWakers) == 0 && len(ent.writeWakers) == 0) {
             delete(reactorEntries, fd);
+            free(ent);
         }
         reactorMu.Unlock();
         return false;
@@ -559,6 +561,7 @@ func reactorDeregisterCollect(fd int) []Waker {
         for (i := 0; i < len(ent.readWakers); i++) toWake.append(ent.readWakers[i]);
         for (i := 0; i < len(ent.writeWakers); i++) toWake.append(ent.writeWakers[i]);
         delete(reactorEntries, fd);
+        free(ent);
         if (!reactorDrivenByRuntime && !hasActiveInterestsLocked() && reactorThreadRunning) {
             shouldUnpark = true;
         }

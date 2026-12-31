@@ -152,6 +152,8 @@ struct Request {
     TLS Optional<ConnectionState>;
     @private pathValues map[string]string;
     @private origPath string;
+    @private cleanupReqs []*Request;
+    @private timedOut bool;
 }
 
 // PathValue returns the value for a named wildcard segment matched by Router.
@@ -249,8 +251,6 @@ struct Response {
     Body string;
     TLS Optional<ConnectionState>;
     @private stream Optional<func(*BodyWriter) Future<void>>;
-    @private cleanupReqs []*Request;
-    @private timedOut bool;
 }
 
 // Cookies parses and returns the cookies set in Set-Cookie response headers.

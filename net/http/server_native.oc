@@ -314,6 +314,7 @@ func (b *connBuf) findHeaderEnd() int {
 struct asyncConn {
     tcp net.TcpStream;
     tls *tlsConn;
+    timedOut bool;
 }
 
 async func connRead(c *asyncConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
@@ -371,12 +372,29 @@ func prepareResponseWire(res Response, method string, keepAlive bool, streamMode
     return wire, ka;
 }
 
-func freeRequestAndCleanups(req *Request, reqs []*Request, timedOut bool) {
-    if (timedOut) return;
-    for (i := 0; i < len(reqs); i++) {
-        free(reqs[i]);
+func requestTreeTimedOut(req *Request) bool {
+    if (req == zero(*Request)) return false;
+    if (req.timedOut) return true;
+    for (i := 0; i < len(req.cleanupReqs); i++) {
+        if (requestTreeTimedOut(req.cleanupReqs[i])) return true;
+    }
+    return false;
+}
+
+func freeRequestTree(req *Request) {
+    if (req == zero(*Request)) return;
+    for (i := 0; i < len(req.cleanupReqs); i++) {
+        freeRequestTree(req.cleanupReqs[i]);
     }
     free(req);
+}
+
+func cleanupRequestIfSafe(c *asyncConn, req *Request) {
+    if (requestTreeTimedOut(req)) {
+        c.timedOut = true;
+        return;
+    }
+    freeRequestTree(req);
 }
 
 async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
@@ -392,8 +410,6 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
 
     shf := safeHandlerFuture{handler: cfg.handler, req: req, logFn: cfg.errorLog};
     res := shf.await();
-    timedOut := res.timedOut;
-    cleanupReqs := res.cleanupReqs;
 
     if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
 
@@ -409,11 +425,11 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         keepAlive = finalKeep;
         wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
         if (wHead.hasError()) {
-            freeRequestAndCleanups(req, cleanupReqs, timedOut);
+            cleanupRequestIfSafe(c, req);
             return false;
         }
         if (noBody) {
-            freeRequestAndCleanups(req, cleanupReqs, timedOut);
+            cleanupRequestIfSafe(c, req);
             return keepAlive;
         }
 
@@ -430,7 +446,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         wasClosed := writer.closed;
         writer.closed = true;
         free(writer);
-        freeRequestAndCleanups(req, cleanupReqs, timedOut);
+        cleanupRequestIfSafe(c, req);
         if (wasClosed) return false;
         if (useChunked) {
             term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
@@ -441,7 +457,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
 
     // Fast buffered response path: single write of status + headers + body.
     wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, 0);
-    freeRequestAndCleanups(req, cleanupReqs, timedOut);
+    cleanupRequestIfSafe(c, req);
     wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
     if (wRes.hasError()) return false;
     return finalKeep;
@@ -762,10 +778,13 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
     free(buf);
     connCancel.Cancel();
     connClose(conn).await();
+    hadTimeout := conn.timedOut;
     free(conn);
     state.unregisterConn(connId);
-    connCancel.destroy();
-    free(connCancel);
+    if (!hadTimeout) {
+        connCancel.destroy();
+        free(connCancel);
+    }
     return true;
 }
 
@@ -891,7 +910,7 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
             stream.Close();
             continue;
         }
-        _ = runtime.Spawn<bool>(handleConnection(connId, stream, connCancel, cfg, st));
+        runtime.SpawnDetached<bool>(handleConnection(connId, stream, connCancel, cfg, st));
     }
 
     // Signal shutdown and close idle connections so Serve exits cleanly even
@@ -1035,9 +1054,8 @@ async func runHandlerWithTimeoutAsync(req *Request, next Next, timeoutNs int) Re
     if (timeoutNs <= 0) return next.Run(req).await();
     r := asyncio.Timeout<Response>(timeoutNs, next.Run(req)).await();
     if (r.hasError()) {
-        res := ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
-        res.timedOut = true;
-        return res;
+        req.timedOut = true;
+        return ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
     }
     return r.unwrap();
 }

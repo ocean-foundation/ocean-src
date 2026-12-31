@@ -139,6 +139,12 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     return JoinHandle<T>{st};
 }
 
+// SpawnDetached schedules a future on the single-threaded Wasm cooperative queue
+// without returning a JoinHandle.
+func SpawnDetached<T>(f Future<T>) {
+    _ = Spawn<T>(f);
+}
+
 struct wasmBlockFlag {
     woken bool;
     done bool;
