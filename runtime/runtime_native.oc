@@ -17,14 +17,18 @@ struct joinState<T> {
 // JoinHandle<T> awaits the completion of a task created by Spawn.
 struct JoinHandle<T> {
     @private state *joinState<T>;
-    @private completed bool;
+    @private id int;
 }
 
 func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
-    if (h.completed) panic "runtime: JoinHandle polled after completion";
-    st := h.state;
-    if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
+    if (h.id == 0) panic "runtime: polling uninitialized JoinHandle";
     taskMu.Lock();
+    _, alive := liveJoins[h.id];
+    if (!alive) {
+        taskMu.Unlock();
+        panic "runtime: JoinHandle polled after completion";
+    }
+    st := h.state;
     if (st.done) {
         if (st.taken) {
             taskMu.Unlock();
@@ -35,13 +39,13 @@ func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
             cx.Waker().wake();
             return Poll<T>.pending;
         }
+        delete(liveJoins, h.id);
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
         taskMu.Unlock();
         free(st);
         h.state = zero(*joinState<T>);
-        h.completed = true;
         cx.ioCalls++;
         return res;
     }
@@ -92,6 +96,17 @@ taskMu: sync.Mutex;
 blockMu: sync.Mutex;
 nextTaskId: int = 1;
 liveTasks: map[int]*taskNode = map[int]*taskNode{};
+nextJoinId: int = 1;
+liveJoins: map[int]bool = map[int]bool{};
+
+func newJoinHandle<T>(st *joinState<T>) JoinHandle<T> {
+    taskMu.Lock();
+    jid := nextJoinId;
+    nextJoinId++;
+    liveJoins[jid] = true;
+    taskMu.Unlock();
+    return JoinHandle<T>{st, jid};
+}
 nextBlockId: int = 1;
 liveBlocks: map[int]*blockState = map[int]*blockState{};
 activeTasks: int = 0;
@@ -515,12 +530,15 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     nextTaskId++;
     node.id = id;
     liveTasks[id] = node;
+    jid := nextJoinId;
+    nextJoinId++;
+    liveJoins[jid] = true;
     taskMu.Unlock();
     execMu.Lock();
     activeTasks++;
     execMu.Unlock();
     pushTask(node);
-    return JoinHandle<T>{st, false};
+    return JoinHandle<T>{st, jid};
 }
 
 // SpawnDetached schedules a future on the multi-threaded worker pool without

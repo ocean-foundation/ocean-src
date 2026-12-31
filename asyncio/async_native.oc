@@ -35,6 +35,7 @@ func reapExitedThreads() {
 // ---- SpawnBlocking ----
 
 struct blockingState<T> {
+    id int;
     done bool;
     taken bool;
     result Poll<T>;
@@ -44,25 +45,42 @@ struct blockingState<T> {
     registeredTimeoutId int;
 }
 
+nextAsyncId: int = 1;
+liveBlocking: map[int]bool = map[int]bool{};
+
 struct blockingFuture<T> {
     state *blockingState<T>;
-    completed bool;
+    id int;
+}
+
+func newBlockingFuture<T>(st *blockingState<T>) blockingFuture<T> {
+    asyncMu.Lock();
+    id := nextAsyncId;
+    nextAsyncId++;
+    st.id = id;
+    liveBlocking[id] = true;
+    asyncMu.Unlock();
+    return blockingFuture<T>{st, id};
 }
 
 func claimBlockingCancelLocked<T>(st *blockingState<T>) Optional<func()> {
-    if (!st.done || st.taken || !st.onCancel.hasValue()) {
+    if (!st.done || st.taken) {
         return Optional<func()>.none;
     }
     st.taken = true;
+    delete(liveBlocking, st.id);
     st.registeredTimeoutId = 0;
     res := st.result;
     st.result = Poll<T>.pending;
-    cb := st.onCancel.unwrap();
+    cb := st.onCancel;
+    st.onCancel = Optional<func(T)>.none;
     return Optional<func()>.value(func() {
         free(st);
-        match (res) {
-            Poll<T>.ready(v) => { cb(v); }
-            Poll<T>.pending => {}
+        if (cb.hasValue()) {
+            match (res) {
+                Poll<T>.ready(v) => { cb.unwrap()(v); }
+                Poll<T>.pending => {}
+            }
         }
     });
 }
@@ -71,23 +89,27 @@ func syncBlockingTimeoutCleanupLocked<T>(st *blockingState<T>, wk Waker) {
     tw, ok := lookupActiveTimeoutLocked(wk);
     if (ok) {
         st.timeoutWakerId = tw.id;
-        if (st.onCancel.hasValue() && st.registeredTimeoutId != tw.id) {
-            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st -> int);
+        if (st.registeredTimeoutId != tw.id) {
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
             st.registeredTimeoutId = tw.id;
-            tw.cleanups[st -> int] = func() Optional<func()> { return claimBlockingCancelLocked<T>(st); };
+            tw.cleanups[st.id] = func() Optional<func()> { return claimBlockingCancelLocked<T>(st); };
         }
     } else {
         st.timeoutWakerId = 0;
-        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st -> int);
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
         st.registeredTimeoutId = 0;
     }
 }
 
 func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
-    if (f.completed) panic "asyncio: SpawnBlocking future polled after completion";
-    st := f.state;
-    if ((st -> int) == 0) panic "asyncio: SpawnBlocking future polled after completion";
+    if (f.id == 0) panic "asyncio: SpawnBlocking future polled after completion";
     asyncMu.Lock();
+    _, alive := liveBlocking[f.id];
+    if (!alive) {
+        asyncMu.Unlock();
+        panic "asyncio: SpawnBlocking future polled after completion";
+    }
+    st := f.state;
     if (st.done) {
         if (st.taken) {
             asyncMu.Unlock();
@@ -101,14 +123,14 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
             return Poll<T>.pending;
         }
         st.taken = true;
-        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st -> int);
+        delete(liveBlocking, st.id);
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
         st.registeredTimeoutId = 0;
         res := st.result;
         st.result = Poll<T>.pending;
         asyncMu.Unlock();
         free(st);
         f.state = (0 -> (*blockingState<T>));
-        f.completed = true;
         reapExitedThreads();
         cx.ioCalls++;
         return res;
@@ -125,17 +147,25 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
     st := new(blockingState<T>);
     st.result = Poll<T>.pending;
     st.onCancel = onCancel;
+    asyncMu.Lock();
+    id := nextAsyncId;
+    nextAsyncId++;
+    st.id = id;
+    liveBlocking[id] = true;
+    asyncMu.Unlock();
     _ = threads.Spawn(func() {
         val := fn();
         asyncMu.Lock();
         canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
-        if (canceled && st.onCancel.hasValue()) {
+        if (canceled) {
             st.done = true;
             st.taken = true;
+            delete(liveBlocking, st.id);
             st.waker = Optional<Waker>.none;
-            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st -> int);
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
             st.registeredTimeoutId = 0;
             cb := st.onCancel;
+            st.onCancel = Optional<func(T)>.none;
             exitedThreads.append(threads.CurrentID());
             asyncMu.Unlock();
             free(st);
@@ -154,7 +184,7 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
             w.unwrap().wake();
         }
     });
-    return blockingFuture<T>{st, false};
+    return blockingFuture<T>{st, id};
 }
 
 // SpawnBlocking runs a blocking synchronous function on a dedicated OS thread
@@ -181,6 +211,7 @@ struct timeoutWakerState {
     canceled bool;
     parentTimeoutId int;
     registeredParentId int;
+    timer *sleepState;
     cleanups map[int]func() Optional<func()>;
 }
 
@@ -252,6 +283,7 @@ func wakeTimeoutChild(raw *void) {
 }
 
 struct sleepState {
+    id int;
     started bool;
     done bool;
     canceled bool;
@@ -261,17 +293,17 @@ struct sleepState {
     durationNs int;
     waker Optional<Waker>;
     timeoutWakerId int;
+    registeredTimeoutId int;
 }
 
-func releaseSleepState(st *sleepState) {
-    if ((st -> int) == 0) return;
-    asyncMu.Lock();
+liveSleeps: map[int]*sleepState = map[int]*sleepState{};
+
+func releaseSleepStateLocked(st *sleepState) bool {
+    if ((st -> int) == 0) return false;
     st.canceled = true;
     st.released = true;
     st.waker = Optional<Waker>.none;
-    shouldFree := st.activeThreads == 0;
-    asyncMu.Unlock();
-    if (shouldFree) free(st);
+    return st.activeThreads == 0;
 }
 
 func isSleepCanceledLocked(st *sleepState) bool {
@@ -280,12 +312,9 @@ func isSleepCanceledLocked(st *sleepState) bool {
     return false;
 }
 
-func startSleepTimer(st *sleepState) {
-    reapExitedThreads();
-    asyncMu.Lock();
-    if (st.started || st.done || st.canceled) {
-        asyncMu.Unlock();
-        return;
+func prepareSleepTimerLocked(st *sleepState) (bool, int, int, Optional<Waker>) {
+    if (st.started || st.done || st.canceled || st.released) {
+        return false, 0, 0, Optional<Waker>.none;
     }
     st.started = true;
     myGen := st.gen;
@@ -294,13 +323,14 @@ func startSleepTimer(st *sleepState) {
         st.done = true;
         w := st.waker;
         st.waker = Optional<Waker>.none;
-        asyncMu.Unlock();
-        if (w.hasValue()) w.unwrap().wake();
-        return;
+        return false, 0, 0, w;
     }
     st.activeThreads++;
-    asyncMu.Unlock();
+    return true, myGen, dur, Optional<Waker>.none;
+}
 
+func spawnSleepTimerThread(st *sleepState, myGen int, dur int) {
+    reapExitedThreads();
     _ = threads.Spawn(func() {
         deadline := time.Monotonic() + dur;
         for (;;) {
@@ -352,20 +382,13 @@ func startSleepTimer(st *sleepState) {
     });
 }
 
-func cancelSleepTimer(st *sleepState) {
-    asyncMu.Lock();
-    st.canceled = true;
-    st.waker = Optional<Waker>.none;
-    asyncMu.Unlock();
-}
-
 struct sleepFuture {
-    state *sleepState;
+    id int;
+    durationNs int;
 }
 
 func (f *sleepFuture) poll(cx *Context) Poll<void> {
-    st := f.state;
-    if ((st -> int) == 0) {
+    if (f.id == 0) {
         if (ioBudgetExhausted(cx)) {
             cx.Waker().wake();
             return Poll<void>.pending;
@@ -374,14 +397,30 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
         return Poll<void>.ready;
     }
     asyncMu.Lock();
-    if (st.done) {
+    st, ok := liveSleeps[f.id];
+    if (!ok) {
         asyncMu.Unlock();
         if (ioBudgetExhausted(cx)) {
             cx.Waker().wake();
             return Poll<void>.pending;
         }
-        releaseSleepState(st);
-        f.state = (0 -> (*sleepState));
+        f.id = 0;
+        cx.ioCalls++;
+        return Poll<void>.ready;
+    }
+    if (st.done) {
+        if (ioBudgetExhausted(cx)) {
+            asyncMu.Unlock();
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
+        delete(liveSleeps, st.id);
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+        st.registeredTimeoutId = 0;
+        shouldFree := releaseSleepStateLocked(st);
+        asyncMu.Unlock();
+        if (shouldFree) free(st);
+        f.id = 0;
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<void>.ready;
@@ -391,112 +430,175 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
         st.canceled = false;
         st.started = false;
         st.timeoutWakerId = 0;
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+        st.registeredTimeoutId = 0;
         st.gen++;
     }
     wk := cx.Waker();
     st.waker = Optional<Waker>.value(wk);
-    tw, ok := lookupActiveTimeoutLocked(wk);
-    if (ok) {
+    tw, hasTw := lookupActiveTimeoutLocked(wk);
+    if (hasTw) {
         st.timeoutWakerId = tw.id;
+        if (st.registeredTimeoutId != tw.id) {
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+            st.registeredTimeoutId = tw.id;
+            sid := st.id;
+            tw.cleanups[sid] = func() Optional<func()> {
+                s, exists := liveSleeps[sid];
+                if (!exists) return Optional<func()>.none;
+                delete(liveSleeps, sid);
+                s.registeredTimeoutId = 0;
+                if (releaseSleepStateLocked(s)) {
+                    return Optional<func()>.value(func() { free(s); });
+                }
+                return Optional<func()>.none;
+            };
+        }
     } else {
         st.timeoutWakerId = 0;
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+        st.registeredTimeoutId = 0;
     }
-    alreadyStarted := st.started;
+    shouldSpawn, myGen, dur, wakeNow := prepareSleepTimerLocked(st);
     asyncMu.Unlock();
-    if (!alreadyStarted) {
-        startSleepTimer(st);
+    if (wakeNow.hasValue()) wakeNow.unwrap().wake();
+    if (shouldSpawn) {
+        spawnSleepTimerThread(st, myGen, dur);
     }
     asyncMu.Lock();
-    isDone := st.done;
-    asyncMu.Unlock();
-    if (isDone) {
+    st2, stillLive := liveSleeps[f.id];
+    if (!stillLive) {
+        asyncMu.Unlock();
         if (ioBudgetExhausted(cx)) {
             cx.Waker().wake();
             return Poll<void>.pending;
         }
-        releaseSleepState(st);
-        f.state = (0 -> (*sleepState));
+        f.id = 0;
+        cx.ioCalls++;
+        return Poll<void>.ready;
+    }
+    if (st2.done) {
+        if (ioBudgetExhausted(cx)) {
+            asyncMu.Unlock();
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
+        delete(liveSleeps, st2.id);
+        unregisterTimeoutCleanupLocked(st2.registeredTimeoutId, st2.id);
+        st2.registeredTimeoutId = 0;
+        shouldFree := releaseSleepStateLocked(st2);
+        asyncMu.Unlock();
+        if (shouldFree) free(st2);
+        f.id = 0;
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<void>.ready;
     }
+    asyncMu.Unlock();
     return Poll<void>.pending;
 }
 
 // Sleep returns a Future that completes after at least ns nanoseconds.
 func Sleep(ns int) Future<void> {
-    if (ns <= 0) return sleepFuture{0 -> (*sleepState)};
+    if (ns <= 0) return sleepFuture{0, 0};
     st := new(sleepState);
     st.durationNs = ns;
-    return sleepFuture{st};
+    asyncMu.Lock();
+    id := nextAsyncId;
+    nextAsyncId++;
+    st.id = id;
+    liveSleeps[id] = st;
+    asyncMu.Unlock();
+    return sleepFuture{id, ns};
 }
 
 struct timeoutFuture<T> {
     fut Future<T>;
     durationNs int;
-    timer *sleepState;
-    childWaker *timeoutWakerState;
+    childWakerId int;
 }
 
-func cleanupTimeoutResources(tw *timeoutWakerState, timer *sleepState) {
-    if ((tw -> int) != 0) {
-        asyncMu.Lock();
-        delete(activeTimeoutWakers, tw.id);
-        delete(liveTimeoutWakers, tw.id);
-        cList := cancelTimeoutWakerLocked(tw);
+func cleanupTimeoutResources(twId int) {
+    if (twId == 0) return;
+    asyncMu.Lock();
+    tw, ok := liveTimeoutWakers[twId];
+    if (!ok) {
         asyncMu.Unlock();
-        runTimeoutCleanups(cList);
-        free(tw);
+        return;
     }
-    releaseSleepState(timer);
+    delete(activeTimeoutWakers, twId);
+    delete(liveTimeoutWakers, twId);
+    cList := cancelTimeoutWakerLocked(tw);
+    tm := tw.timer;
+    tw.timer = (0 -> (*sleepState));
+    freeTimer := releaseSleepStateLocked(tm);
+    asyncMu.Unlock();
+    runTimeoutCleanups(cList);
+    free(tw);
+    if (freeTimer) free(tm);
 }
 
 func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     outerWaker := cx.Waker();
-    if ((t.childWaker -> int) == 0) {
-        tw := new(timeoutWakerState);
+    asyncMu.Lock();
+    tw := (0 -> (*timeoutWakerState));
+    if (t.childWakerId != 0) {
+        existing, ok := liveTimeoutWakers[t.childWakerId];
+        if (ok) {
+            tw = existing;
+        } else {
+            t.childWakerId = 0;
+        }
+    }
+    if ((tw -> int) == 0) {
+        tw = new(timeoutWakerState);
         tw.cleanups = map[int]func() Optional<func()>{};
-        asyncMu.Lock();
         tw.id = timeoutWakerTag | nextTimeoutWakerId;
         nextTimeoutWakerId++;
         liveTimeoutWakers[tw.id] = tw;
-        asyncMu.Unlock();
-        t.childWaker = tw;
+        t.childWakerId = tw.id;
     }
-    asyncMu.Lock();
-    if ((t.timer -> int) != 0 && (isSleepCanceledLocked(t.timer) || (!t.timer.done && t.childWaker.canceled))) {
-        t.timer.canceled = false;
-        t.timer.started = false;
-        t.timer.timeoutWakerId = 0;
-        t.timer.gen++;
-        t.childWaker.canceled = false;
+    if ((tw.timer -> int) != 0 && (isSleepCanceledLocked(tw.timer) || (!tw.timer.done && tw.canceled))) {
+        tw.timer.canceled = false;
+        tw.timer.started = false;
+        tw.timer.timeoutWakerId = 0;
+        tw.timer.gen++;
+        tw.canceled = false;
     }
-    t.childWaker.parent = outerWaker;
+    tw.parent = outerWaker;
     outerTw, hasOuter := lookupActiveTimeoutLocked(outerWaker);
     outerId := hasOuter ? outerTw.id : 0;
     if (hasOuter) {
-        t.childWaker.parentTimeoutId = outerId;
-        if ((t.timer -> int) != 0) t.timer.timeoutWakerId = outerId;
-        if (t.childWaker.registeredParentId != outerId) {
-            unregisterTimeoutCleanupLocked(t.childWaker.registeredParentId, t.childWaker.id);
-            t.childWaker.registeredParentId = outerId;
-            childId := t.childWaker.id;
+        tw.parentTimeoutId = outerId;
+        if ((tw.timer -> int) != 0) tw.timer.timeoutWakerId = outerId;
+        if (tw.registeredParentId != outerId) {
+            unregisterTimeoutCleanupLocked(tw.registeredParentId, tw.id);
+            tw.registeredParentId = outerId;
+            childId := tw.id;
             outerTw.cleanups[childId] = func() Optional<func()> {
                 ctw, ok := liveTimeoutWakers[childId];
                 if (!ok) return Optional<func()>.none;
+                delete(activeTimeoutWakers, childId);
+                delete(liveTimeoutWakers, childId);
                 cList := cancelTimeoutWakerLocked(ctw);
-                if (len(cList) == 0) return Optional<func()>.none;
-                return Optional<func()>.value(func() { runTimeoutCleanups(cList); });
+                tm := ctw.timer;
+                ctw.timer = (0 -> (*sleepState));
+                freeTimer := releaseSleepStateLocked(tm);
+                return Optional<func()>.value(func() {
+                    runTimeoutCleanups(cList);
+                    free(ctw);
+                    if (freeTimer) free(tm);
+                });
             };
         }
     } else {
-        t.childWaker.parentTimeoutId = 0;
-        if ((t.timer -> int) != 0) t.timer.timeoutWakerId = 0;
-        unregisterTimeoutCleanupLocked(t.childWaker.registeredParentId, t.childWaker.id);
-        t.childWaker.registeredParentId = 0;
+        tw.parentTimeoutId = 0;
+        if ((tw.timer -> int) != 0) tw.timer.timeoutWakerId = 0;
+        unregisterTimeoutCleanupLocked(tw.registeredParentId, tw.id);
+        tw.registeredParentId = 0;
     }
-    childKey := t.childWaker.id;
-    activeTimeoutWakers[childKey] = t.childWaker;
+    childKey := tw.id;
+    activeTimeoutWakers[childKey] = tw;
     asyncMu.Unlock();
 
     polledOk := false;
@@ -505,11 +607,8 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         delete(activeTimeoutWakers, childKey);
         asyncMu.Unlock();
         if (!polledOk) {
-            tw := t.childWaker;
-            tm := t.timer;
-            t.childWaker = (0 -> (*timeoutWakerState));
-            t.timer = (0 -> (*sleepState));
-            cleanupTimeoutResources(tw, tm);
+            t.childWakerId = 0;
+            cleanupTimeoutResources(childKey);
         }
     }();
 
@@ -526,11 +625,8 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     childSynced = true;
     match (res) {
         Poll<T>.ready(v) => {
-            tw := t.childWaker;
-            tm := t.timer;
-            t.childWaker = (0 -> (*timeoutWakerState));
-            t.timer = (0 -> (*sleepState));
-            cleanupTimeoutResources(tw, tm);
+            t.childWakerId = 0;
+            cleanupTimeoutResources(childKey);
             reapExitedThreads();
             return Poll<Result<T>>.ready(Result<T>.value(v));
         }
@@ -538,16 +634,23 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
 
     // Lazily allocate sleepState only when the inner future actually suspends.
-    if ((t.timer -> int) == 0) {
-        st := new(sleepState);
+    asyncMu.Lock();
+    twLive, twStillLive := liveTimeoutWakers[childKey];
+    if (!twStillLive) {
+        asyncMu.Unlock();
+        t.childWakerId = 0;
+        reapExitedThreads();
+        cx.ioCalls++;
+        return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
+    }
+    st := twLive.timer;
+    if ((st -> int) == 0) {
+        st = new(sleepState);
         st.durationNs = t.durationNs;
         if (t.durationNs <= 0) st.done = true;
         if (hasOuter) st.timeoutWakerId = outerId;
-        t.timer = st;
+        twLive.timer = st;
     }
-
-    st := t.timer;
-    asyncMu.Lock();
     if (st.done) {
         if (exhaustedAtEntry) {
             asyncMu.Unlock();
@@ -555,22 +658,29 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
             return Poll<Result<T>>.pending;
         }
         asyncMu.Unlock();
-        tw := t.childWaker;
-        t.childWaker = (0 -> (*timeoutWakerState));
-        t.timer = (0 -> (*sleepState));
-        cleanupTimeoutResources(tw, st);
+        t.childWakerId = 0;
+        cleanupTimeoutResources(childKey);
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     st.waker = Optional<Waker>.value(outerWaker);
-    alreadyStarted := st.started;
+    shouldSpawn, myGen, dur, wakeNow := prepareSleepTimerLocked(st);
     asyncMu.Unlock();
-    if (!alreadyStarted) {
-        startSleepTimer(st);
+    if (wakeNow.hasValue()) wakeNow.unwrap().wake();
+    if (shouldSpawn) {
+        spawnSleepTimerThread(st, myGen, dur);
     }
     asyncMu.Lock();
-    expired := st.done;
+    twCheck, stillLive := liveTimeoutWakers[childKey];
+    if (!stillLive) {
+        asyncMu.Unlock();
+        t.childWakerId = 0;
+        reapExitedThreads();
+        cx.ioCalls++;
+        return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
+    }
+    expired := (twCheck.timer -> int) != 0 && twCheck.timer.done;
     if (expired && exhaustedAtEntry) {
         asyncMu.Unlock();
         outerWaker.wake();
@@ -578,10 +688,8 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
     asyncMu.Unlock();
     if (expired) {
-        tw := t.childWaker;
-        t.childWaker = (0 -> (*timeoutWakerState));
-        t.timer = (0 -> (*sleepState));
-        cleanupTimeoutResources(tw, st);
+        t.childWakerId = 0;
+        cleanupTimeoutResources(childKey);
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
@@ -592,7 +700,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
 // Timeout races f against a timer of ns nanoseconds, returning an error if the
 // deadline elapses before f completes.
 func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
-    return timeoutFuture<T>{f, ns, 0 -> (*sleepState), 0 -> (*timeoutWakerState)};
+    return timeoutFuture<T>{f, ns, 0};
 }
 
 // ---- File & Stream I/O ----
@@ -602,6 +710,7 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
 // and defers os.File.Close() until any in-flight operation completes so Close()
 // never blocks the executor or races with a cached native descriptor.
 struct fileOpState {
+    id int;
     inner os.File;
     busy bool;
     closing bool;
@@ -609,17 +718,30 @@ struct fileOpState {
     queue []func();
 }
 
+liveFileOps: map[int]*fileOpState = map[int]*fileOpState{};
+
 // File is an async wrapper around os.File that offloads blocking file I/O to
 // dedicated background threads serialized per file identity.
 struct File {
-    @private op *fileOpState;
+    @private id int;
+}
+
+func wrapOsFileLocked(f os.File) int {
+    op := new(fileOpState);
+    id := nextAsyncId;
+    nextAsyncId++;
+    op.id = id;
+    op.inner = f;
+    op.queue = []func(){};
+    liveFileOps[id] = op;
+    return id;
 }
 
 func wrapOsFile(f os.File) File {
-    op := new(fileOpState);
-    op.inner = f;
-    op.queue = []func(){};
-    return File{op};
+    asyncMu.Lock();
+    id := wrapOsFileLocked(f);
+    asyncMu.Unlock();
+    return File{id};
 }
 
 func runFileOpWorker(op *fileOpState) {
@@ -628,11 +750,17 @@ func runFileOpWorker(op *fileOpState) {
         if (len(op.queue) == 0) {
             op.busy = false;
             shouldClose := op.closing && !op.closed;
-            if (shouldClose) op.closed = true;
+            if (shouldClose) {
+                op.closed = true;
+                delete(liveFileOps, op.id);
+            }
             inner := op.inner;
             exitedThreads.append(threads.CurrentID());
             asyncMu.Unlock();
-            if (shouldClose) inner.Close();
+            if (shouldClose) {
+                inner.Close();
+                free(op);
+            }
             return;
         }
         job := op.queue[0];
@@ -642,27 +770,40 @@ func runFileOpWorker(op *fileOpState) {
     }
 }
 
-func enqueueFileOp<T>(op *fileOpState, closedErr T, fn func(os.File) T) Future<T> {
+func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
     reapExitedThreads();
     st := new(blockingState<T>);
     st.result = Poll<T>.pending;
-    if ((op -> int) == 0) {
-        st.result = Poll<T>.ready(closedErr);
-        st.done = true;
-        return blockingFuture<T>{st, false};
-    }
     spawnWorker := false;
+    workerOp := (0 -> (*fileOpState));
     asyncMu.Lock();
-    if (op.closing || op.closed) {
+    id := nextAsyncId;
+    nextAsyncId++;
+    st.id = id;
+    liveBlocking[id] = true;
+    op, ok := liveFileOps[fileId];
+    if (!ok || op.closing || op.closed) {
         st.result = Poll<T>.ready(closedErr);
         st.done = true;
         asyncMu.Unlock();
-        return blockingFuture<T>{st, false};
+        return blockingFuture<T>{st, id};
     }
     inner := op.inner;
     op.queue.append(func() {
         val := fn(inner);
         asyncMu.Lock();
+        canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
+        if (canceled) {
+            st.done = true;
+            st.taken = true;
+            delete(liveBlocking, st.id);
+            st.waker = Optional<Waker>.none;
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+            st.registeredTimeoutId = 0;
+            asyncMu.Unlock();
+            free(st);
+            return;
+        }
         st.result = Poll<T>.ready(val);
         st.done = true;
         w := st.waker;
@@ -673,12 +814,13 @@ func enqueueFileOp<T>(op *fileOpState, closedErr T, fn func(os.File) T) Future<T
     if (!op.busy) {
         op.busy = true;
         spawnWorker = true;
+        workerOp = op;
     }
     asyncMu.Unlock();
     if (spawnWorker) {
-        _ = threads.Spawn(func() { runFileOpWorker(op); });
+        _ = threads.Spawn(func() { runFileOpWorker(workerOp); });
     }
-    return blockingFuture<T>{st, false};
+    return blockingFuture<T>{st, id};
 }
 
 // ReadFile reads the entire file at path asynchronously.
@@ -711,9 +853,9 @@ func Open(path string, mode os.FileMode) Future<Result<File>> {
     );
 }
 
-// stdinOp is the shared operation state for every Stdin() wrapper so concurrent
-// calls serialize through the same queue and observe Close() consistently.
-stdinOp: *fileOpState;
+// stdinOpId is the shared operation state ID for every Stdin() wrapper so
+// concurrent calls serialize through the same queue and observe Close() consistently.
+stdinOpId: int = 0;
 stdinOpReady: bool = false;
 
 // Stdin returns an async File handle wrapping standard input.
@@ -722,31 +864,31 @@ func Stdin() Result<File> {
     if (res.hasError()) return Result<File>.error(res.error());
     asyncMu.Lock();
     if (!stdinOpReady) {
-        stdinOp = wrapOsFile(res.unwrap()).op;
+        stdinOpId = wrapOsFileLocked(res.unwrap());
         stdinOpReady = true;
     }
-    op := stdinOp;
+    id := stdinOpId;
     asyncMu.Unlock();
-    return Result<File>.value(File{op});
+    return Result<File>.value(File{id});
 }
 
 // Readchunk reads up to n bytes asynchronously.
 func (f File) Readchunk(n int) Future<Result<[]i8>> {
-    return enqueueFileOp<Result<[]i8>>(f.op, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
+    return enqueueFileOp<Result<[]i8>>(f.id, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
         return inner.Readchunk(n);
     });
 }
 
 // Readall reads the entire file asynchronously.
 func (f File) Readall() Future<Result<[]i8>> {
-    return enqueueFileOp<Result<[]i8>>(f.op, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
+    return enqueueFileOp<Result<[]i8>>(f.id, Result<[]i8>.error("asyncio: file closed"), func(inner os.File) Result<[]i8> {
         return inner.Readall();
     });
 }
 
 // Write writes text to the file asynchronously.
 func (f File) Write(text string) Future<Result<int>> {
-    return enqueueFileOp<Result<int>>(f.op, Result<int>.error("asyncio: file closed"), func(inner os.File) Result<int> {
+    return enqueueFileOp<Result<int>>(f.id, Result<int>.error("asyncio: file closed"), func(inner os.File) Result<int> {
         return inner.Write(text);
     });
 }
@@ -755,19 +897,25 @@ func (f File) Write(text string) Future<Result<int>> {
 // in flight on f, Close returns immediately and the native handle is closed as
 // soon as queued operations finish; new operations are rejected immediately.
 func (f File) Close() {
-    op := f.op;
-    if ((op -> int) == 0) return;
+    if (f.id == 0) return;
     asyncMu.Lock();
-    if (op.closing || op.closed) {
+    op, ok := liveFileOps[f.id];
+    if (!ok || op.closing || op.closed) {
         asyncMu.Unlock();
         return;
     }
     op.closing = true;
     closeNow := !op.busy;
-    if (closeNow) op.closed = true;
+    if (closeNow) {
+        op.closed = true;
+        delete(liveFileOps, f.id);
+    }
     inner := op.inner;
     asyncMu.Unlock();
-    if (closeNow) inner.Close();
+    if (closeNow) {
+        inner.Close();
+        free(op);
+    }
 }
 
 // ---- Processes ----

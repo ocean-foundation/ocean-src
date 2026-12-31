@@ -11,25 +11,26 @@ struct joinState<T> {
 // JoinHandle<T> awaits the completion of a task created by Spawn.
 struct JoinHandle<T> {
     @private state *joinState<T>;
-    @private completed bool;
+    @private id int;
 }
 
 func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
-    if (h.completed) panic "runtime: JoinHandle polled after completion";
+    if (h.id == 0) panic "runtime: polling uninitialized JoinHandle";
+    _, alive := liveWasmJoins[h.id];
+    if (!alive) panic "runtime: JoinHandle polled after completion";
     st := h.state;
-    if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
     if (st.done) {
         if (st.taken) panic "runtime: JoinHandle polled after completion";
         if (ioBudgetExhausted(cx)) {
             cx.Waker().wake();
             return Poll<T>.pending;
         }
+        delete(liveWasmJoins, h.id);
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
         free(st);
         h.state = zero(*joinState<T>);
-        h.completed = true;
         cx.ioCalls++;
         return res;
     }
@@ -57,6 +58,15 @@ struct taskNode {
 
 nextWasmTaskId: int = 1;
 liveWasmTasks: map[int]*taskNode = map[int]*taskNode{};
+nextWasmJoinId: int = 1;
+liveWasmJoins: map[int]bool = map[int]bool{};
+
+func newJoinHandle<T>(st *joinState<T>) JoinHandle<T> {
+    jid := nextWasmJoinId;
+    nextWasmJoinId++;
+    liveWasmJoins[jid] = true;
+    return JoinHandle<T>{st, jid};
+}
 wasmQueue: []*taskNode = []*taskNode{};
 wasmHead: int = 0;
 
@@ -168,8 +178,11 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmTask<T>(raw, cx); };
     liveWasmTasks[node.id] = node;
+    jid := nextWasmJoinId;
+    nextWasmJoinId++;
+    liveWasmJoins[jid] = true;
     enqueueWasmTask(node);
-    return JoinHandle<T>{st, false};
+    return JoinHandle<T>{st, jid};
 }
 
 // SpawnDetached schedules a future on the single-threaded Wasm cooperative queue

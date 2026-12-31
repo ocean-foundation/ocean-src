@@ -166,7 +166,7 @@ async func awaitManyHandles(n int) int {
     st := new(joinState<int>);
     st.done = true;
     st.result = Poll<int>.ready(42);
-    h := JoinHandle<int>{st};
+    h := newJoinHandle<int>(st);
 
     wakes := 0;
     cx := Context{
