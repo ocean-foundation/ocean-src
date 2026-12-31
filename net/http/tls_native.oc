@@ -710,8 +710,7 @@ func sslAcceptOnce(ssl *void) (i32, i32) {
     return rc, err;
 }
 
-func sslWriteOnce(ssl *void, data []i8, sent int, chunk int) (i32, i32) {
-    ptr := (&data[sent]) -> (buffer<const i8>);
+func sslWriteOnce(ssl *void, ptr buffer<const i8>, chunk int) (i32, i32) {
     clearSSLErrors();
     rc := sslProcs.sslWrite(ssl, ptr, chunk -> i32);
     if (rc > 0) return rc, 0;
@@ -895,7 +894,7 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
         }
         chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
-        rc, err := sslWriteOnce(c.ssl, data, sent, chunk);
+        rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
         flushed := tlsFlushBio(c, deadline).await();
         if (flushed.hasError()) {
             return Result<bool>.error(flushed.error());
