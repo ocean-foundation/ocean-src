@@ -56,7 +56,7 @@ struct taskNode {
     done bool;
 }
 
-nextWasmTaskId: int = 1;
+nextWasmWakerId: int = 1;
 liveWasmTasks: map[int]*taskNode = map[int]*taskNode{};
 nextWasmJoinId: int = 1;
 liveWasmJoins: map[int]bool = map[int]bool{};
@@ -166,9 +166,6 @@ func drainOneWasmTask() bool {
     return true;
 }
 
-wasmTaskWakerTag: const int = 1 << 60;
-wasmBlockWakerTag: const int = 2 << 60;
-
 // Spawn schedules a future on the single-threaded Wasm cooperative queue.
 func Spawn<T>(f Future<T>) JoinHandle<T> {
     st := new(joinState<T>);
@@ -177,8 +174,8 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     box.fut = f;
     box.state = st;
     node := new(taskNode);
-    node.id = wasmTaskWakerTag | nextWasmTaskId;
-    nextWasmTaskId++;
+    node.id = nextWasmWakerId;
+    nextWasmWakerId++;
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmTask<T>(raw, cx); };
     liveWasmTasks[node.id] = node;
@@ -195,8 +192,8 @@ func SpawnDetached<T>(f Future<T>) {
     box := new(detachedBox<T>);
     box.fut = f;
     node := new(taskNode);
-    node.id = wasmTaskWakerTag | nextWasmTaskId;
-    nextWasmTaskId++;
+    node.id = nextWasmWakerId;
+    nextWasmWakerId++;
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmDetachedTask<T>(raw, cx); };
     liveWasmTasks[node.id] = node;
@@ -208,7 +205,6 @@ struct wasmBlockFlag {
     done bool;
 }
 
-nextWasmBlockId: int = 1;
 liveWasmBlocks: map[int]*wasmBlockFlag = map[int]*wasmBlockFlag{};
 
 func wakeWasmBlock(raw *void) {
@@ -220,8 +216,8 @@ func wakeWasmBlock(raw *void) {
 // BlockOn drives a future to completion cooperatively on Wasm.
 func BlockOn<T>(f Future<T>) T {
     flag := new(wasmBlockFlag);
-    bid := wasmBlockWakerTag | nextWasmBlockId;
-    nextWasmBlockId++;
+    bid := nextWasmWakerId;
+    nextWasmWakerId++;
     liveWasmBlocks[bid] = flag;
     defer func() {
         RunWakerCleanups(Waker{bid -> (*void), Optional<func(*void)>.value(wakeWasmBlock)});
