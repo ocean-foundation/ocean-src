@@ -382,6 +382,32 @@ func spawnSleepTimerThread(st *sleepState, myGen int, dur int) {
     });
 }
 
+func syncSleepTimeoutCleanupLocked(st *sleepState, wk Waker) {
+    tw, hasTw := lookupActiveTimeoutLocked(wk);
+    if (hasTw) {
+        st.timeoutWakerId = tw.id;
+        if (st.registeredTimeoutId != tw.id) {
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+            st.registeredTimeoutId = tw.id;
+            sid := st.id;
+            tw.cleanups[sid] = func() Optional<func()> {
+                s, exists := liveSleeps[sid];
+                if (!exists) return Optional<func()>.none;
+                delete(liveSleeps, sid);
+                s.registeredTimeoutId = 0;
+                if (releaseSleepStateLocked(s)) {
+                    return Optional<func()>.value(func() { free(s); });
+                }
+                return Optional<func()>.none;
+            };
+        }
+    } else {
+        st.timeoutWakerId = 0;
+        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+        st.registeredTimeoutId = 0;
+    }
+}
+
 struct sleepFuture {
     id int;
     durationNs int;
@@ -414,8 +440,10 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     }
     if (st.done) {
         if (ioBudgetExhausted(cx)) {
+            wk := cx.Waker();
+            syncSleepTimeoutCleanupLocked(st, wk);
             asyncMu.Unlock();
-            cx.Waker().wake();
+            wk.wake();
             return Poll<void>.pending;
         }
         delete(liveSleeps, st.id);
@@ -432,29 +460,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     }
     wk := cx.Waker();
     st.waker = Optional<Waker>.value(wk);
-    tw, hasTw := lookupActiveTimeoutLocked(wk);
-    if (hasTw) {
-        st.timeoutWakerId = tw.id;
-        if (st.registeredTimeoutId != tw.id) {
-            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
-            st.registeredTimeoutId = tw.id;
-            sid := st.id;
-            tw.cleanups[sid] = func() Optional<func()> {
-                s, exists := liveSleeps[sid];
-                if (!exists) return Optional<func()>.none;
-                delete(liveSleeps, sid);
-                s.registeredTimeoutId = 0;
-                if (releaseSleepStateLocked(s)) {
-                    return Optional<func()>.value(func() { free(s); });
-                }
-                return Optional<func()>.none;
-            };
-        }
-    } else {
-        st.timeoutWakerId = 0;
-        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
-        st.registeredTimeoutId = 0;
-    }
+    syncSleepTimeoutCleanupLocked(st, wk);
     shouldSpawn, myGen, dur, wakeNow := prepareSleepTimerLocked(st);
     asyncMu.Unlock();
     if (wakeNow.hasValue()) wakeNow.unwrap().wake();

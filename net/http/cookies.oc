@@ -198,6 +198,10 @@ func isIPLiteral(host string) bool {
 }
 
 func isPublicSuffix(domain string) bool {
+    // Normalize trailing dots from FQDNs (e.g. "com.", "co.uk.") before checking.
+    for (len(domain) > 0 && domain[len(domain) - 1] == '.') {
+        domain = domain[:len(domain) - 1];
+    }
     // Reject single-label domains (e.g. "com", "org", "localhost") as Domain attributes.
     dot := index(domain, ".");
     if (dot < 0) return true;

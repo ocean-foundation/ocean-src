@@ -405,7 +405,12 @@ func (c Client) doOnce(request Request, deadline int) Result<Response> {
     if (c.Jar != null) {
         jarCookies := c.Jar.Cookies(request.URL);
         if (len(jarCookies) > 0) {
-            cookieLine := request.Header.Get("Cookie");
+            cookieLine := "";
+            for (_, v := range request.Header.Values("Cookie")) {
+                if (v == "") continue;
+                if (cookieLine != "") cookieLine += "; ";
+                cookieLine += v;
+            }
             for (_, ck := range jarCookies) {
                 if (cookieLine != "") cookieLine += "; ";
                 cookieLine += ck.Name + "=" + ck.Value;
