@@ -27,13 +27,17 @@ struct Cookie {
     SameSite SameSite;
 }
 
+func safeCookieAttr(s string) bool {
+    return safeValue(s) && index(s, ";") < 0;
+}
+
 // String formats c for use in a Set-Cookie response header.
 func (c Cookie) String() string {
-    if (c.Name == "") return "";
+    if (c.Name == "" || !token(c.Name) || !safeCookieAttr(c.Value)) return "";
     out := c.Name + "=" + c.Value;
-    if (c.Path != "") out += "; Path=" + c.Path;
-    if (c.Domain != "") out += "; Domain=" + c.Domain;
-    if (c.Expires != "") out += "; Expires=" + c.Expires;
+    if (c.Path != "" && safeCookieAttr(c.Path)) out += "; Path=" + c.Path;
+    if (c.Domain != "" && safeCookieAttr(c.Domain)) out += "; Domain=" + c.Domain;
+    if (c.Expires != "" && safeCookieAttr(c.Expires)) out += "; Expires=" + c.Expires;
     if (c.MaxAge > 0) out += "; Max-Age=" + io.Sprint(c.MaxAge);
     else if (c.MaxAge < 0) out += "; Max-Age=0";
     if (c.HttpOnly) out += "; HttpOnly";

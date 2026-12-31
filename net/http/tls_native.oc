@@ -693,8 +693,8 @@ func sslAcceptOnce(ssl *void) (i32, i32) {
     return rc, err;
 }
 
-func sslWriteOnce(ssl *void, data []i8, sent int, chunk int) (i32, i32) {
-    ptr := (&data[sent]) -> (buffer<const i8>);
+func sslWriteOnce(ssl *void, data *[]i8, sent int, chunk int) (i32, i32) {
+    ptr := (&(*data)[sent]) -> (buffer<const i8>);
     clearSSLErrors();
     rc := sslProcs.sslWrite(ssl, ptr, chunk -> i32);
     if (rc > 0) return rc, 0;
@@ -868,31 +868,52 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
 }
 
 async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<bool> {
+    if (len(data) == 0) return Result<bool>.value(true);
+    buf := new([]i8);
+    *buf = data;
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     sent := 0;
-    for (sent < len(data)) {
-        if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
-        chunk := len(data) - sent;
+    total := len(*buf);
+    for (sent < total) {
+        if (state.isClosed()) {
+            free(buf);
+            return Result<bool>.error(ErrServerClosed);
+        }
+        chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
-        rc, err := sslWriteOnce(c.ssl, data, sent, chunk);
+        rc, err := sslWriteOnce(c.ssl, buf, sent, chunk);
         flushed := tlsFlushBio(c, deadline).await();
-        if (flushed.hasError()) return Result<bool>.error(flushed.error());
+        if (flushed.hasError()) {
+            free(buf);
+            return Result<bool>.error(flushed.error());
+        }
         if (rc > 0) {
             sent += rc -> int;
             continue;
         }
         if (err == sslErrorWantRead) {
             fed := tlsFeedBio(c, deadline).await();
-            if (fed.hasError()) return Result<bool>.error(fed.error());
-            if (fed.unwrap() == 0) return Result<bool>.error("http: TLS write EOF");
+            if (fed.hasError()) {
+                free(buf);
+                return Result<bool>.error(fed.error());
+            }
+            if (fed.unwrap() == 0) {
+                free(buf);
+                return Result<bool>.error("http: TLS write EOF");
+            }
             continue;
         }
         if (err == sslErrorWantWrite) {
-            if (flushed.unwrap() == 0) return Result<bool>.error("http: TLS write stalled");
+            if (flushed.unwrap() == 0) {
+                free(buf);
+                return Result<bool>.error("http: TLS write stalled");
+            }
             continue;
         }
+        free(buf);
         return Result<bool>.error("http: TLS write failed");
     }
+    free(buf);
     return Result<bool>.value(true);
 }
 

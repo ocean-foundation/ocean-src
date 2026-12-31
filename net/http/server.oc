@@ -900,10 +900,10 @@ func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middle
             better = literals > bestLiterals;
         } else if (totalSegs != bestSegs) {
             better = totalSegs > bestSegs;
-        } else if (patLen != bestLen) {
-            better = patLen > bestLen;
         } else if (methodRank != bestMethodRank) {
             better = methodRank > bestMethodRank;
+        } else if (patLen != bestLen) {
+            better = patLen > bestLen;
         }
 
         if (better) {
@@ -1236,8 +1236,11 @@ func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<i
         if (res.hasError()) return Result<int>.error(res.error());
         consumed := res.unwrap();
         if (consumed < 0) {
-            if (maxBodyBytes > 0 && len(text) - bodyStart > maxBodyBytes * 2 + 1024) {
-                return Result<int>.error("http: request body too large");
+            if (maxBodyBytes > 0) {
+                wireLimit := maxBodyBytes > (9223372036854775807 - 1024) / 2 ? 9223372036854775807 : maxBodyBytes * 2 + 1024;
+                if (len(text) - bodyStart > wireLimit) {
+                    return Result<int>.error("http: request body too large");
+                }
             }
             return Result<int>.value(0);
         }

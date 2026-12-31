@@ -436,6 +436,7 @@ func TestServeListenerAxumStyle(t *testing.T) {
         return readyResponse(Text("pong"));
     });
     listener := net.Listen("127.0.0.1:0").unwrap();
+    defer listener.Close();
     addr := listener.Addr();
     srvHandle := runtime.Spawn<Result<bool>>(Serve(listener, app));
 
@@ -481,6 +482,7 @@ func TestHTTPSServerAndMutualTLS(t *testing.T) {
     srv.ReadTimeout = 5 * time.Second;
     srv.WriteTimeout = 5 * time.Second;
     addr := srv.Listen().unwrap();
+    defer srv.Close();
     port := addr[index(addr, ":") + 1:];
     srvHandle := runtime.Spawn<Result<bool>>(srv.ServeTLS("", ""));
 
@@ -512,6 +514,7 @@ func TestHTTPSServerAndMutualTLS(t *testing.T) {
     mtlsSrv.TLSConfig.ClientCAFile = caPem;
     mtlsSrv.TLSConfig.ClientAuth = ClientAuth.RequireAndVerify;
     mAddr := mtlsSrv.Listen().unwrap();
+    defer mtlsSrv.Close();
     mPort := mAddr[index(mAddr, ":") + 1:];
     mHandle := runtime.Spawn<Result<bool>>(mtlsSrv.ServeTLS(srvPem, srvKey));
 

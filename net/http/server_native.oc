@@ -124,10 +124,12 @@ func (st *serverState) markIdle(id int, stream net.TcpStream) bool {
     return true;
 }
 
-func (st *serverState) clearIdle(id int) {
+func (st *serverState) clearIdle(id int) bool {
     st.mu.Lock();
-    delete(st.idleStreams, id);
+    _, ok := st.idleStreams[id];
+    if (ok) delete(st.idleStreams, id);
     st.mu.Unlock();
+    return ok;
 }
 
 func (st *serverState) unregisterConn(id int) {
@@ -540,7 +542,7 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
         if (!firstReq && cfg.idleTimeout > 0) waitTimeout = cfg.idleTimeout;
         if (!state.markIdle(connId, c.tcp)) return false;
         chunkRes := connRead(c, 16384, waitTimeout, state, true).await();
-        state.clearIdle(connId);
+        if (!state.clearIdle(connId)) return false;
         if (chunkRes.hasError()) return false;
         chunk := chunkRes.unwrap();
         if (len(chunk) == 0) return false;
@@ -708,10 +710,13 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             return false;
         }
         tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
-        state.clearIdle(connId);
-        if (tRes.hasError()) {
-            if (cfg.errorLog.hasValue() && tRes.error() != ErrServerClosed) {
+        stillActive := state.clearIdle(connId);
+        if (!stillActive || tRes.hasError()) {
+            if (cfg.errorLog.hasValue() && tRes.hasError() && tRes.error() != ErrServerClosed) {
                 cfg.errorLog.unwrap()("http: TLS handshake: " + tRes.error());
+            }
+            if (!tRes.hasError()) {
+                tlsCloseAsync(tRes.unwrap()).await();
             }
             stream.Close();
             free(conn);
