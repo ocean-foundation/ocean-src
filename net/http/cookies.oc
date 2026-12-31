@@ -346,7 +346,11 @@ func (j *MemoryCookieJar) SetCookies(url string, cookies []Cookie) {
         if (c.MaxAge < 0) continue; // deleted
         expiresAt := 0;
         if (c.MaxAge > 0) {
-            expiresAt = now > 0 ? now + c.MaxAge : 0;
+            if (now > 0) {
+                expiresAt = c.MaxAge > 9223372036854775807 - now ? 9223372036854775807 : now + c.MaxAge;
+            } else {
+                expiresAt = 0;
+            }
         } else if (c.Expires != "") {
             if (exp := parseHTTPDate(c.Expires).value()) {
                 if (now > 0 && exp <= now) continue; // already expired
