@@ -497,34 +497,37 @@ func (l TcpListener) Accept() Future<Result<TcpStream>> {
     return acceptFuture{l.id};
 }
 
+struct pendingDial {
+    fd int;
+    wakerKey int;
+}
+
 dialMu: sync.Mutex;
 dialCleanupTag: const int = 4 << 60;
 nextDialId: int = 1;
-pendingDials: map[int]int = map[int]int{};
+pendingDials: map[int]pendingDial = map[int]pendingDial{};
 
-func registerPendingDial(fd int) int {
+func registerPendingDial(fd int, wakerKey int) int {
     dialMu.Lock();
     id := nextDialId;
     nextDialId++;
-    pendingDials[id] = fd;
+    pendingDials[id] = pendingDial{fd, wakerKey};
     dialMu.Unlock();
     return id;
 }
 
-func takePendingDial(id int) (int, bool) {
-    if (id == 0) return -1, false;
+func cancelPendingDial(id int, expectedWkKey int) {
+    if (id == 0) return;
     dialMu.Lock();
-    fd, ok := pendingDials[id];
-    if (ok) delete(pendingDials, id);
+    ent, ok := pendingDials[id];
+    if (!ok || (expectedWkKey != 0 && ent.wakerKey != expectedWkKey)) {
+        dialMu.Unlock();
+        return;
+    }
+    delete(pendingDials, id);
     dialMu.Unlock();
-    return ok ? fd : -1, ok;
-}
-
-func cancelPendingDial(id int) {
-    fd, ok := takePendingDial(id);
-    if (!ok) return;
-    reactorDeregister(fd);
-    closeRawSock(fd);
+    reactorDeregister(ent.fd);
+    closeRawSock(ent.fd);
 }
 
 struct dialFuture {
@@ -537,11 +540,20 @@ struct dialFuture {
 
 func (f *dialFuture) syncDialWaker(wk Waker) {
     if (f.dialId == 0) return;
-    if ((f.registeredWaker.data -> int) == (wk.data -> int)) return;
-    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
-    f.registeredWaker = wk;
+    newKey := wk.data -> int;
+    if ((f.registeredWaker.data -> int) == newKey) return;
     id := f.dialId;
-    runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id); });
+    dialMu.Lock();
+    ent, ok := pendingDials[id];
+    if (ok) {
+        pendingDials[id] = pendingDial{ent.fd, newKey};
+    }
+    dialMu.Unlock();
+    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | id);
+    f.registeredWaker = wk;
+    if (ok && newKey != 0) {
+        runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id, newKey); });
+    }
 }
 
 func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
@@ -603,10 +615,13 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
                 closeRawSock(fd);
                 return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
             }
-            id := registerPendingDial(fd);
+            wkKey := wk.data -> int;
+            id := registerPendingDial(fd, wkKey);
             f.dialId = id;
             f.registeredWaker = wk;
-            runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id); });
+            if (wkKey != 0) {
+                runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id, wkKey); });
+            }
             return Poll<Result<TcpStream>>.pending;
         }
         closeRawSock(fd);
@@ -623,7 +638,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     dialMu.Lock();
     dialLocked := true;
     defer func() { if (dialLocked) dialMu.Unlock(); }();
-    fd, ok := pendingDials[f.dialId];
+    ent, ok := pendingDials[f.dialId];
     if (!ok) {
         dialLocked = false;
         dialMu.Unlock();
@@ -631,6 +646,8 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         f.dialId = 0;
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
     }
+    fd := ent.fd;
+    newKey := wk.data -> int;
     // Second+ poll: verify the non-blocking connect has actually completed
     // (writability or error) before checking SO_ERROR so spurious polls from
     // JoinAll/Timeout do not return an unconnected TcpStream.
@@ -644,6 +661,9 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             reactorDeregister(fd);
             closeRawSock(fd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+        }
+        if (ent.wakerKey != newKey) {
+            pendingDials[f.dialId] = pendingDial{fd, newKey};
         }
         dialLocked = false;
         dialMu.Unlock();

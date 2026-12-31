@@ -602,10 +602,10 @@ func spawnSharedTimerThread() {
     spawned = true;
 }
 
-func cancelSleepById(sid int) {
+func cancelSleepById(sid int, expectedWkKey int) {
     asyncMu.Lock();
     s, exists := liveSleeps[sid];
-    if (!exists) {
+    if (!exists || (s.registeredTaskWaker.data -> int) != expectedWkKey) {
         asyncMu.Unlock();
         return;
     }
@@ -654,7 +654,7 @@ func applySleepTaskWakerCleanup(sid int, wk Waker, hasTw bool, oldTaskWk Waker) 
         runtime.UnregisterWakerCleanup(oldTaskWk, sid);
     }
     if (!hasTw && newKey != 0 && newKey != oldKey) {
-        runtime.RegisterWakerCleanup(wk, sid, func() { cancelSleepById(sid); });
+        runtime.RegisterWakerCleanup(wk, sid, func() { cancelSleepById(sid, newKey); });
     }
 }
 
@@ -768,11 +768,11 @@ struct timeoutFuture<T> {
     childWakerId int;
 }
 
-func cleanupTimeoutResources(twId int) {
+func cleanupTimeoutResourcesIfWaker(twId int, expectedWkKey int) {
     if (twId == 0) return;
     asyncMu.Lock();
     tw, ok := liveTimeoutWakers[twId];
-    if (!ok) {
+    if (!ok || (expectedWkKey != 0 && (tw.registeredTaskWaker.data -> int) != expectedWkKey)) {
         asyncMu.Unlock();
         return;
     }
@@ -790,6 +790,10 @@ func cleanupTimeoutResources(twId int) {
     runtime.RunWakerCleanups(Waker{twId -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)});
     free(tw);
     if (freeTimer) free(tm);
+}
+
+func cleanupTimeoutResources(twId int) {
+    cleanupTimeoutResourcesIfWaker(twId, 0);
 }
 
 func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
@@ -864,7 +868,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         runtime.UnregisterWakerCleanup(oldTaskWk, childKey);
     }
     if (!hasOuter && newTaskKey != 0 && newTaskKey != oldTaskKey) {
-        runtime.RegisterWakerCleanup(outerWaker, childKey, func() { cleanupTimeoutResources(childKey); });
+        runtime.RegisterWakerCleanup(outerWaker, childKey, func() { cleanupTimeoutResourcesIfWaker(childKey, newTaskKey); });
     }
 
     polledOk := false;
