@@ -204,7 +204,39 @@ async func timeoutSleepZeroLoop(n int) int {
     }
     if (cx.IoCalls() != 1) t.Errorf("expected IoCalls == 1 after blockingFuture ready, got {}", cx.IoCalls());
 
-    // 4. End-to-end through runtime.BlockOn completes >128 calls cleanly.
+    // 4. Timeout(0, ...) respects budget on timer expiration (no spurious timeout when budget exhausted, and increments ioCalls).
+    wakes = 0;
+    tZeroReady := Timeout<int>(0, sleepZeroInt());
+    cx = Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)},
+        ioCalls: budget,
+    };
+    tzp1 := tZeroReady.poll(&cx);
+    if (!tzp1.isPending()) t.Error("expected Timeout(0, readyFut) to yield when budget is exhausted instead of timing out");
+    if (wakes < 1) t.Errorf("expected wake from Timeout(0) budget yield, got {}", wakes);
+    cx.ioCalls = 0;
+    tzp2 := tZeroReady.poll(&cx);
+    match (tzp2) {
+        Poll<Result<int>>.ready(res) => {
+            if (res.hasError()) t.Error("expected readyFut to win after budget reset, got: " + res.error());
+            else if (res.unwrap() != 1) t.Errorf("expected 1, got {}", res.unwrap());
+        }
+        Poll<Result<int>>.pending => { t.Error("expected Timeout(0, readyFut) ready after budget reset"); }
+    }
+
+    // Expired Timeout(0, pending) increments cx.ioCalls on timeout ready.
+    cx = Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    tZeroExp := Timeout<int>(0, slowVal(400, 9));
+    tzExp := tZeroExp.poll(&cx);
+    match (tzExp) {
+        Poll<Result<int>>.ready(res) => {
+            if (!res.hasError()) t.Error("expected Timeout(0, slowVal) to return timeout error");
+        }
+        Poll<Result<int>>.pending => { t.Error("expected Timeout(0, slowVal) to complete with timeout error"); }
+    }
+    if (cx.IoCalls() != 1) t.Errorf("expected Timeout(0) expiration to increment IoCalls to 1, got {}", cx.IoCalls());
+
+    // 5. End-to-end through runtime.BlockOn completes >128 calls cleanly.
     got := sleepZeroLoop(200).await();
     if (got != 200) t.Errorf("expected 200 from BlockOn sleepZeroLoop, got {}", got);
 }
