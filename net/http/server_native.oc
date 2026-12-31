@@ -715,12 +715,6 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
     return serveOneRequest(c, connCancel, cfg, state, req).await();
 }
 
-struct taskWakerFuture {}
-
-func (f *taskWakerFuture) poll(cx *Context) Poll<Waker> {
-    return Poll<Waker>.ready(cx.Waker());
-}
-
 async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
     conn := new(asyncConn);
     conn.tcp = stream;
@@ -732,8 +726,7 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
-            connCancel.destroy();
-            free(connCancel);
+            connCancel.Cancel();
             return false;
         }
         tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
@@ -748,8 +741,7 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
-            connCancel.destroy();
-            free(connCancel);
+            connCancel.Cancel();
             return false;
         }
         conn.tls = tRes.unwrap();
@@ -771,14 +763,6 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
     connClose(conn).await();
     free(conn);
     state.unregisterConn(connId);
-    // Destroy and free connCancel immediately if no user SpawnBlocking workers
-    // belonging to this connection are active; otherwise defer until they finish.
-    myWk := (taskWakerFuture{}).await();
-    cancelPtr := connCancel;
-    asyncio.DeferUntilTaskBlockingIdle(myWk, func() {
-        cancelPtr.destroy();
-        free(cancelPtr);
-    });
     return true;
 }
 
@@ -897,10 +881,10 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
             continue;
         }
         stream := accRes.unwrap();
-        connCancel := new(Cancellation);
+        connCancel := allocServerCancel();
         connId, ok := st.registerConn(stream, connCancel, maxConns);
         if (!ok) {
-            free(connCancel);
+            connCancel.Cancel();
             stream.Close();
             continue;
         }
