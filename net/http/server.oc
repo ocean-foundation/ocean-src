@@ -449,10 +449,15 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
+    req.cleanupReqs.append(r2);
     res := next.Serve(r2).await();
-    if (res.stream.hasValue()) {
-        req.cleanupReqs.append(r2);
-    } else {
+    if (!res.stream.hasValue()) {
+        for (i := len(req.cleanupReqs) - 1; i >= 0; i--) {
+            if (req.cleanupReqs[i] == r2) {
+                req.cleanupReqs.remove(i);
+                break;
+            }
+        }
         freeRequestTree(r2);
     }
     return res;

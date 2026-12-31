@@ -840,13 +840,18 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
 // file identity without per-file native mutex leaks or hash-stripe collisions,
 // and defers os.File.Close() until any in-flight operation completes so Close()
 // never blocks the executor or races with a cached native descriptor.
+struct fileOpJob {
+    id int;
+    fn func();
+}
+
 struct fileOpState {
     id int;
     inner os.File;
     busy bool;
     closing bool;
     closed bool;
-    queue []func();
+    queue []fileOpJob;
 }
 
 liveFileOps: map[int]*fileOpState = map[int]*fileOpState{};
@@ -863,7 +868,7 @@ func wrapOsFileLocked(f os.File) int {
     nextAsyncId++;
     op.id = id;
     op.inner = f;
-    op.queue = []func(){};
+    op.queue = []fileOpJob{};
     liveFileOps[id] = op;
     return id;
 }
@@ -897,7 +902,7 @@ func runFileOpWorker(op *fileOpState) {
         job := op.queue[0];
         op.queue = op.queue[1:];
         asyncMu.Unlock();
-        job();
+        job.fn();
     }
 }
 
@@ -920,7 +925,7 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
         return blockingFuture<T>{st, id};
     }
     inner := op.inner;
-    op.queue.append(func() {
+    op.queue.append(fileOpJob{id, func() {
         val := fn(inner);
         asyncMu.Lock();
         canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
@@ -941,7 +946,7 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
         st.waker = Optional<Waker>.none;
         asyncMu.Unlock();
         if (w.hasValue()) w.unwrap().wake();
-    });
+    }});
     if (!op.busy) {
         op.busy = true;
         spawnWorker = true;
@@ -954,11 +959,14 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
             if (!spawned) {
                 asyncMu.Lock();
                 workerOp.busy = false;
-                if (len(workerOp.queue) > 0) {
-                    workerOp.queue = workerOp.queue[:len(workerOp.queue) - 1];
+                for (i := 0; i < len(workerOp.queue); i++) {
+                    if (workerOp.queue[i].id == id) {
+                        workerOp.queue.remove(i);
+                        break;
+                    }
                 }
                 delete(liveBlocking, id);
-                shouldClose := workerOp.closing && !workerOp.closed;
+                shouldClose := len(workerOp.queue) == 0 && workerOp.closing && !workerOp.closed;
                 if (shouldClose) {
                     workerOp.closed = true;
                     delete(liveFileOps, workerOp.id);
