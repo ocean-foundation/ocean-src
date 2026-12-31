@@ -236,6 +236,12 @@ async func timeoutSleepZeroLoop(n int) int {
     }
     if (cx.IoCalls() != 1) t.Errorf("expected Timeout(0) expiration to increment IoCalls to 1, got {}", cx.IoCalls());
 
+    // Expired Timeout(0, busyChild) still times out even if the child consumes the entire budget.
+    busyRes := Timeout<int>(0, sleepZeroLoop(500)).await();
+    if (!busyRes.hasError()) {
+        t.Errorf("expected Timeout(0, sleepZeroLoop(500)) to time out, got {}", busyRes.unwrap());
+    }
+
     // 5. End-to-end through runtime.BlockOn completes >128 calls cleanly.
     got := sleepZeroLoop(200).await();
     if (got != 200) t.Errorf("expected 200 from BlockOn sleepZeroLoop, got {}", got);

@@ -147,7 +147,12 @@ async func readOneByteLoop(s TcpStream, n int) Result<int> {
 
     accHandle := runtime.Spawn<Result<TcpStream>>(listener.Accept());
     cRes := Dial(addr).await();
-    if (cRes.hasError()) { _ = accHandle.await(); t.Error("Dial failed: " + cRes.error()); return; }
+    if (cRes.hasError()) {
+        listener.Close();
+        _ = accHandle.await();
+        t.Error("Dial failed: " + cRes.error());
+        return;
+    }
     client := cRes.unwrap();
     defer client.Close();
 
