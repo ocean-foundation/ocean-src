@@ -82,7 +82,7 @@ func DeferUntilTaskBlockingIdle(taskWaker Waker, fn func()) {
     matched := []*blockingWorkerSlot{};
     if (ownerKey != 0) {
         for (_, slot := range activeBlockingWorkers) {
-            if (slot.ownerWakerId == ownerKey) matched.append(slot);
+            if (slot.ownerWakerId == ownerKey || slot.ownerWakerId == 0) matched.append(slot);
         }
     }
     if (len(matched) == 0) {
@@ -887,11 +887,11 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }();
 
     res := t.fut.poll(&childCx);
-    polledOk = true;
     cx.ioCalls = childCx.ioCalls;
     childSynced = true;
     match (res) {
         Poll<T>.ready(v) => {
+            polledOk = true;
             t.childWakerId = 0;
             cleanupTimeoutResources(childKey);
             reapExitedThreads();
@@ -905,6 +905,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     twLive, twStillLive := liveTimeoutWakers[childKey];
     if (!twStillLive) {
         asyncMu.Unlock();
+        polledOk = true;
         t.childWakerId = 0;
         reapExitedThreads();
         cx.ioCalls++;
@@ -920,10 +921,12 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     if (st.done) {
         if (exhaustedAtEntry) {
             asyncMu.Unlock();
+            polledOk = true;
             outerWaker.wake();
             return Poll<Result<T>>.pending;
         }
         asyncMu.Unlock();
+        polledOk = true;
         t.childWakerId = 0;
         cleanupTimeoutResources(childKey);
         reapExitedThreads();
@@ -937,6 +940,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     if (shouldSpawn) {
         spawnSharedTimerThread();
     }
+    polledOk = true;
     asyncMu.Lock();
     twCheck, stillLive := liveTimeoutWakers[childKey];
     if (!stillLive) {
