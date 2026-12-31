@@ -42,9 +42,15 @@ func isWithinRoot(resolvedPath string, resolvedRoot string) bool {
     @target(windows) { if (lower(resolvedPath) == lower(resolvedRoot)) return true; }
     @target(!windows) { if (resolvedPath == resolvedRoot) return true; }
     rootPrefix := resolvedRoot;
-    if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/' && rootPrefix[len(rootPrefix) - 1] != '\\') {
-        @target(windows) { rootPrefix += "\\"; }
-        @target(!windows) { rootPrefix += "/"; }
+    @target(windows) {
+        if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/' && rootPrefix[len(rootPrefix) - 1] != '\\') {
+            rootPrefix += "\\";
+        }
+    }
+    @target(!windows) {
+        if (len(rootPrefix) > 0 && rootPrefix[len(rootPrefix) - 1] != '/') {
+            rootPrefix += "/";
+        }
     }
     if (len(resolvedPath) < len(rootPrefix)) return false;
     @target(windows) { return lower(resolvedPath[:len(rootPrefix)]) == lower(rootPrefix); }
@@ -183,7 +189,13 @@ func maybeRedirectDirectory(r *Request) Optional<Response> {
                 }
             }
             if (fd >= 0) {
-                if (isLast) return fd, 0;
+                if (isLast) {
+                    if (mustBeDir && !isSearchableDirFd(fd)) {
+                        native.close(fd);
+                        return -1, StatusForbidden;
+                    }
+                    return fd, 0;
+                }
                 (*sp).append(fd);
                 continue;
             }
