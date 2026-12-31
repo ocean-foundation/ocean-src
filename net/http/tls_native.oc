@@ -78,6 +78,7 @@ tls13ProtoVersion: const int = 0x0304;
     extern i32 X509_STORE_add_cert(*void store, *void x);
     extern cULong ERR_peek_last_error();
     extern void ERR_clear_error();
+    extern buffer<const i8> OpenSSL_version(i32 t);
 }
 
 struct opensslAPI {
@@ -124,6 +125,7 @@ struct opensslAPI {
     x509StoreAddCert extern func(*void, *void) i32;
     errPeekLastError extern func() cULong;
     errClearError extern func() void;
+    opensslVersion extern func(i32) buffer<const i8>;
 }
 
 sslInitMutex: sync.Mutex;
@@ -216,6 +218,7 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.x509StoreAddCert = &extern.X509_STORE_add_cert;
         sslProcs.errPeekLastError = &extern.ERR_peek_last_error;
         sslProcs.errClearError = &extern.ERR_clear_error;
+        sslProcs.opensslVersion = &extern.OpenSSL_version;
         sslProcs.loaded = true;
         return true;
     }
@@ -418,6 +421,8 @@ func loadOpenSSL() bool {
         if ((pPkeyFree -> int) != 0) sslProcs.evpPkeyFree = pPkeyFree -> (extern func(*void) void);
         pStoreAdd := lookupCryptoSym(handle, cryptoHandle, "X509_STORE_add_cert");
         if ((pStoreAdd -> int) != 0) sslProcs.x509StoreAddCert = pStoreAdd -> (extern func(*void, *void) i32);
+        pOpenSSLVer := lookupCryptoSym(handle, cryptoHandle, "OpenSSL_version");
+        if ((pOpenSSLVer -> int) != 0) sslProcs.opensslVersion = pOpenSSLVer -> (extern func(i32) buffer<const i8>);
         pErrPeek := lookupCryptoSym(handle, cryptoHandle, "ERR_peek_last_error");
         if ((pErrPeek -> int) != 0) sslProcs.errPeekLastError = pErrPeek -> (extern func() cULong);
         pErrClear := lookupCryptoSym(handle, cryptoHandle, "ERR_clear_error");
