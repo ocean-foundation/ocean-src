@@ -843,6 +843,7 @@ func Timeout<T>(ns int, f Future<T>) Future<Result<T>> {
 struct fileOpJob {
     id int;
     fn func();
+    abortFn func();
 }
 
 struct fileOpState {
@@ -946,6 +947,26 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
         st.waker = Optional<Waker>.none;
         asyncMu.Unlock();
         if (w.hasValue()) w.unwrap().wake();
+    }, func() {
+        asyncMu.Lock();
+        canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
+        if (canceled) {
+            st.done = true;
+            st.taken = true;
+            delete(liveBlocking, st.id);
+            st.waker = Optional<Waker>.none;
+            unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
+            st.registeredTimeoutId = 0;
+            asyncMu.Unlock();
+            free(st);
+            return;
+        }
+        st.result = Poll<T>.ready(closedErr);
+        st.done = true;
+        w := st.waker;
+        st.waker = Optional<Waker>.none;
+        asyncMu.Unlock();
+        if (w.hasValue()) w.unwrap().wake();
     }});
     if (!op.busy) {
         op.busy = true;
@@ -959,14 +980,15 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
             if (!spawned) {
                 asyncMu.Lock();
                 workerOp.busy = false;
+                orphaned := []fileOpJob{};
                 for (i := 0; i < len(workerOp.queue); i++) {
-                    if (workerOp.queue[i].id == id) {
-                        workerOp.queue.remove(i);
-                        break;
+                    if (workerOp.queue[i].id != id) {
+                        orphaned.append(workerOp.queue[i]);
                     }
                 }
+                workerOp.queue = []fileOpJob{};
                 delete(liveBlocking, id);
-                shouldClose := len(workerOp.queue) == 0 && workerOp.closing && !workerOp.closed;
+                shouldClose := workerOp.closing && !workerOp.closed;
                 if (shouldClose) {
                     workerOp.closed = true;
                     delete(liveFileOps, workerOp.id);
@@ -974,6 +996,9 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
                 innerClose := workerOp.inner;
                 asyncMu.Unlock();
                 free(st);
+                for (i := 0; i < len(orphaned); i++) {
+                    orphaned[i].abortFn();
+                }
                 if (shouldClose) {
                     innerClose.Close();
                     free(workerOp);
