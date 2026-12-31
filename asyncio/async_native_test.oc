@@ -134,6 +134,49 @@ async func timeoutSleepZeroLoop(n int) int {
     return n;
 }
 
+async func busyUntilStopped(stop *bool) int {
+    iters := 0;
+    for (!(*stop)) {
+        Sleep(0).await();
+        iters++;
+    }
+    return iters;
+}
+
+async func timeoutSetsStop(stop *bool) int {
+    res := Timeout<int>(0, slowVal(400, 9)).await();
+    *stop = true;
+    return res.hasError() ? 1 : 0;
+}
+
+@test func TestJoinAllFairRotationWithBusyChild(t *testing.T) {
+    // 1. Flat JoinAll: busy child at index 0 must not starve Timeout(0, ...) at index 1.
+    stop1 := false;
+    flatFuts := []Future<int>{};
+    flatFuts.append(busyUntilStopped(&stop1));
+    flatFuts.append(timeoutSetsStop(&stop1));
+    flatRes := JoinAll<int>(flatFuts).await();
+    if (len(flatRes) != 2 || flatRes[1] != 1) {
+        t.Errorf("expected flat JoinAll timeout to fire and stop busy child, got len={} res1={}", len(flatRes), len(flatRes) > 1 ? flatRes[1] : -1);
+    }
+
+    // 2. Nested JoinAll with equal child counts (2x2): rotation must not lockstep-starve inner Timeout(0).
+    stop2 := false;
+    innerA := []Future<int>{};
+    innerA.append(busyUntilStopped(&stop2));
+    innerA.append(busyUntilStopped(&stop2));
+    innerB := []Future<int>{};
+    innerB.append(timeoutSetsStop(&stop2));
+    innerB.append(busyUntilStopped(&stop2));
+    outerFuts := []Future<[]int>{};
+    outerFuts.append(JoinAll<int>(innerA));
+    outerFuts.append(JoinAll<int>(innerB));
+    outerRes := JoinAll<[]int>(outerFuts).await();
+    if (len(outerRes) != 2 || len(outerRes[1]) != 2 || outerRes[1][0] != 1) {
+        t.Error("expected nested 2x2 JoinAll timeout to fire and stop all busy children");
+    }
+}
+
 @test func TestIoBudgetLimitAndPropagation(t *testing.T) {
     budget := runtime.IoBudget();
     if (budget != 128) {

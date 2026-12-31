@@ -17,17 +17,27 @@ struct joinAllFuture<T> {
     futures []Future<T>;
     results []Poll<T>;
     remaining int;
+    start int;
 }
 
 func (j *joinAllFuture<T>) poll(cx *Context) Poll<[]T> {
-    for (i := 0; i < len(j.futures); i++) {
-        if (j.results[i].isReady()) continue;
-        match (j.futures[i].poll(cx)) {
-            Poll<T>.ready(v) => {
-                j.results[i] = Poll<T>.ready(v);
-                j.remaining--;
+    n := len(j.futures);
+    if (n > 0) {
+        exhaustedAtEntry := ioBudgetExhausted(cx);
+        start := j.start % n;
+        for (i := 0; i < n; i++) {
+            idx := (start + i) % n;
+            if (j.results[idx].isReady()) continue;
+            match (j.futures[idx].poll(cx)) {
+                Poll<T>.ready(v) => {
+                    j.results[idx] = Poll<T>.ready(v);
+                    j.remaining--;
+                }
+                Poll<T>.pending => {}
             }
-            Poll<T>.pending => {}
+        }
+        if (!exhaustedAtEntry) {
+            j.start = (start + 1) % n;
         }
     }
     if (j.remaining == 0) {
@@ -51,5 +61,5 @@ func JoinAll<T>(futures []Future<T>) Future<[]T> {
     for (i := 0; i < n; i++) {
         results.append(Poll<T>.pending);
     }
-    return joinAllFuture<T>{futures, results, n};
+    return joinAllFuture<T>{futures, results, n, 0};
 }

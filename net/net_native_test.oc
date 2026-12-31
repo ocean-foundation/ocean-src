@@ -161,12 +161,19 @@ async func readOneByteLoop(s TcpStream, n int) Result<int> {
     server := sRes.unwrap();
     defer server.Close();
 
-    // Send 150 bytes so all 150 1-byte reads are immediately buffered in the kernel.
+    // Send 151 bytes in a single write and await 1 byte on the server so the
+    // loopback TCP segment is guaranteed to be buffered in the kernel before
+    // measuring the 150-byte read budget (avoids macOS loopback delivery races).
     payload := []i8{};
-    for (i := 0; i < 150; i++) payload.append(65);
+    for (i := 0; i < 151; i++) payload.append(65);
     wRes := client.Write(payload).await();
-    if (wRes.hasError() || wRes.unwrap() != 150) {
+    if (wRes.hasError() || wRes.unwrap() != 151) {
         t.Error("Write failed");
+        return;
+    }
+    firstRes := server.Read(1).await();
+    if (firstRes.hasError() || len(firstRes.unwrap()) != 1) {
+        t.Error("initial Read(1) failed");
         return;
     }
 
@@ -190,19 +197,11 @@ async func readOneByteLoop(s TcpStream, n int) Result<int> {
     if (cx.IoCalls() != budget) t.Errorf("expected IoCalls == {}, got {}", budget, cx.IoCalls());
     if (wakes != 1) t.Errorf("expected 1 wake from Read budget yield, got {}", wakes);
 
-    // Resetting budget completes the remaining reads cleanly.
-    got := 0;
-    done := false;
-    for (tries := 0; tries < 10 && !done; tries++) {
-        cx.ioCalls = 0;
-        match (rf.poll(&cx)) {
-            Poll<Result<int>>.ready(res) => {
-                if (res.hasError()) { t.Error("readOneByteLoop error: " + res.error()); return; }
-                got = res.unwrap();
-                done = true;
-            }
-            Poll<Result<int>>.pending => {}
-        }
+    // Complete the remaining 22 reads via BlockOn so any delayed delivery still succeeds cleanly.
+    remRes := rf.await();
+    if (remRes.hasError()) {
+        t.Error("readOneByteLoop error: " + remRes.error());
+        return;
     }
-    if (got != 150) t.Errorf("expected 150 bytes read, got {}", got);
+    if (remRes.unwrap() != 150) t.Errorf("expected 150 bytes read, got {}", remRes.unwrap());
 }
