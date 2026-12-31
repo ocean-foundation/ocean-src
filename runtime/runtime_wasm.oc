@@ -11,9 +11,11 @@ struct joinState<T> {
 // JoinHandle<T> awaits the completion of a task created by Spawn.
 struct JoinHandle<T> {
     @private state *joinState<T>;
+    @private completed bool;
 }
 
 func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
+    if (h.completed) panic "runtime: JoinHandle polled after completion";
     st := h.state;
     if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
     if (st.done) {
@@ -25,6 +27,9 @@ func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
+        free(st);
+        h.state = zero(*joinState<T>);
+        h.completed = true;
         cx.ioCalls++;
         return res;
     }
@@ -37,7 +42,12 @@ struct taskBox<T> {
     state *joinState<T>;
 }
 
+struct detachedBox<T> {
+    fut Future<T>;
+}
+
 struct taskNode {
+    id int;
     data *void;
     pollFn func(*void, *Context) bool;
     scheduled bool;
@@ -45,6 +55,8 @@ struct taskNode {
     done bool;
 }
 
+nextWasmTaskId: int = 1;
+liveWasmTasks: map[int]*taskNode = map[int]*taskNode{};
 wasmQueue: []*taskNode = []*taskNode{};
 wasmHead: int = 0;
 
@@ -66,7 +78,9 @@ func enqueueWasmTask(node *taskNode) {
 }
 
 func wakeWasmTask(raw *void) {
-    enqueueWasmTask(raw -> (*taskNode));
+    node, ok := liveWasmTasks[raw -> int];
+    if (!ok) return;
+    enqueueWasmTask(node);
 }
 
 func pollWasmTask<T>(raw *void, cx *Context) bool {
@@ -78,9 +92,23 @@ func pollWasmTask<T>(raw *void, cx *Context) bool {
             st.done = true;
             w := st.waker;
             st.waker = Optional<Waker>.none;
+            free(box);
             if (w.hasValue()) {
                 w.unwrap().wake();
             }
+            return true;
+        }
+        Poll<T>.pending => {
+            return false;
+        }
+    }
+}
+
+func pollWasmDetachedTask<T>(raw *void, cx *Context) bool {
+    box := raw -> (*detachedBox<T>);
+    match (box.fut.poll(cx)) {
+        Poll<T>.ready(_) => {
+            free(box);
             return true;
         }
         Poll<T>.pending => {
@@ -113,12 +141,14 @@ func drainOneWasmTask() bool {
     if (node.done || node.running) return true;
     node.scheduled = false;
     node.running = true;
-    cx := Context{waker: Waker{node -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
+    cx := Context{waker: Waker{node.id -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
     ready := node.pollFn(node.data, &cx);
     node.running = false;
     if (ready) {
         node.done = true;
         node.scheduled = false;
+        delete(liveWasmTasks, node.id);
+        free(node);
     } else if (node.scheduled) {
         wasmQueue.append(node);
     }
@@ -133,16 +163,27 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     box.fut = f;
     box.state = st;
     node := new(taskNode);
+    node.id = nextWasmTaskId;
+    nextWasmTaskId++;
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmTask<T>(raw, cx); };
+    liveWasmTasks[node.id] = node;
     enqueueWasmTask(node);
-    return JoinHandle<T>{st};
+    return JoinHandle<T>{st, false};
 }
 
 // SpawnDetached schedules a future on the single-threaded Wasm cooperative queue
-// without returning a JoinHandle.
+// without allocating a JoinHandle.
 func SpawnDetached<T>(f Future<T>) {
-    _ = Spawn<T>(f);
+    box := new(detachedBox<T>);
+    box.fut = f;
+    node := new(taskNode);
+    node.id = nextWasmTaskId;
+    nextWasmTaskId++;
+    node.data = box -> (*void);
+    node.pollFn = func(raw *void, cx *Context) bool { return pollWasmDetachedTask<T>(raw, cx); };
+    liveWasmTasks[node.id] = node;
+    enqueueWasmTask(node);
 }
 
 struct wasmBlockFlag {
@@ -150,22 +191,32 @@ struct wasmBlockFlag {
     done bool;
 }
 
+nextWasmBlockId: int = 1;
+liveWasmBlocks: map[int]*wasmBlockFlag = map[int]*wasmBlockFlag{};
+
 func wakeWasmBlock(raw *void) {
-    flag := raw -> (*wasmBlockFlag);
-    if (flag.done) return;
+    flag, ok := liveWasmBlocks[raw -> int];
+    if (!ok || flag.done) return;
     flag.woken = true;
 }
 
 // BlockOn drives a future to completion cooperatively on Wasm.
 func BlockOn<T>(f Future<T>) T {
     flag := new(wasmBlockFlag);
-    cx := Context{waker: Waker{flag -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
+    bid := nextWasmBlockId;
+    nextWasmBlockId++;
+    liveWasmBlocks[bid] = flag;
+    defer func() {
+        flag.done = true;
+        delete(liveWasmBlocks, bid);
+        free(flag);
+    }();
+    cx := Context{waker: Waker{bid -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
     for (;;) {
         cx.ioCalls = 0;
         flag.woken = false;
         match (f.poll(&cx)) {
             Poll<T>.ready(v) => {
-                flag.done = true;
                 return v;
             }
             Poll<T>.pending => {}

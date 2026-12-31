@@ -17,9 +17,11 @@ struct joinState<T> {
 // JoinHandle<T> awaits the completion of a task created by Spawn.
 struct JoinHandle<T> {
     @private state *joinState<T>;
+    @private completed bool;
 }
 
 func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
+    if (h.completed) panic "runtime: JoinHandle polled after completion";
     st := h.state;
     if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
     taskMu.Lock();
@@ -39,6 +41,7 @@ func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
         taskMu.Unlock();
         free(st);
         h.state = zero(*joinState<T>);
+        h.completed = true;
         cx.ioCalls++;
         return res;
     }
@@ -77,6 +80,12 @@ struct blockState {
     done bool;
     wg sync.WaitGroup;
 }
+
+// Tagged Waker ID namespaces ensure task IDs, BlockOn IDs, and asyncio timeout
+// IDs never collide with one another or with raw pointer addresses in reactor
+// waker lists or timeout waker maps.
+taskWakerTag: const int = 1 << 60;
+blockWakerTag: const int = 2 << 60;
 
 execMu: sync.Mutex;
 taskMu: sync.Mutex;
@@ -502,7 +511,7 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     node.pollFn = func(raw *void, cx *Context) bool { return pollTask<T>(raw, cx); };
     node.scheduled = true;
     taskMu.Lock();
-    id := nextTaskId;
+    id := taskWakerTag | nextTaskId;
     nextTaskId++;
     node.id = id;
     liveTasks[id] = node;
@@ -511,7 +520,7 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     activeTasks++;
     execMu.Unlock();
     pushTask(node);
-    return JoinHandle<T>{st};
+    return JoinHandle<T>{st, false};
 }
 
 // SpawnDetached schedules a future on the multi-threaded worker pool without
@@ -524,7 +533,7 @@ func SpawnDetached<T>(f Future<T>) {
     node.pollFn = func(raw *void, cx *Context) bool { return pollDetachedTask<T>(raw, cx); };
     node.scheduled = true;
     taskMu.Lock();
-    id := nextTaskId;
+    id := taskWakerTag | nextTaskId;
     nextTaskId++;
     node.id = id;
     liveTasks[id] = node;
@@ -557,11 +566,22 @@ func wakeBlock(raw *void) {
 func BlockOn<T>(f Future<T>) T {
     st := new(blockState);
     blockMu.Lock();
-    bid := nextBlockId;
+    bid := blockWakerTag | nextBlockId;
     nextBlockId++;
     st.id = bid;
     liveBlocks[bid] = st;
     blockMu.Unlock();
+    defer func() {
+        removeBlockWaiter(bid);
+        blockMu.Lock();
+        delete(liveBlocks, bid);
+        st.done = true;
+        st.wg.Destroy();
+        blockMu.Unlock();
+        free(st);
+        handoffIoDriverIfFree();
+        reapExitedWorkers();
+    }();
     cx := Context{waker: Waker{bid -> (*void), Optional<func(*void)>.value(wakeBlock)}};
     for (;;) {
         cx.ioCalls = 0;
@@ -571,15 +591,6 @@ func BlockOn<T>(f Future<T>) T {
 
         match (f.poll(&cx)) {
             Poll<T>.ready(v) => {
-                removeBlockWaiter(bid);
-                blockMu.Lock();
-                delete(liveBlocks, bid);
-                st.done = true;
-                st.wg.Destroy();
-                blockMu.Unlock();
-                free(st);
-                handoffIoDriverIfFree();
-                reapExitedWorkers();
                 return v;
             }
             Poll<T>.pending => {}
