@@ -3,6 +3,7 @@ package asyncio;
 
 import "os";
 import "os/exec";
+import "runtime";
 import "testing";
 import "time";
 
@@ -106,4 +107,104 @@ async func slowVal(ms int, v int) int {
         if (res.hasError()) { t.Error("Wait failed: " + res.error()); return; }
         if (res.unwrap() != 0) t.Errorf("expected exit code 0, got {}", res.unwrap());
     }
+}
+
+func testBudgetWake(raw *void) {
+    p := raw -> (*int);
+    *p = *p + 1;
+}
+
+async func sleepZeroLoop(n int) int {
+    for (i := 0; i < n; i++) {
+        Sleep(0).await();
+    }
+    return n;
+}
+
+async func sleepZeroInt() int {
+    Sleep(0).await();
+    return 1;
+}
+
+async func timeoutSleepZeroLoop(n int) int {
+    for (i := 0; i < n; i++) {
+        res := Timeout<int>(time.Second, sleepZeroInt()).await();
+        if (res.hasError()) return -1;
+    }
+    return n;
+}
+
+@test func TestIoBudgetLimitAndPropagation(t *testing.T) {
+    budget := runtime.IoBudget();
+    if (budget != 128) {
+        t.Errorf("expected runtime.IoBudget() == 128, got {}", budget);
+    }
+
+    // 1. Sleep(0) loop yields after exactly `budget` immediately-ready completions.
+    wakes := 0;
+    f := sleepZeroLoop(200);
+    cx := Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    p1 := f.poll(&cx);
+    if (!p1.isPending()) t.Error("expected sleepZeroLoop(200) to yield after reaching budget");
+    if (cx.IoCalls() != budget) t.Errorf("expected IoCalls == {}, got {}", budget, cx.IoCalls());
+    if (wakes != 1) t.Errorf("expected 1 wake on budget yield, got {}", wakes);
+
+    cx.ioCalls = 0;
+    p2 := f.poll(&cx);
+    match (p2) {
+        Poll<int>.ready(v) => {
+            if (v != 200) t.Errorf("expected 200, got {}", v);
+        }
+        Poll<int>.pending => {
+            t.Error("expected remaining 72 Sleep(0) calls to complete in second poll");
+        }
+    }
+    if (cx.IoCalls() != 200 - budget) {
+        t.Errorf("expected IoCalls == {}, got {}", 200 - budget, cx.IoCalls());
+    }
+
+    // 2. Timeout propagates cx.ioCalls into and out of its child Context.
+    wakes = 0;
+    tf := timeoutSleepZeroLoop(200);
+    cx = Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    tp1 := tf.poll(&cx);
+    if (!tp1.isPending()) t.Error("expected timeoutSleepZeroLoop(200) to yield after reaching budget");
+    if (cx.IoCalls() != budget) t.Errorf("expected Timeout to propagate IoCalls == {}, got {}", budget, cx.IoCalls());
+    if (wakes != 1) t.Errorf("expected 1 wake from Timeout budget yield, got {}", wakes);
+
+    cx.ioCalls = 0;
+    tp2 := tf.poll(&cx);
+    match (tp2) {
+        Poll<int>.ready(v) => {
+            if (v != 200) t.Errorf("expected 200 from timeoutSleepZeroLoop, got {}", v);
+        }
+        Poll<int>.pending => {
+            t.Error("expected timeoutSleepZeroLoop to complete on second poll");
+        }
+    }
+
+    // 3. blockingFuture respects budget when already completed.
+    bst := new(blockingState<int>);
+    bst.done = true;
+    bst.result = Poll<int>.ready(77);
+    bf := blockingFuture<int>{bst};
+    wakes = 0;
+    cx = Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)},
+        ioCalls: budget,
+    };
+    bp1 := bf.poll(&cx);
+    if (!bp1.isPending()) t.Error("expected blockingFuture to yield when budget is exhausted");
+    if (wakes != 1) t.Errorf("expected 1 wake from blockingFuture budget yield, got {}", wakes);
+    cx.ioCalls = 0;
+    bp2 := bf.poll(&cx);
+    match (bp2) {
+        Poll<int>.ready(v) => { if (v != 77) t.Errorf("expected 77, got {}", v); }
+        Poll<int>.pending => { t.Error("expected blockingFuture ready after budget reset"); }
+    }
+    if (cx.IoCalls() != 1) t.Errorf("expected IoCalls == 1 after blockingFuture ready, got {}", cx.IoCalls());
+
+    // 4. End-to-end through runtime.BlockOn completes >128 calls cleanly.
+    got := sleepZeroLoop(200).await();
+    if (got != 200) t.Errorf("expected 200 from BlockOn sleepZeroLoop, got {}", got);
 }

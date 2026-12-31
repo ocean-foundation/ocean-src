@@ -74,6 +74,11 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
             asyncMu.Unlock();
             panic "asyncio: SpawnBlocking future polled after completion";
         }
+        if (ioBudgetExhausted(cx)) {
+            asyncMu.Unlock();
+            cx.Waker().wake();
+            return Poll<T>.pending;
+        }
         st.taken = true;
         unregisterTimeoutCleanupLocked(st.registeredTimeout, st -> int);
         st.registeredTimeout = (0 -> (*timeoutWakerState));
@@ -81,6 +86,7 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
         st.result = Poll<T>.pending;
         asyncMu.Unlock();
         reapExitedThreads();
+        cx.ioCalls++;
         return res;
     }
     wk := cx.Waker();
@@ -306,7 +312,12 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     asyncMu.Lock();
     if (st.done) {
         asyncMu.Unlock();
+        if (ioBudgetExhausted(cx)) {
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<void>.ready;
     }
     if (isSleepCanceledLocked(st)) {
@@ -333,7 +344,12 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     isDone := st.done;
     asyncMu.Unlock();
     if (isDone) {
+        if (ioBudgetExhausted(cx)) {
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<void>.ready;
     }
     return Poll<void>.pending;
@@ -395,9 +411,12 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         asyncMu.Unlock();
     }();
 
-    childCx := Context{Waker{t.childWaker -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)}};
+    childCx := Context{waker: Waker{t.childWaker -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)}, ioCalls: cx.ioCalls};
+    defer func() { cx.ioCalls = childCx.ioCalls; }();
 
-    match (t.fut.poll(&childCx)) {
+    res := t.fut.poll(&childCx);
+    cx.ioCalls = childCx.ioCalls;
+    match (res) {
         Poll<T>.ready(v) => {
             cancelSleepTimer(t.timer);
             asyncMu.Lock();

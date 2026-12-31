@@ -2,6 +2,11 @@ package asyncio;
 
 import "runtime";
 
+func ioBudgetExhausted(cx *Context) bool {
+    limit := runtime.IoBudget();
+    return limit > 0 && cx.ioCalls >= limit;
+}
+
 // Yield returns a future that yields control to the runtime once and then
 // completes.
 func Yield() Future<void> {

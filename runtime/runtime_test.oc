@@ -138,3 +138,58 @@ func (f *ioWaitFuture) poll(cx *Context) Poll<int> {
     st.mu.Unlock();
     if (parks < 1) t.Errorf("expected at least 1 Park call, got {}", parks);
 }
+
+func budgetTestWake(raw *void) {
+    p := raw -> (*int);
+    *p = *p + 1;
+}
+
+async func readyInt(v int) int {
+    return v;
+}
+
+async func awaitManyHandles(n int) int {
+    sum := 0;
+    for (i := 0; i < n; i++) {
+        h := Spawn<int>(readyInt(1));
+        sum += h.await();
+    }
+    return sum;
+}
+
+@test func TestIoBudgetAndJoinHandle(t *testing.T) {
+    if (IoBudget() != 128) {
+        t.Errorf("expected default IoBudget 128, got {}", IoBudget());
+    }
+
+    // Create an already-completed JoinHandle and verify budget enforcement.
+    st := new(joinState<int>);
+    st.done = true;
+    st.result = Poll<int>.ready(42);
+    h := JoinHandle<int>{st};
+
+    wakes := 0;
+    cx := Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(budgetTestWake)},
+        ioCalls: IoBudget(),
+    };
+    p1 := h.poll(&cx);
+    if (!p1.isPending()) t.Error("expected JoinHandle.poll to yield when ioCalls >= IoBudget()");
+    if (wakes != 1) t.Errorf("expected 1 wake on budget exhaustion, got {}", wakes);
+
+    cx.ioCalls = 0;
+    p2 := h.poll(&cx);
+    match (p2) {
+        Poll<int>.ready(v) => {
+            if (v != 42) t.Errorf("expected 42, got {}", v);
+        }
+        Poll<int>.pending => {
+            t.Error("expected JoinHandle.poll to return ready after budget reset");
+        }
+    }
+    if (cx.IoCalls() != 1) t.Errorf("expected IoCalls == 1 after ready poll, got {}", cx.IoCalls());
+
+    // >128 JoinHandle awaits under BlockOn must complete cleanly (BlockOn resets ioCalls).
+    total := BlockOn<int>(awaitManyHandles(150));
+    if (total != 150) t.Errorf("expected 150, got {}", total);
+}

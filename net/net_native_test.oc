@@ -119,3 +119,85 @@ async func echoServerMulti(listener TcpListener, count int) Result<int> {
         t.Error("expected server to handle 3 clients");
     }
 }
+
+func netBudgetWake(raw *void) {
+    p := raw -> (*int);
+    *p = *p + 1;
+}
+
+async func readOneByteLoop(s TcpStream, n int) Result<int> {
+    total := 0;
+    for (i := 0; i < n; i++) {
+        r := s.Read(1).await();
+        if (r.hasError()) return Result<int>.error(r.error());
+        b := r.unwrap();
+        if (len(b) == 0) break;
+        total += len(b);
+    }
+    return Result<int>.value(total);
+}
+
+@test func TestTcpIoBudget(t *testing.T) {
+    budget := runtime.IoBudget();
+    lRes := Listen("127.0.0.1:0");
+    if (lRes.hasError()) { t.Error("Listen failed: " + lRes.error()); return; }
+    listener := lRes.unwrap();
+    addr := listener.Addr();
+    defer listener.Close();
+
+    accHandle := runtime.Spawn<Result<TcpStream>>(listener.Accept());
+    cRes := Dial(addr).await();
+    if (cRes.hasError()) { _ = accHandle.await(); t.Error("Dial failed: " + cRes.error()); return; }
+    client := cRes.unwrap();
+    defer client.Close();
+
+    sRes := accHandle.await();
+    if (sRes.hasError()) { t.Error("Accept failed: " + sRes.error()); return; }
+    server := sRes.unwrap();
+    defer server.Close();
+
+    // Send 150 bytes so all 150 1-byte reads are immediately buffered in the kernel.
+    payload := []i8{};
+    for (i := 0; i < 150; i++) payload.append(65);
+    wRes := client.Write(payload).await();
+    if (wRes.hasError() || wRes.unwrap() != 150) {
+        t.Error("Write failed");
+        return;
+    }
+
+    // Verify Write yields immediately if cx.ioCalls is already at the budget.
+    wakes := 0;
+    cx := Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(netBudgetWake)},
+        ioCalls: budget,
+    };
+    wf := client.Write([]i8{66});
+    wp := wf.poll(&cx);
+    if (!wp.isPending()) t.Error("expected Write to yield when ioCalls >= IoBudget()");
+    if (wakes != 1) t.Errorf("expected 1 wake from Write budget yield, got {}", wakes);
+
+    // Poll 150 immediately-ready 1-byte reads: should yield after `budget` (128) calls.
+    wakes = 0;
+    rf := readOneByteLoop(server, 150);
+    cx = Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(netBudgetWake)}};
+    rp1 := rf.poll(&cx);
+    if (!rp1.isPending()) t.Error("expected readOneByteLoop(150) to yield after reaching budget");
+    if (cx.IoCalls() != budget) t.Errorf("expected IoCalls == {}, got {}", budget, cx.IoCalls());
+    if (wakes != 1) t.Errorf("expected 1 wake from Read budget yield, got {}", wakes);
+
+    // Resetting budget completes the remaining reads cleanly.
+    got := 0;
+    done := false;
+    for (tries := 0; tries < 10 && !done; tries++) {
+        cx.ioCalls = 0;
+        match (rf.poll(&cx)) {
+            Poll<Result<int>>.ready(res) => {
+                if (res.hasError()) { t.Error("readOneByteLoop error: " + res.error()); return; }
+                got = res.unwrap();
+                done = true;
+            }
+            Poll<Result<int>>.pending => {}
+        }
+    }
+    if (got != 150) t.Errorf("expected 150 bytes read, got {}", got);
+}

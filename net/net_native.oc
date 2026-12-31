@@ -2,7 +2,13 @@
 package net;
 
 import "io";
+import "runtime";
 import "sync";
+
+func ioBudgetExhausted(cx *Context) bool {
+    limit := runtime.IoBudget();
+    return limit > 0 && cx.ioCalls >= limit;
+}
 
 @target(linux, macos) {
     struct posixPollFd { fd i32; events i16; revents i16; }
@@ -409,6 +415,10 @@ struct acceptFuture {
 }
 
 func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<TcpStream>>.pending;
+    }
     if ((f.handle -> int) == 0) {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
     }
@@ -442,6 +452,7 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             _ = extern.setsockopt(clientFd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
         }
         ch := newSockHandle(clientFd);
+        cx.ioCalls++;
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
     }
     err := lastSockErr();
@@ -469,6 +480,10 @@ struct dialFuture {
 }
 
 func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<TcpStream>>.pending;
+    }
     if (!f.started) {
         f.started = true;
         @target(windows) {
@@ -509,6 +524,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         }
         if (rc == 0) {
             ch := newSockHandle(fd);
+            cx.ioCalls++;
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
         }
         err := lastSockErr();
@@ -547,6 +563,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     reactorDeregister(f.fd);
     ch := newSockHandle(f.fd);
     f.fd = -1;
+    cx.ioCalls++;
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
 }
 
@@ -561,6 +578,10 @@ struct readFuture {
 }
 
 func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<[]i8>>.pending;
+    }
     if ((f.handle -> int) == 0) {
         return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
     }
@@ -584,6 +605,7 @@ func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
         unlockHandle(f.handle);
         out := []i8{};
         for (i := 0; i < n; i++) out.append(buf[i]);
+        cx.ioCalls++;
         return Poll<Result<[]i8>>.ready(Result<[]i8>.value(out));
     }
     err := lastSockErr();
@@ -612,6 +634,10 @@ struct writeFuture {
 }
 
 func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<int>>.pending;
+    }
     if ((f.handle -> int) == 0) {
         return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
     }
@@ -622,6 +648,7 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
     }
     fd := f.handle.fd;
 
+    wroteAny := false;
     for (f.offset < len(f.data)) {
         rem := len(f.data) - f.offset;
         slice := f.data[f.offset:];
@@ -634,6 +661,13 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
         }
         if (n > 0) {
             f.offset += n;
+            wroteAny = true;
+            cx.ioCalls++;
+            if (f.offset < len(f.data) && ioBudgetExhausted(cx)) {
+                unlockHandle(f.handle);
+                cx.Waker().wake();
+                return Poll<Result<int>>.pending;
+            }
             continue;
         }
         if (n == 0) {
@@ -653,6 +687,7 @@ func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
         return Poll<Result<int>>.ready(Result<int>.error("net: write failed"));
     }
     unlockHandle(f.handle);
+    if (!wroteAny) cx.ioCalls++;
     return Poll<Result<int>>.ready(Result<int>.value(f.offset));
 }
 
