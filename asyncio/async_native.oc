@@ -630,14 +630,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
 // Sleep returns a Future that completes after at least ns nanoseconds.
 func Sleep(ns int) Future<void> {
     if (ns <= 0) return sleepFuture{0, 0, true};
-    st := newSleepState(ns);
-    asyncMu.Lock();
-    id := nextAsyncId;
-    nextAsyncId++;
-    st.id = id;
-    liveSleeps[id] = st;
-    asyncMu.Unlock();
-    return sleepFuture{id, ns, false};
+    return sleepFuture{0, ns, false};
 }
 
 struct timeoutFuture<T> {
