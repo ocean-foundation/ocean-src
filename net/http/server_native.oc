@@ -764,6 +764,11 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
             return Result<bool>.error(lRes.error());
         }
         st.mu.Lock();
+        if (st.serving) {
+            st.mu.Unlock();
+            if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+            return Result<bool>.error("http: Server already serving");
+        }
         if (st.closing || st.shuttingDown || !st.hasListener) {
             st.mu.Unlock();
             if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();

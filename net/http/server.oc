@@ -154,7 +154,8 @@ async func bodyWriterErrAsync(msg string) Result<int> {
 
 // WriteEvent sends a Server-Sent Event (SSE) frame asynchronously.
 // If event is non-empty, an "event: <event>\n" line is included.
-// Event names containing CR or LF are rejected to prevent SSE field injection.
+// Event names containing CR or LF are rejected to prevent SSE field injection,
+// and CR, LF, and CRLF line breaks in data are all split into separate data: lines.
 func (w *BodyWriter) WriteEvent(event string, data string) Future<Result<int>> {
     if (index(event, "\r") >= 0 || index(event, "\n") >= 0) {
         return bodyWriterErrAsync("http: invalid SSE event name");
@@ -162,13 +163,17 @@ func (w *BodyWriter) WriteEvent(event string, data string) Future<Result<int>> {
     payload := "";
     if (event != "") payload += "event: " + event + "\n";
     pos := 0;
-    for (pos <= len(data)) {
-        nl := indexFrom(data, "\n", pos);
-        line := nl >= 0 ? data[pos:nl] : data[pos:];
-        if (len(line) > 0 && line[len(line) - 1] == '\r') line = line[:len(line) - 1];
-        payload += "data: " + line + "\n";
-        if (nl < 0) break;
-        pos = nl + 1;
+    n := len(data);
+    for (pos <= n) {
+        end := pos;
+        for (end < n && data[end] != '\n' && data[end] != '\r') end++;
+        payload += "data: " + data[pos:end] + "\n";
+        if (end >= n) break;
+        if (data[end] == '\r' && end + 1 < n && data[end + 1] == '\n') {
+            pos = end + 2;
+        } else {
+            pos = end + 1;
+        }
     }
     payload += "\n";
     return bodyWriterWriteBytesAsync(w, payload -> []i8);
@@ -595,9 +600,13 @@ func (rt *Router) Any(path string, fn func(*Request) Future<Response>) *Router {
 }
 
 // Use attaches a Middleware to this Router (executed in registration order).
+// Copy-on-write replacement ensures concurrent readers never race with mutations.
 func (rt *Router) Use(mw Middleware) *Router {
     rt.lock.wlock(); defer rt.lock.wunlock();
-    rt.middlewares.append(mw);
+    next := []Middleware{};
+    for (i := 0; i < len(rt.middlewares); i++) next.append(rt.middlewares[i]);
+    next.append(mw);
+    rt.middlewares = next;
     return rt;
 }
 
@@ -1044,9 +1053,9 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
     hasCL := false;
     hasCT := false;
     hasConn := false;
-    hasTE := false;
     for (k, vals := range res.Header.values) {
         if (!token(k)) continue;
+        if (k == "transfer-encoding") continue;
         if (k == "content-length") {
             if (chunked || noBody) continue;
             hasCL = true;
@@ -1055,10 +1064,6 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
         if (k == "connection") {
             if (!keepAlive) continue;
             hasConn = true;
-        }
-        if (k == "transfer-encoding") {
-            if (!chunked) continue;
-            hasTE = true;
         }
         for (_, v := range vals) {
             if (!safeValue(v)) continue;
@@ -1072,7 +1077,7 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
         appendStr(&out, "content-type: text/plain; charset=utf-8\r\n");
     }
     if (chunked && !noBody) {
-        if (!hasTE) appendStr(&out, "transfer-encoding: chunked\r\n");
+        appendStr(&out, "transfer-encoding: chunked\r\n");
     } else if (!noBody && !hasCL) {
         appendStr(&out, "content-length: ");
         appendInt(&out, len(res.Body));
