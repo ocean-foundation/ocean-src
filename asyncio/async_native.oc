@@ -385,28 +385,32 @@ func spawnSleepTimerThread(st *sleepState, myGen int, dur int) {
 struct sleepFuture {
     id int;
     durationNs int;
+    completed bool;
 }
 
 func (f *sleepFuture) poll(cx *Context) Poll<void> {
-    if (f.id == 0) {
+    if (f.completed || f.durationNs <= 0) {
         if (ioBudgetExhausted(cx)) {
             cx.Waker().wake();
             return Poll<void>.pending;
         }
+        f.completed = true;
+        f.id = 0;
         cx.ioCalls++;
         return Poll<void>.ready;
     }
     asyncMu.Lock();
     st, ok := liveSleeps[f.id];
     if (!ok) {
-        asyncMu.Unlock();
-        if (ioBudgetExhausted(cx)) {
-            cx.Waker().wake();
-            return Poll<void>.pending;
-        }
-        f.id = 0;
-        cx.ioCalls++;
-        return Poll<void>.ready;
+        // Previous sleepState was canceled and reclaimed by an enclosing Timeout;
+        // allocate a fresh state so re-polling restarts cleanly for f.durationNs.
+        st = new(sleepState);
+        st.durationNs = f.durationNs;
+        id := nextAsyncId;
+        nextAsyncId++;
+        st.id = id;
+        liveSleeps[id] = st;
+        f.id = id;
     }
     if (st.done) {
         if (ioBudgetExhausted(cx)) {
@@ -421,18 +425,10 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
         asyncMu.Unlock();
         if (shouldFree) free(st);
         f.id = 0;
+        f.completed = true;
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<void>.ready;
-    }
-    if (isSleepCanceledLocked(st)) {
-        // Restart cleanly with a new generation if re-polled after cancellation.
-        st.canceled = false;
-        st.started = false;
-        st.timeoutWakerId = 0;
-        unregisterTimeoutCleanupLocked(st.registeredTimeoutId, st.id);
-        st.registeredTimeoutId = 0;
-        st.gen++;
     }
     wk := cx.Waker();
     st.waker = Optional<Waker>.value(wk);
@@ -469,13 +465,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     st2, stillLive := liveSleeps[f.id];
     if (!stillLive) {
         asyncMu.Unlock();
-        if (ioBudgetExhausted(cx)) {
-            cx.Waker().wake();
-            return Poll<void>.pending;
-        }
-        f.id = 0;
-        cx.ioCalls++;
-        return Poll<void>.ready;
+        return Poll<void>.pending;
     }
     if (st2.done) {
         if (ioBudgetExhausted(cx)) {
@@ -490,6 +480,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
         asyncMu.Unlock();
         if (shouldFree) free(st2);
         f.id = 0;
+        f.completed = true;
         reapExitedThreads();
         cx.ioCalls++;
         return Poll<void>.ready;
@@ -500,7 +491,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
 
 // Sleep returns a Future that completes after at least ns nanoseconds.
 func Sleep(ns int) Future<void> {
-    if (ns <= 0) return sleepFuture{0, 0};
+    if (ns <= 0) return sleepFuture{0, 0, true};
     st := new(sleepState);
     st.durationNs = ns;
     asyncMu.Lock();
@@ -509,7 +500,7 @@ func Sleep(ns int) Future<void> {
     st.id = id;
     liveSleeps[id] = st;
     asyncMu.Unlock();
-    return sleepFuture{id, ns};
+    return sleepFuture{id, ns, false};
 }
 
 struct timeoutFuture<T> {
