@@ -230,7 +230,7 @@ async func timeoutSetsStop(stop *bool) int {
     bst := new(blockingState<int>);
     bst.done = true;
     bst.result = Poll<int>.ready(77);
-    bf := blockingFuture<int>{bst};
+    bf := newBlockingFuture<int>(bst);
     wakes = 0;
     cx = Context{
         waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)},
