@@ -759,10 +759,10 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
 
 // ---- Server Lifecycle: Listen, Serve, Close, Shutdown ----
 
-func serverListen(s *Server) Result<string> {
+func serverListenWithDefault(s *Server, defaultAddr string) Result<string> {
     st := ensureServerState(s);
     st.mu.Lock();
-    if (st.closing) {
+    if (st.closing || st.shuttingDown) {
         st.mu.Unlock();
         return Result<string>.error(ErrServerClosed);
     }
@@ -773,14 +773,14 @@ func serverListen(s *Server) Result<string> {
     }
     st.mu.Unlock();
 
-    addr := s.Addr != "" ? s.Addr : ":80";
+    addr := s.Addr != "" ? s.Addr : defaultAddr;
     lRes := net.Listen(addr);
     if (lRes.hasError()) return Result<string>.error(lRes.error());
     listener := lRes.unwrap();
     bound := listener.Addr();
 
     st.mu.Lock();
-    if (st.closing) {
+    if (st.closing || st.shuttingDown) {
         st.mu.Unlock();
         listener.Close();
         return Result<string>.error(ErrServerClosed);
@@ -796,6 +796,10 @@ func serverListen(s *Server) Result<string> {
     st.boundAddr = bound;
     st.mu.Unlock();
     return Result<string>.value(bound);
+}
+
+func serverListen(s *Server) Result<string> {
+    return serverListenWithDefault(s, ":80");
 }
 
 async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
@@ -821,8 +825,7 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
     }
     if (!st.hasListener) {
         st.mu.Unlock();
-        if (useTLS && s.Addr == "") s.Addr = ":443";
-        lRes := serverListen(s);
+        lRes := serverListenWithDefault(s, useTLS ? ":443" : ":80");
         if (lRes.hasError()) {
             if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
             return Result<bool>.error(lRes.error());

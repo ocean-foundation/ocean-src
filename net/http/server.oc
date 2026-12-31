@@ -996,7 +996,6 @@ func (s *Server) ServeTLS(certFile string, keyFile string) Future<Result<bool>> 
 }
 
 async func serverListenAndServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
-    if (useTLS && s.Addr == "") s.Addr = ":443";
     return serverServe(s, useTLS, certFile, keyFile).await();
 }
 

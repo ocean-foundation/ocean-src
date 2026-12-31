@@ -7,6 +7,9 @@ import "os";
 
 func isSafeRelativeSubpath(p string) bool {
     if (len(p) == 0 || p[0] != '/' || index(p, "\0") >= 0 || index(p, "\\") >= 0) return false;
+    @target(windows) {
+        if (index(p, ":") >= 0) return false;
+    }
     pos := 0;
     for (pos <= len(p)) {
         slash := index(p[pos:], "/");
