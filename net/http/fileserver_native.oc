@@ -427,6 +427,11 @@ func serveFileSync(r *Request, filePath string) Response {
         cPath := native.CString(filePath);
         // Open non-blocking so non-regular files (such as FIFOs) never block a worker thread.
         fd := native.openat(fsAtFdCwd, cPath.data, fsOCloexec | fsONonBlock);
+        if (fd < 0 && native.Errno() == fsEacces) {
+            // Search-only (execute-only) directory: retry with O_DIRECTORY | O_PATH/O_SEARCH
+            // so fstat can trigger directory redirect or index.html lookup while still rejecting FIFOs.
+            fd = native.openat(fsAtFdCwd, cPath.data, fsODirectory | fsOCloexec | fsOSearch | fsONonBlock);
+        }
         if (fd < 0) return NotFoundResponse();
         fdRef := fd;
         fdPtr := &fdRef;

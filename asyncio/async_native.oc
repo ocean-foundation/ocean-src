@@ -288,8 +288,8 @@ struct sleepState {
     done bool;
     canceled bool;
     released bool;
-    activeThreads int;
-    gen int;
+    deadline int;
+    heapIdx int;
     durationNs int;
     waker Optional<Waker>;
     timeoutWakerId int;
@@ -297,13 +297,80 @@ struct sleepState {
 }
 
 liveSleeps: map[int]*sleepState = map[int]*sleepState{};
+timerHeap: []*sleepState = []*sleepState{};
+timerThreadRunning: bool = false;
+maxTimerDurationNs: const int = 1 << 60;
+
+func newSleepState(durationNs int) *sleepState {
+    st := new(sleepState);
+    st.heapIdx = -1;
+    st.durationNs = durationNs;
+    return st;
+}
+
+func timerHeapSwapLocked(i int, j int) {
+    tmp := timerHeap[i];
+    timerHeap[i] = timerHeap[j];
+    timerHeap[j] = tmp;
+    timerHeap[i].heapIdx = i;
+    timerHeap[j].heapIdx = j;
+}
+
+func timerHeapSiftUpLocked(i int) {
+    for (i > 0) {
+        p := (i - 1) / 2;
+        if (timerHeap[i].deadline >= timerHeap[p].deadline) break;
+        timerHeapSwapLocked(i, p);
+        i = p;
+    }
+}
+
+func timerHeapSiftDownLocked(i int) {
+    n := len(timerHeap);
+    for (;;) {
+        l := 2 * i + 1;
+        if (l >= n) break;
+        smallest := l;
+        r := l + 1;
+        if (r < n && timerHeap[r].deadline < timerHeap[l].deadline) smallest = r;
+        if (timerHeap[i].deadline <= timerHeap[smallest].deadline) break;
+        timerHeapSwapLocked(i, smallest);
+        i = smallest;
+    }
+}
+
+func timerHeapPushLocked(st *sleepState) {
+    if (st.heapIdx >= 0) return;
+    st.heapIdx = len(timerHeap);
+    timerHeap.append(st);
+    timerHeapSiftUpLocked(st.heapIdx);
+}
+
+func timerHeapRemoveLocked(st *sleepState) {
+    idx := st.heapIdx;
+    if (idx < 0 || idx >= len(timerHeap)) {
+        st.heapIdx = -1;
+        return;
+    }
+    last := len(timerHeap) - 1;
+    if (idx != last) {
+        timerHeapSwapLocked(idx, last);
+    }
+    timerHeap = timerHeap[:last];
+    st.heapIdx = -1;
+    if (idx < len(timerHeap)) {
+        timerHeapSiftUpLocked(idx);
+        timerHeapSiftDownLocked(idx);
+    }
+}
 
 func releaseSleepStateLocked(st *sleepState) bool {
     if ((st -> int) == 0) return false;
     st.canceled = true;
     st.released = true;
     st.waker = Optional<Waker>.none;
-    return st.activeThreads == 0;
+    timerHeapRemoveLocked(st);
+    return true;
 }
 
 func isSleepCanceledLocked(st *sleepState) bool {
@@ -312,74 +379,64 @@ func isSleepCanceledLocked(st *sleepState) bool {
     return false;
 }
 
-func prepareSleepTimerLocked(st *sleepState) (bool, int, int, Optional<Waker>) {
+func timerLoop() {
+    for (;;) {
+        asyncMu.Lock();
+        now := time.Monotonic();
+        wakers := []Waker{};
+        for (len(timerHeap) > 0 && timerHeap[0].deadline <= now) {
+            st := timerHeap[0];
+            timerHeapRemoveLocked(st);
+            if (!st.canceled && !st.released && !isSleepCanceledLocked(st)) {
+                st.done = true;
+                if (st.waker.hasValue()) {
+                    wakers.append(st.waker.unwrap());
+                    st.waker = Optional<Waker>.none;
+                }
+            }
+        }
+        if (len(timerHeap) == 0) {
+            timerThreadRunning = false;
+            exitedThreads.append(threads.CurrentID());
+            asyncMu.Unlock();
+            for (i := 0; i < len(wakers); i++) wakers[i].wake();
+            return;
+        }
+        rem := timerHeap[0].deadline - now;
+        asyncMu.Unlock();
+        for (i := 0; i < len(wakers); i++) wakers[i].wake();
+        if (rem > 0) {
+            step := rem > timerSliceNs ? timerSliceNs : rem;
+            time.Sleep(step);
+        }
+    }
+}
+
+func scheduleSleepTimerLocked(st *sleepState) (bool, Optional<Waker>) {
     if (st.started || st.done || st.canceled || st.released) {
-        return false, 0, 0, Optional<Waker>.none;
+        return false, Optional<Waker>.none;
     }
     st.started = true;
-    myGen := st.gen;
     dur := st.durationNs;
     if (dur <= 0) {
         st.done = true;
         w := st.waker;
         st.waker = Optional<Waker>.none;
-        return false, 0, 0, w;
+        return false, w;
     }
-    st.activeThreads++;
-    return true, myGen, dur, Optional<Waker>.none;
+    if (dur > maxTimerDurationNs) dur = maxTimerDurationNs;
+    st.deadline = time.Monotonic() + dur;
+    timerHeapPushLocked(st);
+    if (!timerThreadRunning) {
+        timerThreadRunning = true;
+        return true, Optional<Waker>.none;
+    }
+    return false, Optional<Waker>.none;
 }
 
-func spawnSleepTimerThread(st *sleepState, myGen int, dur int) {
+func spawnSharedTimerThread() {
     reapExitedThreads();
-    _ = threads.Spawn(func() {
-        deadline := time.Monotonic() + dur;
-        for (;;) {
-            asyncMu.Lock();
-            if (st.gen != myGen || isSleepCanceledLocked(st)) {
-                if (st.gen == myGen) {
-                    st.canceled = true;
-                    st.waker = Optional<Waker>.none;
-                }
-                st.activeThreads--;
-                shouldFree := st.released && st.activeThreads == 0;
-                exitedThreads.append(threads.CurrentID());
-                asyncMu.Unlock();
-                if (shouldFree) free(st);
-                return;
-            }
-            asyncMu.Unlock();
-
-            now := time.Monotonic();
-            rem := deadline - now;
-            if (rem <= 0) break;
-            step := rem > timerSliceNs ? timerSliceNs : rem;
-            time.Sleep(step);
-        }
-        asyncMu.Lock();
-        if (st.gen != myGen || isSleepCanceledLocked(st)) {
-            if (st.gen == myGen) {
-                st.canceled = true;
-                st.waker = Optional<Waker>.none;
-            }
-            st.activeThreads--;
-            shouldFree := st.released && st.activeThreads == 0;
-            exitedThreads.append(threads.CurrentID());
-            asyncMu.Unlock();
-            if (shouldFree) free(st);
-            return;
-        }
-        st.done = true;
-        st.activeThreads--;
-        shouldFree := st.released && st.activeThreads == 0;
-        w := st.waker;
-        st.waker = Optional<Waker>.none;
-        exitedThreads.append(threads.CurrentID());
-        asyncMu.Unlock();
-        if (shouldFree) free(st);
-        if (w.hasValue()) {
-            w.unwrap().wake();
-        }
-    });
+    _ = threads.Spawn(timerLoop);
 }
 
 func syncSleepTimeoutCleanupLocked(st *sleepState, wk Waker) {
@@ -430,8 +487,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     if (!ok) {
         // Previous sleepState was canceled and reclaimed by an enclosing Timeout;
         // allocate a fresh state so re-polling restarts cleanly for f.durationNs.
-        st = new(sleepState);
-        st.durationNs = f.durationNs;
+        st = newSleepState(f.durationNs);
         id := nextAsyncId;
         nextAsyncId++;
         st.id = id;
@@ -461,11 +517,11 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     wk := cx.Waker();
     st.waker = Optional<Waker>.value(wk);
     syncSleepTimeoutCleanupLocked(st, wk);
-    shouldSpawn, myGen, dur, wakeNow := prepareSleepTimerLocked(st);
+    shouldSpawn, wakeNow := scheduleSleepTimerLocked(st);
     asyncMu.Unlock();
     if (wakeNow.hasValue()) wakeNow.unwrap().wake();
     if (shouldSpawn) {
-        spawnSleepTimerThread(st, myGen, dur);
+        spawnSharedTimerThread();
     }
     asyncMu.Lock();
     st2, stillLive := liveSleeps[f.id];
@@ -498,8 +554,7 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
 // Sleep returns a Future that completes after at least ns nanoseconds.
 func Sleep(ns int) Future<void> {
     if (ns <= 0) return sleepFuture{0, 0, true};
-    st := new(sleepState);
-    st.durationNs = ns;
+    st := newSleepState(ns);
     asyncMu.Lock();
     id := nextAsyncId;
     nextAsyncId++;
@@ -556,10 +611,10 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         t.childWakerId = tw.id;
     }
     if ((tw.timer -> int) != 0 && (isSleepCanceledLocked(tw.timer) || (!tw.timer.done && tw.canceled))) {
+        timerHeapRemoveLocked(tw.timer);
         tw.timer.canceled = false;
         tw.timer.started = false;
         tw.timer.timeoutWakerId = 0;
-        tw.timer.gen++;
         tw.canceled = false;
     }
     tw.parent = outerWaker;
@@ -642,8 +697,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
     st := twLive.timer;
     if ((st -> int) == 0) {
-        st = new(sleepState);
-        st.durationNs = t.durationNs;
+        st = newSleepState(t.durationNs);
         if (t.durationNs <= 0) st.done = true;
         if (hasOuter) st.timeoutWakerId = outerId;
         twLive.timer = st;
@@ -662,11 +716,11 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     st.waker = Optional<Waker>.value(outerWaker);
-    shouldSpawn, myGen, dur, wakeNow := prepareSleepTimerLocked(st);
+    shouldSpawn, wakeNow := scheduleSleepTimerLocked(st);
     asyncMu.Unlock();
     if (wakeNow.hasValue()) wakeNow.unwrap().wake();
     if (shouldSpawn) {
-        spawnSleepTimerThread(st, myGen, dur);
+        spawnSharedTimerThread();
     }
     asyncMu.Lock();
     twCheck, stillLive := liveTimeoutWakers[childKey];

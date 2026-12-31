@@ -104,6 +104,7 @@ struct BodyWriter {
     @private sendFn func([]i8) Future<Result<bool>>;
     @private raw bool;
     @private closed bool;
+    @private writing bool;
 }
 
 func formatHex(n int) string {
@@ -131,9 +132,12 @@ func buildChunkFrame(data []i8) []i8 {
 
 async func bodyWriterWriteBytesAsync(w *BodyWriter, data []i8) Result<int> {
     if (w.closed) return Result<int>.error("http: stream closed");
+    if (w.writing) return Result<int>.error("http: concurrent write on BodyWriter");
     if (len(data) == 0) return Result<int>.value(0);
     payload := w.raw ? data : buildChunkFrame(data);
+    w.writing = true;
     res := w.sendFn(payload).await();
+    w.writing = false;
     if (res.hasError()) {
         w.closed = true;
         return Result<int>.error(res.error());
@@ -433,7 +437,7 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2 := new(Request);
     *r2 = *req;
     r2.cleanupReqs = []*Request{};
-    r2.timedOut = false;
+    r2.pendingUsers = 0;
     if (r2.origPath == "") r2.origPath = p;
     r2.Path = stripped;
     r2.RawQuery = rawQuery;
@@ -1083,7 +1087,10 @@ func statusDisallowsBody(code int) bool {
 // a single byte slice. streamMode: 0 = buffered body, 1 = chunked stream (HTTP/1.1),
 // 2 = close-delimited raw stream (HTTP/1.0), 3 = HEAD on streaming response.
 func serializeResponseHead(res *Response, method string, keepAlive bool, streamMode int) []i8 {
-    code := res.StatusCode > 0 ? res.StatusCode : StatusOK;
+    code := StatusOK;
+    if (res.StatusCode != 0) {
+        code = (res.StatusCode >= 100 && res.StatusCode <= 999) ? res.StatusCode : StatusInternalServerError;
+    }
     reason := StatusText(code);
     noBody := statusDisallowsBody(code);
     isStream := streamMode != 0;
@@ -1203,6 +1210,7 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     }
 
     hostVals := headerValues(&req.Header, "Host");
+    if (len(hostVals) > 1) return Result<Request>.error("http: invalid Host header");
     if (proto == "HTTP/1.1" && len(hostVals) != 1) return Result<Request>.error("http: invalid Host header");
     req.Host = len(hostVals) > 0 ? hostVals[0] : "";
     if (proto == "HTTP/1.1" && req.Host == "") return Result<Request>.error("http: missing Host header");
