@@ -222,6 +222,7 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
         if (ioBudgetExhausted(cx)) {
             wk := cx.Waker();
             bid := st.id;
+            st.canceledByWaker = false;
             hasTw, oldTaskWk := syncBlockingTimeoutCleanupLocked<T>(st, wk);
             asyncMu.Unlock();
             applyBlockingTaskWakerCleanup<T>(st, bid, wk, hasTw, oldTaskWk);
@@ -247,6 +248,7 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     }
     wk := cx.Waker();
     bid := st.id;
+    st.canceledByWaker = false;
     st.waker = Optional<Waker>.value(wk);
     slot, hasSlot := activeBlockingWorkers[bid];
     if (hasSlot && slot.ownerWakerId == 0) {
