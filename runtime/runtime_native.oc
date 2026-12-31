@@ -28,10 +28,16 @@ func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
             taskMu.Unlock();
             panic "runtime: JoinHandle polled after completion";
         }
+        if (ioBudgetExhausted(cx)) {
+            taskMu.Unlock();
+            cx.Waker().wake();
+            return Poll<T>.pending;
+        }
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
         taskMu.Unlock();
+        cx.ioCalls++;
         return res;
     }
     st.waker = Optional<Waker>.value(cx.Waker());
@@ -340,7 +346,7 @@ func workerLoop() {
             node.running = true;
             taskMu.Unlock();
 
-            cx := Context{Waker{node -> (*void), Optional<func(*void)>.value(wakeTask)}};
+            cx := Context{waker: Waker{node -> (*void), Optional<func(*void)>.value(wakeTask)}};
             ready := node.pollFn(node.data, &cx);
 
             requeue := false;
@@ -477,8 +483,9 @@ func wakeBlock(raw *void) {
 // output.
 func BlockOn<T>(f Future<T>) T {
     st := new(blockState);
-    cx := Context{Waker{st -> (*void), Optional<func(*void)>.value(wakeBlock)}};
+    cx := Context{waker: Waker{st -> (*void), Optional<func(*void)>.value(wakeBlock)}};
     for (;;) {
+        cx.ioCalls = 0;
         blockMu.Lock();
         st.woken = false;
         blockMu.Unlock();

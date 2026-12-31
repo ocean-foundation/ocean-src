@@ -18,9 +18,14 @@ func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
     if ((st -> int) == 0) panic "runtime: polling uninitialized JoinHandle";
     if (st.done) {
         if (st.taken) panic "runtime: JoinHandle polled after completion";
+        if (ioBudgetExhausted(cx)) {
+            cx.Waker().wake();
+            return Poll<T>.pending;
+        }
         st.taken = true;
         res := st.result;
         st.result = Poll<T>.pending;
+        cx.ioCalls++;
         return res;
     }
     st.waker = Optional<Waker>.value(cx.Waker());
@@ -108,7 +113,7 @@ func drainOneWasmTask() bool {
     if (node.done || node.running) return true;
     node.scheduled = false;
     node.running = true;
-    cx := Context{Waker{node -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
+    cx := Context{waker: Waker{node -> (*void), Optional<func(*void)>.value(wakeWasmTask)}};
     ready := node.pollFn(node.data, &cx);
     node.running = false;
     if (ready) {
@@ -148,8 +153,9 @@ func wakeWasmBlock(raw *void) {
 // BlockOn drives a future to completion cooperatively on Wasm.
 func BlockOn<T>(f Future<T>) T {
     flag := new(wasmBlockFlag);
-    cx := Context{Waker{flag -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
+    cx := Context{waker: Waker{flag -> (*void), Optional<func(*void)>.value(wakeWasmBlock)}};
     for (;;) {
+        cx.ioCalls = 0;
         flag.woken = false;
         match (f.poll(&cx)) {
             Poll<T>.ready(v) => {

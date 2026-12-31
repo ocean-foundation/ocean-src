@@ -11,9 +11,13 @@ struct wasmBlockingFuture<T> {
 }
 
 func (f *wasmBlockingFuture<T>) poll(cx *Context) Poll<T> {
-    _ = cx;
     if (f.done) panic "async: SpawnBlocking future polled after completion";
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<T>.pending;
+    }
     f.done = true;
+    cx.ioCalls++;
     return Poll<T>.ready(f.fn());
 }
 

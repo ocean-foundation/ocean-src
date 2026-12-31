@@ -66,25 +66,7 @@ func runBlockingCancelCleanup<T>(st *blockingState<T>) {
     }
 }
 
-func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
-    st := f.state;
-    asyncMu.Lock();
-    if (st.done) {
-        if (st.taken) {
-            asyncMu.Unlock();
-            panic "asyncio: SpawnBlocking future polled after completion";
-        }
-        st.taken = true;
-        unregisterTimeoutCleanupLocked(st.registeredTimeout, st -> int);
-        st.registeredTimeout = (0 -> (*timeoutWakerState));
-        res := st.result;
-        st.result = Poll<T>.pending;
-        asyncMu.Unlock();
-        reapExitedThreads();
-        return res;
-    }
-    wk := cx.Waker();
-    st.waker = Optional<Waker>.value(wk);
+func syncBlockingTimeoutCleanupLocked<T>(st *blockingState<T>, wk Waker) {
     tw, ok := activeTimeoutWakers[wk.data -> int];
     if (ok) {
         st.timeoutWaker = Optional<*timeoutWakerState>.value(tw);
@@ -98,6 +80,36 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
         unregisterTimeoutCleanupLocked(st.registeredTimeout, st -> int);
         st.registeredTimeout = (0 -> (*timeoutWakerState));
     }
+}
+
+func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
+    st := f.state;
+    asyncMu.Lock();
+    if (st.done) {
+        if (st.taken) {
+            asyncMu.Unlock();
+            panic "asyncio: SpawnBlocking future polled after completion";
+        }
+        if (ioBudgetExhausted(cx)) {
+            wk := cx.Waker();
+            syncBlockingTimeoutCleanupLocked<T>(st, wk);
+            asyncMu.Unlock();
+            wk.wake();
+            return Poll<T>.pending;
+        }
+        st.taken = true;
+        unregisterTimeoutCleanupLocked(st.registeredTimeout, st -> int);
+        st.registeredTimeout = (0 -> (*timeoutWakerState));
+        res := st.result;
+        st.result = Poll<T>.pending;
+        asyncMu.Unlock();
+        reapExitedThreads();
+        cx.ioCalls++;
+        return res;
+    }
+    wk := cx.Waker();
+    st.waker = Optional<Waker>.value(wk);
+    syncBlockingTimeoutCleanupLocked<T>(st, wk);
     asyncMu.Unlock();
     return Poll<T>.pending;
 }
@@ -306,7 +318,12 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     asyncMu.Lock();
     if (st.done) {
         asyncMu.Unlock();
+        if (ioBudgetExhausted(cx)) {
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<void>.ready;
     }
     if (isSleepCanceledLocked(st)) {
@@ -333,7 +350,12 @@ func (f *sleepFuture) poll(cx *Context) Poll<void> {
     isDone := st.done;
     asyncMu.Unlock();
     if (isDone) {
+        if (ioBudgetExhausted(cx)) {
+            cx.Waker().wake();
+            return Poll<void>.pending;
+        }
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<void>.ready;
     }
     return Poll<void>.pending;
@@ -395,9 +417,17 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
         asyncMu.Unlock();
     }();
 
-    childCx := Context{Waker{t.childWaker -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)}};
+    exhaustedAtEntry := ioBudgetExhausted(cx);
+    childCx := Context{waker: Waker{t.childWaker -> (*void), Optional<func(*void)>.value(wakeTimeoutChild)}, ioCalls: cx.ioCalls};
+    childSynced := false;
+    defer func() {
+        if (!childSynced) cx.ioCalls = childCx.ioCalls;
+    }();
 
-    match (t.fut.poll(&childCx)) {
+    res := t.fut.poll(&childCx);
+    cx.ioCalls = childCx.ioCalls;
+    childSynced = true;
+    match (res) {
         Poll<T>.ready(v) => {
             cancelSleepTimer(t.timer);
             asyncMu.Lock();
@@ -413,10 +443,16 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     st := t.timer;
     asyncMu.Lock();
     if (st.done) {
+        if (exhaustedAtEntry) {
+            asyncMu.Unlock();
+            outerWaker.wake();
+            return Poll<Result<T>>.pending;
+        }
         cList := cancelTimeoutWakerLocked(t.childWaker);
         asyncMu.Unlock();
         runTimeoutCleanups(cList);
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     st.waker = Optional<Waker>.value(outerWaker);
@@ -427,6 +463,11 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     }
     asyncMu.Lock();
     expired := st.done;
+    if (expired && exhaustedAtEntry) {
+        asyncMu.Unlock();
+        outerWaker.wake();
+        return Poll<Result<T>>.pending;
+    }
     cList := []func(){};
     if (expired) {
         cList = cancelTimeoutWakerLocked(t.childWaker);
@@ -435,6 +476,7 @@ func (t *timeoutFuture<T>) poll(cx *Context) Poll<Result<T>> {
     if (expired) {
         runTimeoutCleanups(cList);
         reapExitedThreads();
+        cx.ioCalls++;
         return Poll<Result<T>>.ready(Result<T>.error("asyncio: timeout"));
     }
     return Poll<Result<T>>.pending;
