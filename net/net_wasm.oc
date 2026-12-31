@@ -7,6 +7,7 @@ struct TcpListener {}
 
 func (l TcpListener) Addr() string { return ""; }
 func (l TcpListener) Close() {}
+func (s TcpStream) RemoteAddr() string { return ""; }
 func (s TcpStream) Close() {}
 
 async func wasmAcceptErr() Result<TcpStream> {

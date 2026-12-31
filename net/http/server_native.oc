@@ -1,675 +1,335 @@
 @target(native)
 package http;
 
-import "io";
+import "asyncio";
+import "net";
+import "runtime";
 import "sync";
 import "threads";
 import "time";
 
-// Native mutex wrapper used by CookieJar.
+// ---- Locks ----
+
 struct muxLock { m sync.Mutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
 
-// Cache-line-padded striped reader-writer lock backed by sync.Mutex.
-// Readers lock a single thread-indexed stripe (eliminating cross-core contention
-// on read-mostly paths); writers acquire all stripes in ascending order.
-@align(64) struct paddedMutex { m sync.Mutex; }
-rwLockStripes: const int = 64;
-struct stripedRWLock { stripes [64]paddedMutex; }
+// ---- Striped RW Lock for Low-Contention Router Lookups ----
+
+struct paddedMutex {
+    m sync.Mutex;
+    pad buffer<u8, 64>;
+}
+
+struct stripedRWLock {
+    stripes [64]paddedMutex;
+}
+
 func (l *stripedRWLock) rlock() int {
-    stripe := threads.CurrentID() & (rwLockStripes - 1);
+    id := threads.CurrentID();
+    stripe := (id >= 0 ? id : -id) & 63;
     l.stripes[stripe].m.Lock();
     return stripe;
 }
-func (l *stripedRWLock) runlock(stripe int) { l.stripes[stripe].m.Unlock(); }
+
+func (l *stripedRWLock) runlock(stripe int) {
+    l.stripes[stripe].m.Unlock();
+}
+
 func (l *stripedRWLock) wlock() {
-    acquired := 0;
-    acquiredPtr := &acquired;
-    done := false;
-    donePtr := &done;
-    defer func() {
-        if (!(*donePtr)) {
-            for (i := *acquiredPtr - 1; i >= 0; i--) {
-                l.stripes[i].m.Unlock();
-            }
-        }
-    }();
-    for (i := 0; i < rwLockStripes; i++) {
+    for (i := 0; i < 64; i++) {
         l.stripes[i].m.Lock();
-        *acquiredPtr = i + 1;
     }
-    *donePtr = true;
 }
+
 func (l *stripedRWLock) wunlock() {
-    for (i := rwLockStripes - 1; i >= 0; i--) l.stripes[i].m.Unlock();
-}
-
-@target(linux, macos) {
-    struct pollFd { fd i32; events i16; revents i16; }
-    pollIn: const i16 = 1;
-    pollOut: const i16 = 4;
-    extern i32 socket(i32 domain, i32 kind, i32 protocol);
-    extern i32 setsockopt(i32 fd, i32 level, i32 optname, *const void optval, u32 optlen);
-    extern i32 bind(i32 fd, *const void addr, u32 addrlen);
-    extern i32 listen(i32 fd, i32 backlog);
-    extern i32 accept(i32 fd, *void addr, *u32 addrlen);
-    extern i32 getsockname(i32 fd, *void addr, *u32 addrlen);
-    extern int recv(i32 fd, buffer<i8> buf, uint len, i32 flags);
-    extern int send(i32 fd, buffer<const i8> buf, uint len, i32 flags);
-    extern i32 fcntl(i32 fd, i32 cmd, ...);
-    extern i32 shutdown(i32 fd, i32 how);
-    extern i32 close(i32 fd);
-    extern *void signal(i32 sig, *void handler);
-}
-
-@target(linux) {
-    struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
-    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
-    extern i32 poll(*pollFd fds, uint nfds, i32 timeout);
-    extern *i32 __errno_location();
-    afInet6: const i32 = 10;
-    ipprotoTcp: const i32 = 6;
-    tcpNoDelay: const i32 = 1;
-    ipprotoIpv6: const i32 = 41;
-    ipv6V6Only: const i32 = 26;
-    solSocket: const i32 = 1;
-    soReuseAddr: const i32 = 2;
-    oNonBlock: const i32 = 2048;
-    sendFlags: const i32 = 16384; // MSG_NOSIGNAL
-}
-
-@target(macos) {
-    struct sockaddrIn { length u8; family u8; port u16; addr u32; zero buffer<u8, 8>; }
-    struct sockaddrIn6 { length u8; family u8; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
-    extern i32 poll(*pollFd fds, u32 nfds, i32 timeout);
-    extern *i32 __error();
-    afInet6: const i32 = 30;
-    ipprotoTcp: const i32 = 6;
-    tcpNoDelay: const i32 = 1;
-    ipprotoIpv6: const i32 = 41;
-    ipv6V6Only: const i32 = 27;
-    solSocket: const i32 = 65535;
-    soReuseAddr: const i32 = 4;
-    soNoSigPipe: const i32 = 4130;
-    oNonBlock: const i32 = 4;
-    sendFlags: const i32 = 0;
-}
-
-@target(windows) {
-    struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
-    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
-    afInet6: const i32 = 23;
-    ipprotoIpv6: const i32 = 41;
-    ipv6V6Only: const i32 = 27;
-    struct pollFd { fd u64; events i16; revents i16; }
-    pollIn: const i16 = 256;  // POLLRDNORM (0x0100)
-    pollOut: const i16 = 16;  // POLLWRNORM (0x0010)
-    struct wsaDataBuf { raw buffer<u8, 512>; }
-    struct ws2API {
-        loaded bool;
-        wsaStartup extern func(u16, *void) i32;
-        wsaGetLastError extern func() i32;
-        sock extern func(i32, i32, i32) u64;
-        setSockOpt extern func(u64, i32, i32, *const void, i32) i32;
-        bind extern func(u64, *const void, i32) i32;
-        listen extern func(u64, i32) i32;
-        accept extern func(u64, *void, *i32) u64;
-        getSockName extern func(u64, *void, *i32) i32;
-        wsaPoll extern func(*pollFd, u32, i32) i32;
-        recv extern func(u64, buffer<i8>, i32, i32) i32;
-        send extern func(u64, buffer<const i8>, i32, i32) i32;
-        closeSock extern func(u64) i32;
-        ioctlSock extern func(u64, u32, *u32) i32;
-    }
-    ws2Mutex: sync.Mutex;
-    ws2: ws2API;
-    func loadWinsock() bool {
-        ws2Mutex.Lock(); defer ws2Mutex.Unlock();
-        if (ws2.loaded) return true;
-        lib := openDynamicLib("ws2_32.dll");
-        if ((lib -> int) == 0) return false;
-        pStart := lookupSym(lib, "WSAStartup");
-        pErr := lookupSym(lib, "WSAGetLastError");
-        pSock := lookupSym(lib, "socket");
-        pOpt := lookupSym(lib, "setsockopt");
-        pBind := lookupSym(lib, "bind");
-        pListen := lookupSym(lib, "listen");
-        pAccept := lookupSym(lib, "accept");
-        pName := lookupSym(lib, "getsockname");
-        pPoll := lookupSym(lib, "WSAPoll");
-        pRecv := lookupSym(lib, "recv");
-        pSend := lookupSym(lib, "send");
-        pClose := lookupSym(lib, "closesocket");
-        pIoctl := lookupSym(lib, "ioctlsocket");
-        if ((pStart -> int) == 0 || (pErr -> int) == 0 || (pSock -> int) == 0 || (pOpt -> int) == 0 ||
-            (pBind -> int) == 0 || (pListen -> int) == 0 || (pAccept -> int) == 0 ||
-            (pName -> int) == 0 || (pPoll -> int) == 0 || (pRecv -> int) == 0 ||
-            (pSend -> int) == 0 || (pClose -> int) == 0 || (pIoctl -> int) == 0) return false;
-        ws2.wsaStartup = pStart -> (extern func(u16, *void) i32);
-        ws2.wsaGetLastError = pErr -> (extern func() i32);
-        ws2.sock = pSock -> (extern func(i32, i32, i32) u64);
-        ws2.setSockOpt = pOpt -> (extern func(u64, i32, i32, *const void, i32) i32);
-        ws2.bind = pBind -> (extern func(u64, *const void, i32) i32);
-        ws2.listen = pListen -> (extern func(u64, i32) i32);
-        ws2.accept = pAccept -> (extern func(u64, *void, *i32) u64);
-        ws2.getSockName = pName -> (extern func(u64, *void, *i32) i32);
-        ws2.wsaPoll = pPoll -> (extern func(*pollFd, u32, i32) i32);
-        ws2.recv = pRecv -> (extern func(u64, buffer<i8>, i32, i32) i32);
-        ws2.send = pSend -> (extern func(u64, buffer<const i8>, i32, i32) i32);
-        ws2.closeSock = pClose -> (extern func(u64) i32);
-        ws2.ioctlSock = pIoctl -> (extern func(u64, u32, *u32) i32);
-        data: wsaDataBuf;
-        if (ws2.wsaStartup(0x0202, (&data) -> (*void)) != 0) return false;
-        ws2.loaded = true;
-        return true;
+    for (i := 63; i >= 0; i--) {
+        l.stripes[i].m.Unlock();
     }
 }
 
-func lastSockError() i32 {
-    @target(linux) { return *extern.__errno_location(); }
-    @target(macos) { return *extern.__error(); }
-    @target(windows) { return ws2.wsaGetLastError(); }
-}
-
-func isRetryableSockError(err i32) bool {
-    @target(linux) { return err == 4 || err == 11; }         // EINTR, EAGAIN/EWOULDBLOCK
-    @target(macos) { return err == 4 || err == 35; }         // EINTR, EAGAIN/EWOULDBLOCK
-    @target(windows) { return err == 10004 || err == 10035; } // WSAEINTR, WSAEWOULDBLOCK
-}
-
-func htons(v u16) u16 { return ((v & 0xff) << 8) | ((v >> 8) & 0xff); }
-func ntohs(v u16) u16 { return htons(v); }
-
-// parseIPv4 parses dotted decimal IPv4 into network byte order (big-endian u32
-// stored in memory as [a, b, c, d] on little-endian hosts).
-func parseIPv4(host string) Result<u32> {
-    if (host == "" || host == "0.0.0.0") return Result<u32>.value(0 -> u32);
-    if (host == "localhost") host = "127.0.0.1";
-    parts: [4]u32;
-    part := 0; pos := 0;
-    for (part < 4) {
-        dot := index(host[pos:], ".");
-        seg := dot >= 0 ? host[pos:pos + dot] : host[pos:];
-        if ((part < 3 && dot < 0) || (part == 3 && dot >= 0)) return Result<u32>.error("http: invalid listen IPv4 address");
-        n := decimal(seg);
-        if (n.hasError()) return Result<u32>.error("http: invalid listen IPv4 address");
-        v := n.unwrap();
-        if (v < 0 || v > 255) return Result<u32>.error("http: invalid listen IPv4 address");
-        parts[part] = v -> u32;
-        part++;
-        if (dot >= 0) pos += dot + 1;
-    }
-    // Little-endian packing puts parts[0] at byte 0, parts[1] at byte 1, etc.
-    packed := parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
-    return Result<u32>.value(packed);
-}
-
-func formatIPv4(addr u32) string {
-    b0 := (addr & 255) -> int;
-    b1 := ((addr >> 8) & 255) -> int;
-    b2 := ((addr >> 16) & 255) -> int;
-    b3 := ((addr >> 24) & 255) -> int;
-    return io.Sprint(b0) + "." + io.Sprint(b1) + "." + io.Sprint(b2) + "." + io.Sprint(b3);
-}
-
-func parseIPv6(host string) Result<buffer<u8, 16>> {
-    out: buffer<u8, 16>;
-    if (host == "::") return Result<buffer<u8, 16>>.value(out);
-    dbl := index(host, "::");
-    if (dbl >= 0 && index(host[dbl + 2:], "::") >= 0)
-        return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-    leftStr := dbl >= 0 ? host[:dbl] : host;
-    rightStr := dbl >= 0 ? host[dbl + 2:] : "";
-    leftGroups := []u16{};
-    rightGroups := []u16{};
-    if (leftStr != "") {
-        pos := 0;
-        for (pos <= len(leftStr)) {
-            colon := index(leftStr[pos:], ":");
-            seg := colon >= 0 ? leftStr[pos:pos + colon] : leftStr[pos:];
-            if (len(seg) == 0 || len(seg) > 4) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-            v := 0;
-            for (_, c := range seg) {
-                d := fromHex(c);
-                if (d < 0) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-                v = (v << 4) | d;
-            }
-            leftGroups.append(v -> u16);
-            if (colon < 0) break;
-            pos += colon + 1;
-        }
-    }
-    if (rightStr != "") {
-        pos := 0;
-        for (pos <= len(rightStr)) {
-            colon := index(rightStr[pos:], ":");
-            seg := colon >= 0 ? rightStr[pos:pos + colon] : rightStr[pos:];
-            if (len(seg) == 0 || len(seg) > 4) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-            v := 0;
-            for (_, c := range seg) {
-                d := fromHex(c);
-                if (d < 0) return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-                v = (v << 4) | d;
-            }
-            rightGroups.append(v -> u16);
-            if (colon < 0) break;
-            pos += colon + 1;
-        }
-    }
-    total := len(leftGroups) + len(rightGroups);
-    if ((dbl < 0 && total != 8) || (dbl >= 0 && total > 7))
-        return Result<buffer<u8, 16>>.error("http: invalid IPv6 address");
-    zeros := 8 - total;
-    idx := 0;
-    for (_, g := range leftGroups) {
-        out[idx * 2] = ((g >> 8) & 255) -> u8;
-        out[idx * 2 + 1] = (g & 255) -> u8;
-        idx++;
-    }
-    idx += zeros;
-    for (_, g := range rightGroups) {
-        out[idx * 2] = ((g >> 8) & 255) -> u8;
-        out[idx * 2 + 1] = (g & 255) -> u8;
-        idx++;
-    }
-    return Result<buffer<u8, 16>>.value(out);
-}
-
-func formatIPv6(addr buffer<u8, 16>) string {
-    // Recognize ::1 and :: cleanly; otherwise emit compact lowercase hex groups.
-    allZero := true;
-    for (i := 0; i < 15; i++) { if (addr[i] != 0) { allZero = false; break; } }
-    if (allZero && addr[15] == 0) return "::";
-    if (allZero && addr[15] == 1) return "::1";
-    out := "";
-    for (i := 0; i < 8; i++) {
-        if (i > 0) out += ":";
-        v := ((addr[i * 2] -> int) << 8) | (addr[i * 2 + 1] -> int);
-        out += formatHex(v);
-    }
-    return out;
-}
-
-func makeSockaddrIn(ip u32, port u16) sockaddrIn {
-    sa: sockaddrIn;
-    @target(macos) { sa.length = 16; sa.family = 2; }
-    @target(!macos) { sa.family = 2; }
-    sa.port = htons(port);
-    sa.addr = ip;
-    return sa;
-}
-
-func makeSockaddrIn6(ip buffer<u8, 16>, port u16) sockaddrIn6 {
-    sa: sockaddrIn6;
-    @target(macos) { sa.length = 28; sa.family = afInet6 -> u8; }
-    @target(!macos) { sa.family = afInet6 -> u16; }
-    sa.port = htons(port);
-    sa.addr = ip;
-    return sa;
-}
-
-struct listenTarget {
-    isIPv6 bool;
-    sa4 sockaddrIn;
-    sa6 sockaddrIn6;
-}
-
-func parseListenAddr(addr string) Result<listenTarget> {
-    if (addr == "") addr = ":80";
-    host := "";
-    portStr := "";
-    isIPv6 := false;
-    if (addr[0] == '[') {
-        cb := index(addr, "]");
-        if (cb <= 1 || cb + 1 >= len(addr) || addr[cb + 1] != ':')
-            return Result<listenTarget>.error("http: invalid IPv6 listen address");
-        host = addr[1:cb];
-        portStr = addr[cb + 2:];
-        isIPv6 = true;
-    } else {
-        colon := index(addr, ":");
-        if (colon < 0) return Result<listenTarget>.error("http: missing port in listen address");
-        host = addr[:colon];
-        portStr = addr[colon + 1:];
-    }
-    if (portStr == "http") portStr = "80";
-    else if (portStr == "https") portStr = "443";
-    p := decimal(portStr);
-    if (p.hasError()) return Result<listenTarget>.error("http: invalid listen port");
-    port := p.unwrap();
-    if (port < 0 || port > 65535) return Result<listenTarget>.error("http: invalid listen port");
-    lt: listenTarget;
-    lt.isIPv6 = isIPv6;
-    if (isIPv6) {
-        ip6 := parseIPv6(host);
-        if (ip6.hasError()) return Result<listenTarget>.error(ip6.error());
-        lt.sa6 = makeSockaddrIn6(ip6.unwrap(), port -> u16);
-    } else {
-        ip := parseIPv4(host);
-        if (ip.hasError()) return Result<listenTarget>.error(ip.error());
-        lt.sa4 = makeSockaddrIn(ip.unwrap(), port -> u16);
-    }
-    return Result<listenTarget>.value(lt);
-}
-
-func sockSetNonBlocking(fd i64) bool {
-    @target(linux, macos) {
-        flags := extern.fcntl(fd -> i32, 3);
-        if (flags < 0) return false;
-        return extern.fcntl(fd -> i32, 4, flags | oNonBlock) == 0;
-    }
-    @target(windows) {
-        mode: u32 = 1;
-        return ws2.ioctlSock(fd -> u64, 0x8004667e -> u32, &mode) == 0;
-    }
-}
-
-func sockClose(fd i64) {
-    if (fd < 0) return;
-    @target(linux, macos) { extern.close(fd -> i32); }
-    @target(windows) { ws2.closeSock(fd -> u64); }
-}
-
-func sockPoll(fd i64, read bool, write bool, timeoutMs i32) i32 {
-    ev: i16 = 0;
-    if (read) ev = ev | pollIn;
-    if (write) ev = ev | pollOut;
-    @target(linux, macos) {
-        pfd := pollFd{fd: fd -> i32, events: ev, revents: 0};
-        return extern.poll(&pfd, 1, timeoutMs);
-    }
-    @target(windows) {
-        pfd := pollFd{fd: fd -> u64, events: ev, revents: 0};
-        return ws2.wsaPoll(&pfd, 1, timeoutMs);
-    }
-}
-
-func pollWaitMs(deadline int, maxMs i32) i32 {
-    if (deadline == 0) return maxMs;
-    remaining := deadline - time.Monotonic();
-    if (remaining <= 0) return 0;
-    if (remaining >= (maxMs -> int) * 1000000) return maxMs;
-    return ((remaining + 999999) / 1000000) -> i32;
-}
-
-func sockSetNoDelay(fd i64) {
-    one: i32 = 1;
-    @target(linux, macos) {
-        extern.setsockopt(fd -> i32, ipprotoTcp, tcpNoDelay, (&one) -> (*const void), 4);
-    }
-    @target(windows) {
-        ws2.setSockOpt(fd -> u64, 6, 1, (&one) -> (*const void), 4);
-    }
-}
-
-func sockRead(fd i64, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
-    for (;;) {
-        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
-        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
-        @target(linux, macos) {
-            n := extern.recv(fd -> i32, buf, size -> uint, 0);
-            if (n >= 0) return n;
-            if (!isRetryableSockError(lastSockError())) return -1;
-        }
-        @target(windows) {
-            n := ws2.recv(fd -> u64, buf, size -> i32, 0);
-            if (n >= 0) return n -> int;
-            if (!isRetryableSockError(lastSockError())) return -1;
-        }
-        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
-        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
-        waitMs := pollWaitMs(deadline, 20);
-        ready := sockPoll(fd, true, false, waitMs);
-        if (ready < 0) {
-            if (isRetryableSockError(lastSockError())) continue;
-            return -1;
-        }
-    }
-}
-
-func sockWriteAll(fd i64, data []i8, deadline int, state *serverState) bool {
-    sent := 0;
-    total := len(data);
-    for (sent < total) {
-        if (state.isClosed()) return false;
-        if (deadline > 0 && time.Monotonic() >= deadline) return false;
-        chunk := total - sent;
-        if (chunk > 65536) chunk = 65536;
-        ptr := (&data[sent]) -> (buffer<const i8>);
-        @target(linux, macos) {
-            n := extern.send(fd -> i32, ptr, chunk -> uint, sendFlags);
-            if (n > 0) { sent += n; continue; }
-            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
-        }
-        @target(windows) {
-            n := ws2.send(fd -> u64, ptr, chunk -> i32, 0);
-            if (n > 0) { sent += n -> int; continue; }
-            if (n == 0 || !isRetryableSockError(lastSockError())) return false;
-        }
-        if (state.isClosed()) return false;
-        if (deadline > 0 && time.Monotonic() >= deadline) return false;
-        waitMs := pollWaitMs(deadline, 20);
-        ready := sockPoll(fd, false, true, waitMs);
-        if (ready < 0) {
-            if (isRetryableSockError(lastSockError())) continue;
-            return false;
-        }
-    }
-    return true;
-}
+// ---- Server State & Waker-Based Drain Future ----
 
 struct serverState {
-    mutex sync.Mutex;
-    flagLock stripedRWLock;
-    fd i64;
-    isIPv6 bool;
+    mu sync.Mutex;
+    hasListener bool;
+    listener net.TcpListener;
     boundAddr string;
     serving bool;
-    listenerClosing bool;
-    closed bool;
+    closing bool;
     shuttingDown bool;
     activeConns int;
+    nextConnId int;
+    activeStreams map[int]net.TcpStream;
+    idleStreams map[int]net.TcpStream;
+    drainWakers []Waker;
     tlsCtx *tlsServerContext;
 }
 
-serverStateInitMutex: sync.Mutex;
-
-func (st *serverState) isClosed() bool {
-    stripe := st.flagLock.rlock();
-    defer st.flagLock.runlock(stripe);
-    return st.closed;
-}
-
-func (st *serverState) isShuttingDown() bool {
-    stripe := st.flagLock.rlock();
-    defer st.flagLock.runlock(stripe);
-    return st.shuttingDown || st.closed;
-}
-
-func (st *serverState) setClosedLocked() {
-    st.flagLock.wlock();
-    defer st.flagLock.wunlock();
-    st.closed = true;
-    st.shuttingDown = true;
-}
-
-func (st *serverState) setShuttingDownLocked() {
-    st.flagLock.wlock();
-    defer st.flagLock.wunlock();
-    st.shuttingDown = true;
-}
-
-func (st *serverState) addConn(delta int) {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.activeConns += delta;
-}
-
-func (st *serverState) activeCount() int {
-    st.mutex.Lock(); defer st.mutex.Unlock();
-    return st.activeConns;
-}
-
-func (st *serverState) hasOpenListener() bool {
-    st.mutex.Lock(); defer st.mutex.Unlock();
-    return st.fd >= 0 || st.listenerClosing;
+func newServerState() *serverState {
+    st := new(serverState);
+    st.activeStreams = make(map[int]net.TcpStream);
+    st.idleStreams = make(map[int]net.TcpStream);
+    st.drainWakers = []Waker{};
+    return st;
 }
 
 func ensureServerState(s *Server) *serverState {
-    serverStateInitMutex.Lock(); defer serverStateInitMutex.Unlock();
     if (s.state == zero(*serverState)) {
-        st := new(serverState);
-        st.fd = -1;
-        s.state = st;
+        s.state = newServerState();
     }
     return s.state;
 }
 
-func serverListen(s *Server) Result<string> {
-    @target(linux, macos) {
-        // Ignore SIGPIPE so OpenSSL/socket writes to closed peers return EPIPE.
-        extern.signal(13, 1 -> (*void));
-    }
-    @target(windows) {
-        if (!loadWinsock()) return Result<string>.error("http: failed to initialize Winsock");
-    }
-    st := ensureServerState(s);
-    st.mutex.Lock();
-    if (st.fd >= 0) {
-        addr := st.boundAddr;
-        st.mutex.Unlock();
-        return Result<string>.value(addr);
-    }
-    if (st.closed) {
-        st.mutex.Unlock();
-        return Result<string>.error(ErrServerClosed);
-    }
-    st.mutex.Unlock();
-
-    parsed := parseListenAddr(s.Addr);
-    if (parsed.hasError()) return Result<string>.error(parsed.error());
-    lt := parsed.unwrap();
-    sa4 := lt.sa4;
-    sa6 := lt.sa6;
-
-    fd: i64 = -1;
-    @target(linux, macos) {
-        domain := lt.isIPv6 ? afInet6 : 2;
-        raw := extern.socket(domain, 1, 0);
-        if (raw < 0) return Result<string>.error("http: failed to create socket");
-        fd = raw -> i64;
-        one: i32 = 1;
-        extern.setsockopt(raw, solSocket, soReuseAddr, (&one) -> (*const void), 4);
-        if (lt.isIPv6) {
-            extern.setsockopt(raw, ipprotoIpv6, ipv6V6Only, (&one) -> (*const void), 4);
-            if (extern.bind(raw, (&sa6) -> (*const void), 28) != 0) {
-                sockClose(fd);
-                return Result<string>.error("http: bind failed");
-            }
-        } else {
-            if (extern.bind(raw, (&sa4) -> (*const void), 16) != 0) {
-                sockClose(fd);
-                return Result<string>.error("http: bind failed");
-            }
-        }
-        if (extern.listen(raw, 4096) != 0) {
-            sockClose(fd);
-            return Result<string>.error("http: listen failed");
-        }
-        if (lt.isIPv6) {
-            bound6: sockaddrIn6;
-            blen: u32 = 28;
-            if (extern.getsockname(raw, (&bound6) -> (*void), &blen) == 0) sa6 = bound6;
-        } else {
-            bound4: sockaddrIn;
-            blen: u32 = 16;
-            if (extern.getsockname(raw, (&bound4) -> (*void), &blen) == 0) sa4 = bound4;
-        }
-    }
-    @target(windows) {
-        domain := lt.isIPv6 ? afInet6 : 2;
-        raw := ws2.sock(domain, 1, 6);
-        if (raw == (0xffffffffffffffff -> u64)) return Result<string>.error("http: failed to create socket");
-        fd = raw -> i64;
-        one: i32 = 1;
-        ws2.setSockOpt(raw, 65535, 4, (&one) -> (*const void), 4);
-        if (lt.isIPv6) {
-            ws2.setSockOpt(raw, ipprotoIpv6, ipv6V6Only, (&one) -> (*const void), 4);
-            if (ws2.bind(raw, (&sa6) -> (*const void), 28) != 0) {
-                sockClose(fd);
-                return Result<string>.error("http: bind failed");
-            }
-        } else {
-            if (ws2.bind(raw, (&sa4) -> (*const void), 16) != 0) {
-                sockClose(fd);
-                return Result<string>.error("http: bind failed");
-            }
-        }
-        if (ws2.listen(raw, 4096) != 0) {
-            sockClose(fd);
-            return Result<string>.error("http: listen failed");
-        }
-        if (lt.isIPv6) {
-            bound6: sockaddrIn6;
-            blen: i32 = 28;
-            if (ws2.getSockName(raw, (&bound6) -> (*void), &blen) == 0) sa6 = bound6;
-        } else {
-            bound4: sockaddrIn;
-            blen: i32 = 16;
-            if (ws2.getSockName(raw, (&bound4) -> (*void), &blen) == 0) sa4 = bound4;
-        }
-    }
-    if (!sockSetNonBlocking(fd)) {
-        sockClose(fd);
-        return Result<string>.error("http: failed to configure non-blocking listener");
-    }
-    resolved := lt.isIPv6
-        ? "[" + formatIPv6(sa6.addr) + "]:" + io.Sprint(ntohs(sa6.port) -> int)
-        : formatIPv4(sa4.addr) + ":" + io.Sprint(ntohs(sa4.port) -> int);
-    st.mutex.Lock();
-    if (st.closed || st.shuttingDown) {
-        st.mutex.Unlock();
-        sockClose(fd);
-        return Result<string>.error(ErrServerClosed);
-    }
-    if (st.fd >= 0) {
-        existing := st.boundAddr;
-        st.mutex.Unlock();
-        sockClose(fd);
-        return Result<string>.value(existing);
-    }
-    st.fd = fd;
-    st.isIPv6 = lt.isIPv6;
-    st.boundAddr = resolved;
-    st.mutex.Unlock();
-    return Result<string>.value(resolved);
+func (st *serverState) isClosed() bool {
+    st.mu.Lock(); defer st.mu.Unlock();
+    return st.closing;
 }
 
-func runHandlerSafely(h Handler, w ResponseWriter, r *Request) bool {
-    defer func() {
-        _ := recover();
-    }();
-    h.ServeHTTP(w, r);
+func (st *serverState) isShuttingDown() bool {
+    st.mu.Lock(); defer st.mu.Unlock();
+    return st.shuttingDown;
+}
+
+func (st *serverState) registerConn(stream net.TcpStream, maxConns int) (int, bool) {
+    st.mu.Lock();
+    if (st.closing || st.shuttingDown || (maxConns > 0 && st.activeConns >= maxConns)) {
+        st.mu.Unlock();
+        return 0, false;
+    }
+    st.nextConnId++;
+    id := st.nextConnId;
+    st.activeConns++;
+    st.activeStreams[id] = stream;
+    st.mu.Unlock();
+    return id, true;
+}
+
+func (st *serverState) markIdle(id int, stream net.TcpStream) bool {
+    st.mu.Lock();
+    if (st.closing || st.shuttingDown) {
+        st.mu.Unlock();
+        return false;
+    }
+    st.idleStreams[id] = stream;
+    st.mu.Unlock();
     return true;
 }
 
-func connRead(fd i64, tls *tlsConn, buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
-    if (tls != zero(*tlsConn)) return tls.read(buf, size, deadline, state, idle);
-    return sockRead(fd, buf, size, deadline, state, idle);
+func (st *serverState) clearIdle(id int) {
+    st.mu.Lock();
+    delete(st.idleStreams, id);
+    st.mu.Unlock();
 }
 
-func connWriteAll(fd i64, tls *tlsConn, data []i8, deadline int, state *serverState) bool {
-    if (tls != zero(*tlsConn)) return tls.writeAll(data, deadline, state);
-    return sockWriteAll(fd, data, deadline, state);
+func (st *serverState) unregisterConn(id int) {
+    toWake := []Waker{};
+    st.mu.Lock();
+    delete(st.idleStreams, id);
+    delete(st.activeStreams, id);
+    if (st.activeConns > 0) st.activeConns--;
+    if (st.activeConns == 0 && len(st.drainWakers) > 0) {
+        toWake = st.drainWakers;
+        st.drainWakers = []Waker{};
+    }
+    st.mu.Unlock();
+    for (i := 0; i < len(toWake); i++) {
+        toWake[i].wake();
+    }
 }
 
-func findHeaderEnd(buf []i8) int {
-    limit := len(buf) - 3;
-    for (i := 0; i < limit; i++) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') return i;
+struct drainFuture {
+    state *serverState;
+}
+
+func (f *drainFuture) poll(cx *Context) Poll<bool> {
+    st := f.state;
+    st.mu.Lock();
+    if (st.activeConns == 0) {
+        st.mu.Unlock();
+        return Poll<bool>.ready(true);
+    }
+    st.drainWakers.append(cx.Waker());
+    st.mu.Unlock();
+    return Poll<bool>.pending;
+}
+
+// ---- Panic-Safe Future Wrapper for Async Handlers ----
+
+func startHandlerSafely(dst *Future<Response>, h Handler, req *Request, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = h.Serve(req);
+    *panickedOut = false;
+}
+
+func pollResponseSafely(f *Future<Response>, cx *Context, panickedOut *bool) Poll<Response> {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    res := (*f).poll(cx);
+    *panickedOut = false;
+    return res;
+}
+
+struct safeHandlerFuture {
+    handler Handler;
+    req *Request;
+    started bool;
+    fut Future<Response>;
+    logFn Optional<func(string)>;
+}
+
+func (f *safeHandlerFuture) poll(cx *Context) Poll<Response> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startHandlerSafely(&f.fut, f.handler, f.req, &panicked);
+        if (panicked) {
+            if (f.logFn.hasValue()) f.logFn.unwrap()("http: handler panicked");
+            return Poll<Response>.ready(ErrorResponse(StatusInternalServerError, "500 internal server error"));
+        }
+    }
+    res := pollResponseSafely(&f.fut, cx, &panicked);
+    if (panicked) {
+        if (f.logFn.hasValue()) f.logFn.unwrap()("http: handler panicked");
+        return Poll<Response>.ready(ErrorResponse(StatusInternalServerError, "500 internal server error"));
+    }
+    return res;
+}
+
+func startStreamSafely(dst *Future<void>, producer func(*BodyWriter) Future<void>, w *BodyWriter, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = producer(w);
+    *panickedOut = false;
+}
+
+func pollVoidSafely(f *Future<void>, cx *Context, panickedOut *bool) Poll<void> {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    res := (*f).poll(cx);
+    *panickedOut = false;
+    return res;
+}
+
+struct safeStreamFuture {
+    producer func(*BodyWriter) Future<void>;
+    writer *BodyWriter;
+    started bool;
+    fut Future<void>;
+    logFn Optional<func(string)>;
+}
+
+func (f *safeStreamFuture) poll(cx *Context) Poll<void> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startStreamSafely(&f.fut, f.producer, f.writer, &panicked);
+        if (panicked) {
+            if (f.logFn.hasValue()) f.logFn.unwrap()("http: stream producer panicked");
+            return Poll<void>.ready;
+        }
+    }
+    res := pollVoidSafely(&f.fut, cx, &panicked);
+    if (panicked) {
+        if (f.logFn.hasValue()) f.logFn.unwrap()("http: stream producer panicked");
+        return Poll<void>.ready;
+    }
+    return res;
+}
+
+// ---- Connection Buffer & Transport Helpers ----
+
+struct connBuf {
+    data []i8;
+    head int;
+}
+
+func (b *connBuf) avail() int {
+    return len(b.data) - b.head;
+}
+
+func (b *connBuf) appendBytes(src []i8) {
+    for (i := 0; i < len(src); i++) {
+        b.data.append(src[i]);
+    }
+}
+
+func (b *connBuf) consume(n int) {
+    b.head += n;
+    if (b.head >= len(b.data)) {
+        b.data = []i8{};
+        b.head = 0;
+        return;
+    }
+    if (b.head >= 4096 && b.head * 2 >= len(b.data)) {
+        rem := []i8{};
+        for (i := b.head; i < len(b.data); i++) rem.append(b.data[i]);
+        b.data = rem;
+        b.head = 0;
+    }
+}
+
+func (b *connBuf) sliceString(relStart int, relEnd int) string {
+    s := b.head + relStart;
+    e := b.head + relEnd;
+    if (s >= e) return "";
+    return b.data[s:e] -> string;
+}
+
+// findHeaderEnd searches b.data[b.head:] for "\r\n\r\n" and returns its
+// offset relative to b.head, or -1 if not yet present.
+func (b *connBuf) findHeaderEnd() int {
+    n := len(b.data);
+    limit := n - 3;
+    for (i := b.head; i < limit; i++) {
+        if (b.data[i] == '\r' && b.data[i + 1] == '\n' && b.data[i + 2] == '\r' && b.data[i + 3] == '\n') {
+            return i - b.head;
+        }
     }
     return -1;
+}
+
+struct asyncConn {
+    tcp net.TcpStream;
+    tls *tlsConn;
+}
+
+async func connRead(c *asyncConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
+    if (c.tls != zero(*tlsConn)) {
+        return tlsReadAsync(c.tls, maxBytes, timeoutNs, state, idle).await();
+    }
+    if (state.isClosed() || (idle && state.isShuttingDown())) {
+        return Result<[]i8>.error(ErrServerClosed);
+    }
+    return tcpReadWithTimeout(c.tcp, maxBytes, timeoutNs).await();
+}
+
+async func connWriteAll(c *asyncConn, data []i8, timeoutNs int, state *serverState) Result<bool> {
+    if (len(data) == 0) return Result<bool>.value(true);
+    if (c.tls != zero(*tlsConn)) {
+        return tlsWriteAllAsync(c.tls, data, timeoutNs, state).await();
+    }
+    if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
+    w := tcpWriteWithTimeout(c.tcp, data, timeoutNs).await();
+    if (w.hasError()) return Result<bool>.error(w.error());
+    return Result<bool>.value(true);
+}
+
+async func connClose(c *asyncConn) {
+    if (c.tls != zero(*tlsConn)) {
+        tlsCloseAsync(c.tls).await();
+        c.tls = zero(*tlsConn);
+    }
+    c.tcp.Close();
 }
 
 struct connConfig {
@@ -679,428 +339,495 @@ struct connConfig {
     idleTimeout int;
     maxHeaderBytes int;
     maxBodyBytes int;
-    tlsCtx *tlsServerContext;
     errorLog Optional<func(string)>;
+    tlsCtx *tlsServerContext;
 }
 
-func nativeStreamWrite(fd i64, tlsPtr *void, data []i8, writeTimeout int, statePtr *void) bool {
-    tls := tlsPtr -> (*tlsConn);
-    state := statePtr -> (*serverState);
-    return connWriteAll(fd, tls, data, deadlineFor(writeTimeout), state);
+func makeErrorBytes(code int, msg string) []i8 {
+    res := ErrorResponse(code, msg);
+    return serializeResponseHead(&res, MethodGet, false, false);
 }
 
-func serveOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
-    req.RemoteAddr = remoteAddr;
+async func sendQuickError(c *asyncConn, code int, msg string, writeTimeout int, state *serverState) {
+    _ = connWriteAll(c, makeErrorBytes(code, msg), writeTimeout, state).await();
+}
+
+func prepareResponseWire(res Response, method string, keepAlive bool, chunked bool) ([]i8, bool) {
+    ka := keepAlive && !headerHasTokenPtr(&res.Header, "Connection", "close");
+    wire := serializeResponseHead(&res, method, ka, chunked);
+    return wire, ka;
+}
+
+async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
+    keepAlive := req.Proto == "HTTP/1.1";
+    if (headerHasTokenPtr(&req.Header, "Connection", "close")) keepAlive = false;
+    else if (req.Proto == "HTTP/1.0" && headerHasTokenPtr(&req.Header, "Connection", "keep-alive")) keepAlive = true;
+    if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
+
     req.Cancel = connCancel;
-    if (tls != zero(*tlsConn)) req.TLS = Optional<ConnectionState>.value(tls.state);
-
-    reqClose := headerHasTokenPtr(&req.Header, "connection", "close");
-    reqKeepAlive := headerHasTokenPtr(&req.Header, "connection", "keep-alive");
-    keepAlive := req.Proto == "HTTP/1.1" ? !reqClose : (reqKeepAlive && !reqClose);
-    if (state.isShuttingDown()) keepAlive = false;
-
-    rw: bufferedResponseWriter;
-    rw.isHead = req.Method == MethodHead;
-    rw.isHTTP10 = req.Proto == "HTTP/1.0";
-    rw.streamKeepAlive = keepAlive;
-    rw.streamFd = fd;
-    rw.streamWriteTimeout = cfg.writeTimeout;
-    rw.streamTLS = tls -> (*void);
-    rw.streamState = state -> (*void);
-    rw.streamWriteFn = Optional<func(i64, *void, []i8, int, *void) bool>.value(nativeStreamWrite);
-
-    ok := runHandlerSafely(cfg.handler, &rw, req);
-    if (!ok) {
-        if (logFn := cfg.errorLog.value()) logFn("http: panic serving " + remoteAddr);
-        keepAlive = false;
-        if (!rw.streamed) {
-            rw = bufferedResponseWriter{isHead: req.Method == MethodHead};
-            Error(&rw, "500 internal server error", StatusInternalServerError);
-        }
-    } else if (headerHasTokenPtr(&rw.header, "connection", "close")) {
-        keepAlive = false;
+    if (c.tls != zero(*tlsConn)) {
+        req.TLS = Optional<ConnectionState>.value(c.tls.state);
     }
-    if (rw.streamed) {
-        if (rw.isHTTP10 || rw.streamFailed) keepAlive = false;
-        if (!ok || !rw.finishStream()) return false;
-    } else {
-        respBytes := rw.serializeBytes(keepAlive);
-        writeDeadline := deadlineFor(cfg.writeTimeout);
-        if (!connWriteAll(fd, tls, respBytes, writeDeadline, state)) return false;
+
+    shf := safeHandlerFuture{handler: cfg.handler, req: req, logFn: cfg.errorLog};
+    res := shf.await();
+
+    if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
+
+    // Streaming / SSE response path.
+    if (res.stream.hasValue()) {
+        noBody := statusDisallowsBody(res.StatusCode > 0 ? res.StatusCode : StatusOK) || req.Method == MethodHead;
+        producer := res.stream.unwrap();
+        headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, !noBody);
+        keepAlive = finalKeep;
+        wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
+        if (wHead.hasError()) return false;
+        if (noBody) return keepAlive;
+
+        connPtr := c;
+        wt := cfg.writeTimeout;
+        stPtr := state;
+        writer := new(BodyWriter);
+        writer.sendFn = func(chunk []i8) Future<Result<bool>> {
+            return connWriteAll(connPtr, chunk, wt, stPtr);
+        };
+        ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
+        ssf.await();
+        if (writer.closed) return false;
+        term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        if (term.hasError()) return false;
+        return keepAlive;
     }
-    return keepAlive;
+
+    // Fast buffered response path: single write of status + headers + body.
+    wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, false);
+    wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
+    if (wRes.hasError()) return false;
+    return finalKeep;
 }
 
-func handleOneRequest(fd i64, tls *tlsConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *[]i8, chunk buffer<i8>, firstReq bool) bool {
-    if (state.isShuttingDown()) return false;
-    timeout := firstReq ? cfg.readTimeout : (cfg.idleTimeout > 0 ? cfg.idleTimeout : cfg.readTimeout);
-    readDeadline := deadlineFor(timeout);
-    headersChecked := false;
-    hdrEnd := -1;
-    expectedLen := -1;
-    isChunked := false;
-    reqLen := -1;
-    reqErr := "";
-    req: Request;
-    for (;;) {
-        if (len(*buf) > 0) {
-            if (!headersChecked) {
-                hdrEnd = findHeaderEnd(*buf);
-                if (hdrEnd < 0) {
-                    if (len(*buf) > cfg.maxHeaderBytes + 4) {
-                        reqErr = "http: request headers exceed size limit";
-                        break;
-                    }
-                } else {
-                    headersChecked = true;
-                    if (hdrEnd > cfg.maxHeaderBytes) {
-                        reqErr = "http: request headers exceed size limit";
-                        break;
-                    }
-                    hdrParsed := parseRequestHeaders((*buf)[:hdrEnd + 4] -> string);
-                    if (hdrParsed.hasError()) { reqErr = hdrParsed.error(); break; }
-                    req = hdrParsed.unwrap();
-                    transfer := lower(headerGet(&req.Header, "transfer-encoding"));
-                    length := headerGet(&req.Header, "content-length");
-                    if (transfer != "") {
-                        if (transfer != "chunked" || length != "") {
-                            reqErr = "http: unsupported or conflicting transfer encoding";
-                            break;
-                        }
-                        isChunked = true;
-                    } else if (length != "") {
-                        cnt := decimal(length);
-                        if (cnt.hasError()) { reqErr = cnt.error(); break; }
-                        n := cnt.unwrap();
-                        if (n > cfg.maxBodyBytes) {
-                            reqErr = "http: request body exceeds size limit";
-                            break;
-                        }
-                        expectedLen = hdrEnd + 4 + n;
-                    } else {
-                        expectedLen = hdrEnd + 4;
-                    }
-                    // Only send 100 Continue for HTTP/1.1 after header and body-limit validation succeeds.
-                    if (req.Proto == "HTTP/1.1" && lower(headerGet(&req.Header, "expect")) == "100-continue") {
-                        contBytes := "HTTP/1.1 100 Continue\r\n\r\n" -> []i8;
-                        if (!connWriteAll(fd, tls, contBytes, deadlineFor(cfg.writeTimeout), state)) return false;
-                    }
-                }
-            }
-            if (headersChecked) {
-                if (!isChunked) {
-                    if (len(*buf) >= expectedLen) { reqLen = expectedLen; break; }
-                } else {
-                    offset := hdrEnd + 4;
-                    chunks := chunkEnd((*buf)[offset:] -> string);
-                    if (chunks.hasError()) { reqErr = chunks.error(); break; }
-                    n := chunks.unwrap();
-                    if (n < 0) {
-                        if (len(*buf) - offset > cfg.maxBodyBytes) {
-                            reqErr = "http: request body exceeds size limit";
-                            break;
-                        }
-                    } else {
-                        if (n > cfg.maxBodyBytes) {
-                            reqErr = "http: request body exceeds size limit";
-                            break;
-                        }
-                        reqLen = offset + n;
-                        break;
-                    }
-                }
-            }
+async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *connBuf, firstReq bool) bool {
+    // 1. Read request headers.
+    readDeadline := 0;
+    markedIdle := false;
+    if (buf.avail() == 0) {
+        waitTimeout := cfg.readTimeout;
+        if (!firstReq) {
+            if (cfg.idleTimeout > 0) waitTimeout = cfg.idleTimeout;
+            if (!state.markIdle(connId, c.tcp)) return false;
+            markedIdle = true;
         }
-        idle := len(*buf) == 0;
-        n := connRead(fd, tls, chunk, 16384, readDeadline, state, idle);
-        if (n <= 0) return false;
-        for (k := 0; k < n; k++) (*buf).append(chunk[k]);
+        chunkRes := connRead(c, 16384, waitTimeout, state, !firstReq).await();
+        if (markedIdle) state.clearIdle(connId);
+        if (chunkRes.hasError()) return false;
+        chunk := chunkRes.unwrap();
+        if (len(chunk) == 0) return false;
+        buf.appendBytes(chunk);
+        if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
+    } else {
+        if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
     }
-    if (reqErr != "") {
-        status := index(reqErr, "exceeds size limit") >= 0 ? StatusRequestEntityTooLarge : StatusBadRequest;
-        errWire := "HTTP/1.1 " + io.Sprint(status) + " " + StatusText(status) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
+
+    headEnd := buf.findHeaderEnd();
+    for (headEnd < 0) {
+        if (cfg.maxHeaderBytes > 0 && buf.avail() > cfg.maxHeaderBytes) {
+            sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
+            return false;
+        }
+        rem := remainingTimeoutNs(readDeadline);
+        if (rem < 0) {
+            sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+            return false;
+        }
+        chunkRes := connRead(c, 16384, rem, state, false).await();
+        if (chunkRes.hasError()) {
+            if (chunkRes.error() == "http: timeout exceeded") {
+                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+            }
+            return false;
+        }
+        chunk := chunkRes.unwrap();
+        if (len(chunk) == 0) return false;
+        buf.appendBytes(chunk);
+        headEnd = buf.findHeaderEnd();
+    }
+
+    if (cfg.maxHeaderBytes > 0 && headEnd > cfg.maxHeaderBytes) {
+        sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
         return false;
     }
-    bodyStart := hdrEnd + 4;
-    if (isChunked) {
-        decoded := unchunk((*buf)[bodyStart:reqLen] -> string);
-        if (decoded.hasError()) {
-            errWire := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return false;
-        }
-        req.Body = decoded.unwrap();
-        if (len(req.Body) > cfg.maxBodyBytes) {
-            errWire := "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            connWriteAll(fd, tls, errWire -> []i8, deadlineFor(cfg.writeTimeout), state);
-            return false;
-        }
-    } else if (reqLen > bodyStart) {
-        req.Body = (*buf)[bodyStart:reqLen] -> string;
+
+    headerStr := buf.sliceString(0, headEnd);
+    reqRes := parseRequestHeaders(headerStr);
+    if (reqRes.hasError()) {
+        sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+        return false;
     }
-    if (reqLen < len(*buf)) {
-        *buf = (*buf)[reqLen:];
-    } else {
-        *buf = []i8{};
+    req := new(Request);
+    *req = reqRes.unwrap();
+    req.RemoteAddr = remoteAddr;
+
+    bodyStart := headEnd + 4;
+    teValues := headerValues(&req.Header, "Transfer-Encoding");
+    clValues := headerValues(&req.Header, "Content-Length");
+    if (len(teValues) > 0 && len(clValues) > 0) {
+        sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+        return false;
     }
 
-    return serveOneRequest(fd, tls, remoteAddr, connCancel, cfg, state, &req);
+    if (len(teValues) > 0) {
+        if (len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+            sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+            return false;
+        }
+        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue")) {
+            _ = connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        }
+        for (;;) {
+            bodyText := buf.sliceString(bodyStart, buf.avail());
+            cc := chunkEnd(bodyText);
+            if (cc.hasError()) {
+                sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                return false;
+            }
+            consumed := cc.unwrap();
+            if (consumed >= 0) {
+                decRes := unchunk(bodyText[:consumed]);
+                if (decRes.hasError()) {
+                    sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                    return false;
+                }
+                decoded := decRes.unwrap();
+                if (cfg.maxBodyBytes > 0 && len(decoded) > cfg.maxBodyBytes) {
+                    sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
+                    return false;
+                }
+                req.Body = decoded;
+                buf.consume(bodyStart + consumed);
+                return serveOneRequest(c, connCancel, cfg, state, req).await();
+            }
+            if (cfg.maxBodyBytes > 0 && buf.avail() - bodyStart > cfg.maxBodyBytes * 2 + 1024) {
+                sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
+                return false;
+            }
+            rem := remainingTimeoutNs(readDeadline);
+            if (rem < 0) {
+                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                return false;
+            }
+            chunkRes := connRead(c, 16384, rem, state, false).await();
+            if (chunkRes.hasError()) {
+                if (chunkRes.error() == "http: timeout exceeded") {
+                    sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                }
+                return false;
+            }
+            chunk := chunkRes.unwrap();
+            if (len(chunk) == 0) return false;
+            buf.appendBytes(chunk);
+        }
+    }
+
+    if (len(clValues) > 0) {
+        clRes := parseContentLength(clValues);
+        if (clRes.hasError()) {
+            sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+            return false;
+        }
+        length := clRes.unwrap();
+        if (cfg.maxBodyBytes > 0 && length > cfg.maxBodyBytes) {
+            sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
+            return false;
+        }
+        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() < bodyStart + length) {
+            _ = connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        }
+        totalNeeded := bodyStart + length;
+        for (buf.avail() < totalNeeded) {
+            rem := remainingTimeoutNs(readDeadline);
+            if (rem < 0) {
+                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                return false;
+            }
+            want := totalNeeded - buf.avail();
+            if (want > 65536) want = 65536;
+            if (want < 4096) want = 4096;
+            chunkRes := connRead(c, want, rem, state, false).await();
+            if (chunkRes.hasError()) {
+                if (chunkRes.error() == "http: timeout exceeded") {
+                    sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                }
+                return false;
+            }
+            chunk := chunkRes.unwrap();
+            if (len(chunk) == 0) return false;
+            buf.appendBytes(chunk);
+        }
+        if (length > 0) {
+            req.Body = buf.sliceString(bodyStart, totalNeeded);
+        }
+        buf.consume(totalNeeded);
+        return serveOneRequest(c, connCancel, cfg, state, req).await();
+    }
+
+    buf.consume(bodyStart);
+    return serveOneRequest(c, connCancel, cfg, state, req).await();
 }
 
-func handleConnection(fd i64, remoteAddr string, cfg connConfig, state *serverState) {
-    defer state.addConn(-1);
-    defer sockClose(fd);
-    connCancel: Cancellation;
-    connCancelPtr := &connCancel;
-    defer connCancelPtr.Cancel();
-    tls := zero(*tlsConn);
-    tlsPtr := &tls;
-    defer func() { if (*tlsPtr != zero(*tlsConn)) (*tlsPtr).close(); }();
+async func handleConnection(connId int, stream net.TcpStream, cfg *connConfig, state *serverState) bool {
+    conn := new(asyncConn);
+    conn.tcp = stream;
+    connCancel := new(Cancellation);
+    remoteAddr := stream.RemoteAddr();
 
     if (cfg.tlsCtx != zero(*tlsServerContext)) {
-        hsDeadline := deadlineFor(cfg.readTimeout > 0 ? cfg.readTimeout : 10 * time.Second);
-        res := tlsAcceptConn(cfg.tlsCtx, fd, hsDeadline, state);
-        if (res.hasError()) {
-            if (logFn := cfg.errorLog.value()) logFn("http: TLS handshake error from " + remoteAddr + ": " + res.error());
-            return;
+        hsTimeout := cfg.readTimeout > 0 ? cfg.readTimeout : 15 * time.Second;
+        tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
+        if (tRes.hasError()) {
+            if (cfg.errorLog.hasValue() && tRes.error() != ErrServerClosed) {
+                cfg.errorLog.unwrap()("http: TLS handshake: " + tRes.error());
+            }
+            connCancel.Cancel();
+            stream.Close();
+            state.unregisterConn(connId);
+            return false;
         }
-        tls = res.unwrap();
+        conn.tls = tRes.unwrap();
     }
 
-    buf := []i8{};
-    chunk: [16384]i8;
+    buf := new(connBuf);
+    buf.data = []i8{};
     firstReq := true;
     for (;;) {
-        if (!handleOneRequest(fd, tls, remoteAddr, &connCancel, &cfg, state, &buf, chunk.data, firstReq)) return;
+        if (state.isClosed()) break;
+        if (state.isShuttingDown() && buf.avail() == 0) break;
+        keep := handleOneRequest(connId, conn, remoteAddr, connCancel, cfg, state, buf, firstReq).await();
+        if (!keep) break;
         firstReq = false;
     }
+
+    connCancel.Cancel();
+    connClose(conn).await();
+    state.unregisterConn(connId);
+    return true;
 }
 
-maxConcurrentConns: const int = 1024;
+// ---- Server Lifecycle: Listen, Serve, Close, Shutdown ----
 
-func trySpawnWorker(job func()) (int, bool) {
-    defer func() {
-        _ := recover();
-    }();
-    return threads.Spawn(job), true;
-}
-
-func reapFinishedWorkers(workers *[]int) {
-    i := 0;
-    for (i < len(*workers)) {
-        if (threads.IsDone((*workers)[i])) {
-            threads.Await((*workers)[i]);
-            (*workers).remove(i);
-        } else {
-            i++;
-        }
-    }
-}
-
-func awaitAllWorkers(workers *[]int) {
-    for (len(*workers) > 0) {
-        last := len(*workers) - 1;
-        threads.Await((*workers)[last]);
-        (*workers).remove(last);
-    }
-}
-
-func (st *serverState) startServing() (i64, bool, string) {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    if (st.serving) return -1, false, "http: server already serving";
-    if (st.shuttingDown || st.closed || st.fd < 0) return -1, false, ErrServerClosed;
-    st.serving = true;
-    return st.fd, st.isIPv6, "";
-}
-
-func (st *serverState) setTLSCtx(ctx *tlsServerContext) {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.tlsCtx = ctx;
-}
-
-func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
+func serverListen(s *Server) Result<string> {
     st := ensureServerState(s);
-    listenRes := serverListen(s);
-    if (listenRes.hasError()) return Result<bool>.error(listenRes.error());
+    st.mu.Lock();
+    if (st.closing) {
+        st.mu.Unlock();
+        return Result<string>.error(ErrServerClosed);
+    }
+    if (st.hasListener) {
+        addr := st.boundAddr;
+        st.mu.Unlock();
+        return Result<string>.value(addr);
+    }
+    st.mu.Unlock();
 
-    lfd, isIPv6, startErr := st.startServing();
-    if (startErr != "") return Result<bool>.error(startErr);
+    addr := s.Addr != "" ? s.Addr : ":80";
+    lRes := net.Listen(addr);
+    if (lRes.hasError()) return Result<string>.error(lRes.error());
+    listener := lRes.unwrap();
+    bound := listener.Addr();
 
-    tlsCtx := zero(*tlsServerContext);
-    tlsCtxPtr := &tlsCtx;
-    workers := []int{};
-    workersPtr := &workers;
-    defer func() {
-        st.mutex.Lock();
-        st.serving = false;
-        fdToClose := st.fd;
-        st.fd = -1;
-        st.listenerClosing = fdToClose >= 0;
-        st.mutex.Unlock();
-        if (fdToClose >= 0) sockClose(fdToClose);
-        st.mutex.Lock();
-        st.listenerClosing = false;
-        st.tlsCtx = zero(*tlsServerContext);
-        st.mutex.Unlock();
-        awaitAllWorkers(workersPtr);
-        if (*tlsCtxPtr != zero(*tlsServerContext)) (*tlsCtxPtr).close();
-    }();
+    st.mu.Lock();
+    if (st.closing) {
+        st.mu.Unlock();
+        listener.Close();
+        return Result<string>.error(ErrServerClosed);
+    }
+    if (st.hasListener) {
+        existing := st.boundAddr;
+        st.mu.Unlock();
+        listener.Close();
+        return Result<string>.value(existing);
+    }
+    st.listener = listener;
+    st.hasListener = true;
+    st.boundAddr = bound;
+    st.mu.Unlock();
+    return Result<string>.value(bound);
+}
 
+async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
+    st := ensureServerState(s);
+
+    tlsCtx: *tlsServerContext = zero(*tlsServerContext);
     if (useTLS) {
         ctxRes := newTLSServerContext(s.TLSConfig, certFile, keyFile);
-        if (ctxRes.hasError()) {
-            st.markClosed();
-            return Result<bool>.error(ctxRes.error());
-        }
+        if (ctxRes.hasError()) return Result<bool>.error(ctxRes.error());
         tlsCtx = ctxRes.unwrap();
-        st.setTLSCtx(tlsCtx);
     }
 
-    handler := s.Handler;
-    if (handler == null) handler = &DefaultServeMux;
-    cfg := connConfig{
-        handler: handler,
-        readTimeout: s.ReadTimeout,
-        writeTimeout: s.WriteTimeout,
-        idleTimeout: s.IdleTimeout,
-        maxHeaderBytes: s.MaxHeaderBytes > 0 ? s.MaxHeaderBytes : 65536,
-        maxBodyBytes: s.MaxBodyBytes > 0 ? s.MaxBodyBytes : 16777216,
-        tlsCtx: tlsCtx,
-        errorLog: s.ErrorLog
-    };
-    maxConns := s.MaxConnections > 0 ? s.MaxConnections : maxConcurrentConns;
+    st.mu.Lock();
+    if (st.closing || st.shuttingDown) {
+        st.mu.Unlock();
+        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+        return Result<bool>.error(ErrServerClosed);
+    }
+    if (st.serving) {
+        st.mu.Unlock();
+        if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+        return Result<bool>.error("http: Server already serving");
+    }
+    if (!st.hasListener) {
+        st.mu.Unlock();
+        lRes := serverListen(s);
+        if (lRes.hasError()) {
+            if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+            return Result<bool>.error(lRes.error());
+        }
+        st.mu.Lock();
+        if (st.closing || st.shuttingDown || !st.hasListener) {
+            st.mu.Unlock();
+            if (tlsCtx != zero(*tlsServerContext)) tlsCtx.close();
+            return Result<bool>.error(ErrServerClosed);
+        }
+    }
+    st.serving = true;
+    st.tlsCtx = tlsCtx;
+    listener := st.listener;
+    st.mu.Unlock();
+
+    handler := s.Handler != null ? s.Handler : NotFoundHandler();
+    maxHeader := s.MaxHeaderBytes > 0 ? s.MaxHeaderBytes : 65536;
+    maxBody := s.MaxBodyBytes > 0 ? s.MaxBodyBytes : 16 * 1024 * 1024;
+    maxConns := s.MaxConnections > 0 ? s.MaxConnections : 4096;
+
+    cfg := new(connConfig);
+    cfg.handler = handler;
+    cfg.readTimeout = s.ReadTimeout;
+    cfg.writeTimeout = s.WriteTimeout;
+    cfg.idleTimeout = s.IdleTimeout;
+    cfg.maxHeaderBytes = maxHeader;
+    cfg.maxBodyBytes = maxBody;
+    cfg.errorLog = s.ErrorLog;
+    cfg.tlsCtx = tlsCtx;
 
     for (;;) {
-        reapFinishedWorkers(&workers);
-        if (st.isShuttingDown()) return Result<bool>.error(ErrServerClosed);
-
-        ready := sockPoll(lfd, true, false, 20);
-        if (ready <= 0) continue;
-
-        clientFd: i64 = -1;
-        peerAddr := "";
-        @target(linux, macos) {
-            if (isIPv6) {
-                peer6: sockaddrIn6;
-                plen: u32 = 28;
-                raw := extern.accept(lfd -> i32, (&peer6) -> (*void), &plen);
-                if (raw < 0) continue;
-                @target(macos) {
-                    one: i32 = 1;
-                    extern.setsockopt(raw, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
-                }
-                clientFd = raw -> i64;
-                peerAddr = "[" + formatIPv6(peer6.addr) + "]:" + io.Sprint(ntohs(peer6.port) -> int);
-            } else {
-                peer: sockaddrIn;
-                plen: u32 = 16;
-                raw := extern.accept(lfd -> i32, (&peer) -> (*void), &plen);
-                if (raw < 0) continue;
-                @target(macos) {
-                    one: i32 = 1;
-                    extern.setsockopt(raw, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
-                }
-                clientFd = raw -> i64;
-                peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
-            }
-        }
-        @target(windows) {
-            if (isIPv6) {
-                peer6: sockaddrIn6;
-                plen: i32 = 28;
-                raw := ws2.accept(lfd -> u64, (&peer6) -> (*void), &plen);
-                if (raw == (0xffffffffffffffff -> u64)) continue;
-                clientFd = raw -> i64;
-                peerAddr = "[" + formatIPv6(peer6.addr) + "]:" + io.Sprint(ntohs(peer6.port) -> int);
-            } else {
-                peer: sockaddrIn;
-                plen: i32 = 16;
-                raw := ws2.accept(lfd -> u64, (&peer) -> (*void), &plen);
-                if (raw == (0xffffffffffffffff -> u64)) continue;
-                clientFd = raw -> i64;
-                peerAddr = formatIPv4(peer.addr) + ":" + io.Sprint(ntohs(peer.port) -> int);
-            }
-        }
-        if (!sockSetNonBlocking(clientFd)) {
-            sockClose(clientFd);
+        if (st.isClosed() || st.isShuttingDown()) break;
+        accRes := listener.Accept().await();
+        if (accRes.hasError()) {
+            if (st.isClosed() || st.isShuttingDown() || accRes.error() == "net: listener closed") break;
+            if (s.ErrorLog.hasValue()) s.ErrorLog.unwrap()("http: accept: " + accRes.error());
+            asyncio.Sleep(5 * time.Millisecond).await();
             continue;
         }
-        sockSetNoDelay(clientFd);
-        reapFinishedWorkers(&workers);
-        if (len(workers) >= maxConns) {
-            sockClose(clientFd);
-            continue;
-        }
-        st.addConn(1);
-        cfd := clientFd;
-        paddr := peerAddr;
-        ccfg := cfg;
-        stp := st;
-        wid, ok := trySpawnWorker(func() { handleConnection(cfd, paddr, ccfg, stp); });
+        stream := accRes.unwrap();
+        connId, ok := st.registerConn(stream, maxConns);
         if (!ok) {
-            st.addConn(-1);
-            sockClose(cfd);
+            stream.Close();
             continue;
         }
-        workers.append(wid);
+        _ = runtime.Spawn<bool>(handleConnection(connId, stream, cfg, st));
     }
+
+    // Wait for all connection coroutines to finish before freeing tlsCtx.
+    df := drainFuture{state: st};
+    _ = df.await();
+
+    st.mu.Lock();
+    st.serving = false;
+    ctxToFree := st.tlsCtx;
+    st.tlsCtx = zero(*tlsServerContext);
+    st.mu.Unlock();
+    if (ctxToFree != zero(*tlsServerContext)) ctxToFree.close();
+
+    return Result<bool>.error(ErrServerClosed);
 }
 
-func (st *serverState) closeIdleListener(closeAll bool) {
-    lfd: i64 = -1;
-    lfdPtr := &lfd;
-    defer func() {
-        if (*lfdPtr >= 0) {
-            sockClose(*lfdPtr);
-            st.clearListenerClosing();
-        }
-    }();
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    if (closeAll) st.setClosedLocked();
-    else st.setShuttingDownLocked();
-    if (!st.serving && st.fd >= 0) {
-        *lfdPtr = st.fd;
-        st.fd = -1;
-        st.listenerClosing = true;
-    }
+func serverServe(s *Server, useTLS bool, certFile string, keyFile string) Future<Result<bool>> {
+    return serverServeAsync(s, useTLS, certFile, keyFile);
 }
 
-func (st *serverState) markClosed() {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.setClosedLocked();
-}
-
-func (st *serverState) clearListenerClosing() {
-    st.mutex.Lock();
-    defer st.mutex.Unlock();
-    st.listenerClosing = false;
+func serverServeListener(listener net.TcpListener, handler Handler) Future<Result<bool>> {
+    s := NewServer(listener.Addr(), handler);
+    st := ensureServerState(s);
+    st.mu.Lock();
+    st.listener = listener;
+    st.hasListener = true;
+    st.boundAddr = listener.Addr();
+    st.mu.Unlock();
+    return serverServeAsync(s, false, "", "");
 }
 
 func serverClose(s *Server) Result<bool> {
     st := ensureServerState(s);
-    st.closeIdleListener(true);
-    for (st.hasOpenListener()) {
-        time.Sleep(2 * time.Millisecond);
+    hasL := false;
+    listener: net.TcpListener;
+    toClose := []net.TcpStream{};
+
+    st.mu.Lock();
+    st.closing = true;
+    st.shuttingDown = true;
+    if (st.hasListener) {
+        hasL = true;
+        listener = st.listener;
+        st.hasListener = false;
+    }
+    for (_, stream := range st.activeStreams) {
+        toClose.append(stream);
+    }
+    st.mu.Unlock();
+
+    if (hasL) listener.Close();
+    for (i := 0; i < len(toClose); i++) {
+        toClose[i].Close();
     }
     return Result<bool>.value(true);
 }
 
-func serverShutdown(s *Server, timeout int) Result<bool> {
+async func serverShutdownAsync(s *Server, timeout int) Result<bool> {
     st := ensureServerState(s);
-    st.closeIdleListener(false);
-    deadline := deadlineFor(timeout);
-    for (st.hasOpenListener() || st.activeCount() > 0) {
-        if (deadline > 0 && time.Monotonic() >= deadline) {
-            st.markClosed();
-            return Result<bool>.error("http: shutdown timeout exceeded");
-        }
-        time.Sleep(5 * time.Millisecond);
+    hasL := false;
+    listener: net.TcpListener;
+    idleToClose := []net.TcpStream{};
+
+    st.mu.Lock();
+    st.shuttingDown = true;
+    if (st.hasListener) {
+        hasL = true;
+        listener = st.listener;
+        st.hasListener = false;
     }
-    st.markClosed();
+    for (_, stream := range st.idleStreams) {
+        idleToClose.append(stream);
+    }
+    st.idleStreams = make(map[int]net.TcpStream);
+    st.mu.Unlock();
+
+    if (hasL) listener.Close();
+    for (i := 0; i < len(idleToClose); i++) {
+        idleToClose[i].Close();
+    }
+
+    df := drainFuture{state: st};
+    if (timeout <= 0) {
+        _ = df.await();
+        _ = serverClose(s);
+        return Result<bool>.value(true);
+    }
+    res := asyncio.Timeout<bool>(timeout, df).await();
+    _ = serverClose(s);
+    if (res.hasError()) return Result<bool>.error("http: shutdown timeout exceeded");
     return Result<bool>.value(true);
+}
+
+func serverShutdown(s *Server, timeout int) Future<Result<bool>> {
+    return serverShutdownAsync(s, timeout);
+}
+
+async func runHandlerWithTimeoutAsync(req *Request, next Next, timeoutNs int) Response {
+    if (timeoutNs <= 0) return next.Run(req).await();
+    r := asyncio.Timeout<Response>(timeoutNs, next.Run(req)).await();
+    if (r.hasError()) return ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
+    return r.unwrap();
+}
+
+func runHandlerWithTimeout(req *Request, next Next, timeoutNs int) Future<Response> {
+    return runHandlerWithTimeoutAsync(req, next, timeoutNs);
 }

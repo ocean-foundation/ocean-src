@@ -47,10 +47,10 @@ func (c Cookie) String() string {
     return out;
 }
 
-// SetCookie adds a Set-Cookie header to the provided ResponseWriter.
-func SetCookie(w ResponseWriter, cookie Cookie) {
+// SetCookie adds a Set-Cookie header to the provided Response.
+func SetCookie(r *Response, cookie Cookie) {
     val := cookie.String();
-    if (val != "") w.Header().Add("Set-Cookie", val);
+    if (val != "") r.Header.Add("Set-Cookie", val);
 }
 
 // ParseCookies parses a Cookie request header into individual cookies.

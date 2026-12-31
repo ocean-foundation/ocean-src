@@ -300,6 +300,12 @@ func unlockHandle(h *sockHandle) { sockLocks[h.stripe].Unlock(); }
 // TcpStream is an async TCP connection.
 struct TcpStream {
     @private handle *sockHandle;
+    @private remoteAddr string;
+}
+
+// RemoteAddr returns the peer's "ip:port" address, or "" if unknown.
+func (s TcpStream) RemoteAddr() string {
+    return s.remoteAddr;
 }
 
 // TcpListener accepts incoming async TCP connections.
@@ -430,13 +436,12 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     fd := f.handle.fd;
 
     clientFd := -1;
+    sa: sockaddrIn;
     @target(linux, macos) {
-        sa: sockaddrIn;
         slen: u32 = 16;
         clientFd = extern.accept(fd -> i32, (&sa) -> (*void), &slen) -> int;
     }
     @target(windows) {
-        sa: sockaddrIn;
         slen: i32 = 16;
         raw := ws2.accept(fd -> u64, (&sa) -> (*void), &slen);
         if (raw != (~(0 -> u64))) clientFd = raw -> int;
@@ -447,13 +452,20 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             closeRawSock(clientFd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
         }
+        one: i32 = 1;
+        @target(linux, macos) {
+            _ = extern.setsockopt(clientFd -> i32, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
+        }
         @target(macos) {
-            one: i32 = 1;
             _ = extern.setsockopt(clientFd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
         }
+        @target(windows) {
+            _ = ws2.setSockOpt(clientFd -> u64, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
+        }
+        peer := formatIPv4(sa.addr) + ":" + io.Sprint(ntohs(sa.port) -> int);
         ch := newSockHandle(clientFd);
         cx.ioCalls++;
-        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, peer}));
     }
     err := lastSockErr();
     if (isWouldBlock(err)) {
@@ -525,7 +537,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (rc == 0) {
             ch := newSockHandle(fd);
             cx.ioCalls++;
-            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.addr}));
         }
         err := lastSockErr();
         if (isInProgress(err)) {
@@ -564,7 +576,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     ch := newSockHandle(f.fd);
     f.fd = -1;
     cx.ioCalls++;
-    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch}));
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{ch, f.addr}));
 }
 
 // Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").

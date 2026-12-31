@@ -1,6 +1,8 @@
 @target(native)
 package http;
 
+import "asyncio";
+import "net";
 import "sync";
 import "time";
 
@@ -46,7 +48,7 @@ tls13ProtoVersion: const int = 0x0304;
     extern void SSL_CTX_set_verify(*void ctx, i32 mode, *void callback);
     extern *void SSL_new(*void ctx);
     extern void SSL_free(*void ssl);
-    extern i32 SSL_set_fd(*void ssl, i32 fd);
+    extern void SSL_set_bio(*void ssl, *void rbio, *void wbio);
     extern i32 SSL_accept(*void ssl);
     extern i32 SSL_read(*void ssl, buffer<i8> buf, i32 num);
     extern i32 SSL_write(*void ssl, buffer<const i8> buf, i32 num);
@@ -60,8 +62,13 @@ tls13ProtoVersion: const int = 0x0304;
     extern cLong SSL_get_verify_result(*void ssl);
     extern *void SSL_get0_peer_certificate(*void ssl);
     extern void X509_free(*void a);
+    extern *void BIO_s_mem();
+    extern *void BIO_new(*void kind);
     extern *void BIO_new_mem_buf(buffer<const i8> buf, i32 length);
     extern i32 BIO_free(*void a);
+    extern i32 BIO_read(*void b, buffer<i8> data, i32 dlen);
+    extern i32 BIO_write(*void b, buffer<const i8> data, i32 dlen);
+    extern uint BIO_ctrl_pending(*void b);
     extern *void PEM_read_bio_X509(*void bp, *void x, *void cb, *void u);
     extern *void PEM_read_bio_PrivateKey(*void bp, *void x, *void cb, *void u);
     extern void EVP_PKEY_free(*void pkey);
@@ -86,7 +93,7 @@ struct opensslAPI {
     ctxSetVerify extern func(*void, i32, *void) void;
     sslNew extern func(*void) *void;
     sslFree extern func(*void) void;
-    sslSetFd extern func(*void, i32) i32;
+    sslSetBio extern func(*void, *void, *void) void;
     sslAccept extern func(*void) i32;
     sslRead extern func(*void, buffer<i8>, i32) i32;
     sslWrite extern func(*void, buffer<const i8>, i32) i32;
@@ -101,8 +108,13 @@ struct opensslAPI {
     sslGetPeerCert extern func(*void) *void;
     peerCertOwned bool;
     x509Free extern func(*void) void;
+    bioSMem extern func() *void;
+    bioNew extern func(*void) *void;
     bioNewMemBuf extern func(buffer<const i8>, i32) *void;
     bioFree extern func(*void) i32;
+    bioRead extern func(*void, buffer<i8>, i32) i32;
+    bioWrite extern func(*void, buffer<const i8>, i32) i32;
+    bioCtrlPending extern func(*void) uint;
     pemReadBioX509 extern func(*void, *void, *void, *void) *void;
     pemReadBioPrivateKey extern func(*void, *void, *void, *void) *void;
     evpPkeyFree extern func(*void) void;
@@ -173,7 +185,7 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.ctxSetVerify = &extern.SSL_CTX_set_verify;
         sslProcs.sslNew = &extern.SSL_new;
         sslProcs.sslFree = &extern.SSL_free;
-        sslProcs.sslSetFd = &extern.SSL_set_fd;
+        sslProcs.sslSetBio = &extern.SSL_set_bio;
         sslProcs.sslAccept = &extern.SSL_accept;
         sslProcs.sslRead = &extern.SSL_read;
         sslProcs.sslWrite = &extern.SSL_write;
@@ -188,8 +200,13 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.sslGetPeerCert = &extern.SSL_get0_peer_certificate;
         sslProcs.peerCertOwned = false;
         sslProcs.x509Free = &extern.X509_free;
+        sslProcs.bioSMem = &extern.BIO_s_mem;
+        sslProcs.bioNew = &extern.BIO_new;
         sslProcs.bioNewMemBuf = &extern.BIO_new_mem_buf;
         sslProcs.bioFree = &extern.BIO_free;
+        sslProcs.bioRead = &extern.BIO_read;
+        sslProcs.bioWrite = &extern.BIO_write;
+        sslProcs.bioCtrlPending = &extern.BIO_ctrl_pending;
         sslProcs.pemReadBioX509 = &extern.PEM_read_bio_X509;
         sslProcs.pemReadBioPrivateKey = &extern.PEM_read_bio_PrivateKey;
         sslProcs.evpPkeyFree = &extern.EVP_PKEY_free;
@@ -307,7 +324,7 @@ func loadOpenSSL() bool {
         pSetVerify := lookupSym(handle, "SSL_CTX_set_verify");
         pSslNew := lookupSym(handle, "SSL_new");
         pSslFree := lookupSym(handle, "SSL_free");
-        pSetFd := lookupSym(handle, "SSL_set_fd");
+        pSetBio := lookupSym(handle, "SSL_set_bio");
         pAccept := lookupSym(handle, "SSL_accept");
         pRead := lookupSym(handle, "SSL_read");
         pWrite := lookupSym(handle, "SSL_write");
@@ -316,13 +333,24 @@ func loadOpenSSL() bool {
         pVer := lookupSym(handle, "SSL_version");
         pSni := lookupSym(handle, "SSL_get_servername");
         pVerRes := lookupSym(handle, "SSL_get_verify_result");
+
+        cryptoHandle := openPairedCryptoLib(name);
+        pBioSMem := lookupCryptoSym(handle, cryptoHandle, "BIO_s_mem");
+        pBioNew := lookupCryptoSym(handle, cryptoHandle, "BIO_new");
+        pBioFree := lookupCryptoSym(handle, cryptoHandle, "BIO_free");
+        pBioRead := lookupCryptoSym(handle, cryptoHandle, "BIO_read");
+        pBioWrite := lookupCryptoSym(handle, cryptoHandle, "BIO_write");
+        pBioPending := lookupCryptoSym(handle, cryptoHandle, "BIO_ctrl_pending");
+
         if ((pMethod -> int) == 0 || (pCtxNew -> int) == 0 || (pCtxFree -> int) == 0 ||
             (pCert -> int) == 0 || (pKey -> int) == 0 || (pCheck -> int) == 0 ||
             (pCtrl -> int) == 0 || (pVerifyLoc -> int) == 0 || (pSetVerify -> int) == 0 ||
-            (pSslNew -> int) == 0 || (pSslFree -> int) == 0 || (pSetFd -> int) == 0 ||
+            (pSslNew -> int) == 0 || (pSslFree -> int) == 0 || (pSetBio -> int) == 0 ||
             (pAccept -> int) == 0 || (pRead -> int) == 0 || (pWrite -> int) == 0 ||
             (pShut -> int) == 0 || (pErr -> int) == 0 || (pVer -> int) == 0 ||
-            (pSni -> int) == 0 || (pVerRes -> int) == 0) {
+            (pSni -> int) == 0 || (pVerRes -> int) == 0 ||
+            (pBioSMem -> int) == 0 || (pBioNew -> int) == 0 || (pBioFree -> int) == 0 ||
+            (pBioRead -> int) == 0 || (pBioWrite -> int) == 0 || (pBioPending -> int) == 0) {
             continue;
         }
         pPeer := lookupSym(handle, "SSL_get0_peer_certificate");
@@ -343,7 +371,7 @@ func loadOpenSSL() bool {
         sslProcs.ctxSetVerify = pSetVerify -> (extern func(*void, i32, *void) void);
         sslProcs.sslNew = pSslNew -> (extern func(*void) *void);
         sslProcs.sslFree = pSslFree -> (extern func(*void) void);
-        sslProcs.sslSetFd = pSetFd -> (extern func(*void, i32) i32);
+        sslProcs.sslSetBio = pSetBio -> (extern func(*void, *void, *void) void);
         sslProcs.sslAccept = pAccept -> (extern func(*void) i32);
         sslProcs.sslRead = pRead -> (extern func(*void, buffer<i8>, i32) i32);
         sslProcs.sslWrite = pWrite -> (extern func(*void, buffer<const i8>, i32) i32);
@@ -354,6 +382,13 @@ func loadOpenSSL() bool {
         sslProcs.sslGetVerifyResult = pVerRes -> (extern func(*void) cLong);
         if ((pPeer -> int) != 0) sslProcs.sslGetPeerCert = pPeer -> (extern func(*void) *void);
         sslProcs.peerCertOwned = peerOwned;
+
+        sslProcs.bioSMem = pBioSMem -> (extern func() *void);
+        sslProcs.bioNew = pBioNew -> (extern func(*void) *void);
+        sslProcs.bioFree = pBioFree -> (extern func(*void) i32);
+        sslProcs.bioRead = pBioRead -> (extern func(*void, buffer<i8>, i32) i32);
+        sslProcs.bioWrite = pBioWrite -> (extern func(*void, buffer<const i8>, i32) i32);
+        sslProcs.bioCtrlPending = pBioPending -> (extern func(*void) uint);
 
         pUseCert := lookupSym(handle, "SSL_CTX_use_certificate");
         if ((pUseCert -> int) != 0) sslProcs.ctxUseCert = pUseCert -> (extern func(*void, *void) i32);
@@ -368,13 +403,10 @@ func loadOpenSSL() bool {
         pAlpn := lookupSym(handle, "SSL_get0_alpn_selected");
         if ((pAlpn -> int) != 0) sslProcs.sslGetAlpnSelected = pAlpn -> (extern func(*void, *buffer<const i8>, *u32) void);
 
-        cryptoHandle := openPairedCryptoLib(name);
         pX509Free := lookupCryptoSym(handle, cryptoHandle, "X509_free");
         if ((pX509Free -> int) != 0) sslProcs.x509Free = pX509Free -> (extern func(*void) void);
-        pBioNew := lookupCryptoSym(handle, cryptoHandle, "BIO_new_mem_buf");
-        if ((pBioNew -> int) != 0) sslProcs.bioNewMemBuf = pBioNew -> (extern func(buffer<const i8>, i32) *void);
-        pBioFree := lookupCryptoSym(handle, cryptoHandle, "BIO_free");
-        if ((pBioFree -> int) != 0) sslProcs.bioFree = pBioFree -> (extern func(*void) i32);
+        pBioNewMem := lookupCryptoSym(handle, cryptoHandle, "BIO_new_mem_buf");
+        if ((pBioNewMem -> int) != 0) sslProcs.bioNewMemBuf = pBioNewMem -> (extern func(buffer<const i8>, i32) *void);
         pPemX509 := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_X509");
         if ((pPemX509 -> int) != 0) sslProcs.pemReadBioX509 = pPemX509 -> (extern func(*void, *void, *void, *void) *void);
         pPemKey := lookupCryptoSym(handle, cryptoHandle, "PEM_read_bio_PrivateKey");
@@ -599,8 +631,10 @@ func (c *tlsServerContext) close() {
 }
 
 struct tlsConn {
+    stream net.TcpStream;
     ssl *void;
-    fd i64;
+    rbio *void;
+    wbio *void;
     state ConnectionState;
 }
 
@@ -611,42 +645,83 @@ func cStringToOcean(raw buffer<const i8>) string {
     return bytes -> string;
 }
 
-func tlsAcceptConn(ctx *tlsServerContext, fd i64, deadline int, state *serverState) Result<*tlsConn> {
-    ssl := sslProcs.sslNew(ctx.ctx);
-    if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
-    if (sslProcs.sslSetFd(ssl, fd -> i32) != 1) {
-        sslProcs.sslFree(ssl);
-        return Result<*tlsConn>.error("http: SSL_set_fd failed");
-    }
+// drainWbio reads all currently buffered encrypted bytes from wbio without holding
+// stack buffers across an await point.
+func drainWbio(wbio *void) []i8 {
+    out := []i8{};
     for (;;) {
-        if (state.isClosed()) {
-            sslProcs.sslFree(ssl);
-            return Result<*tlsConn>.error(ErrServerClosed);
-        }
-        if (deadline > 0 && time.Monotonic() >= deadline) {
-            sslProcs.sslFree(ssl);
-            return Result<*tlsConn>.error("http: TLS handshake timeout");
-        }
-        rc := sslProcs.sslAccept(ssl);
-        if (rc == 1) break;
-        err := sslProcs.sslGetError(ssl, rc);
-        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
-            waitMs := pollWaitMs(deadline, 20);
-            wantWrite := err == sslErrorWantWrite;
-            ready := sockPoll(fd, !wantWrite, wantWrite, waitMs);
-            if (ready < 0) {
-                if (isRetryableSockError(lastSockError())) continue;
-                sslProcs.sslFree(ssl);
-                return Result<*tlsConn>.error("http: TLS handshake poll failed");
-            }
-            continue;
-        }
-        sslProcs.sslFree(ssl);
-        return Result<*tlsConn>.error("http: TLS handshake failed");
+        pending := sslProcs.bioCtrlPending(wbio) -> int;
+        if (pending <= 0) break;
+        chunk := pending > 16384 ? 16384 : pending;
+        buf: [chunk]i8;
+        n := sslProcs.bioRead(wbio, buf.data, chunk -> i32) -> int;
+        if (n <= 0) break;
+        for (i := 0; i < n; i++) out.append(buf[i]);
     }
-    conn := new(tlsConn);
-    conn.ssl = ssl;
-    conn.fd = fd;
+    return out;
+}
+
+// sslReadChunk performs a single non-blocking SSL_read into a stack buffer and
+// returns (bytes, rc, sslErr) so stack buffers never cross .await() points.
+func sslReadChunk(ssl *void, maxBytes int) ([]i8, i32, i32) {
+    capN := maxBytes > 0 ? maxBytes : 16384;
+    if (capN > 65536) capN = 65536;
+    buf: [capN]i8;
+    rc := sslProcs.sslRead(ssl, buf.data, capN -> i32);
+    if (rc > 0) {
+        out := []i8{};
+        n := rc -> int;
+        for (i := 0; i < n; i++) out.append(buf[i]);
+        return out, rc, 0;
+    }
+    return []i8{}, rc, sslProcs.sslGetError(ssl, rc);
+}
+
+func remainingTimeoutNs(deadline int) int {
+    if (deadline <= 0) return 0;
+    rem := deadline - time.Monotonic();
+    return rem > 0 ? rem : -1;
+}
+
+async func tcpReadWithTimeout(stream net.TcpStream, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (timeoutNs <= 0) return stream.Read(maxBytes).await();
+    r := asyncio.Timeout<Result<[]i8>>(timeoutNs, stream.Read(maxBytes)).await();
+    if (r.hasError()) return Result<[]i8>.error("http: timeout exceeded");
+    return r.unwrap();
+}
+
+async func tcpWriteWithTimeout(stream net.TcpStream, data []i8, timeoutNs int) Result<int> {
+    if (len(data) == 0) return Result<int>.value(0);
+    if (timeoutNs <= 0) return stream.Write(data).await();
+    r := asyncio.Timeout<Result<int>>(timeoutNs, stream.Write(data)).await();
+    if (r.hasError()) return Result<int>.error("http: timeout exceeded");
+    return r.unwrap();
+}
+
+async func tlsFlushBio(c *tlsConn, deadline int) Result<bool> {
+    out := drainWbio(c.wbio);
+    if (len(out) == 0) return Result<bool>.value(true);
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+    w := tcpWriteWithTimeout(c.stream, out, rem).await();
+    if (w.hasError()) return Result<bool>.error(w.error());
+    return Result<bool>.value(true);
+}
+
+async func tlsFeedBio(c *tlsConn, deadline int) Result<int> {
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<int>.error("http: timeout exceeded");
+    r := tcpReadWithTimeout(c.stream, 16384, rem).await();
+    if (r.hasError()) return Result<int>.error(r.error());
+    data := r.unwrap();
+    if (len(data) == 0) return Result<int>.value(0);
+    written := sslProcs.bioWrite(c.rbio, data.data, len(data) -> i32) -> int;
+    if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+    return Result<int>.value(written);
+}
+
+func populateTLSState(conn *tlsConn) {
+    ssl := conn.ssl;
     conn.state.HandshakeComplete = true;
     conn.state.Version = tlsVersionFromWire(sslProcs.sslVersion(ssl));
     conn.state.ServerName = cStringToOcean(sslProcs.sslGetServername(ssl, tlsExtNameTypeHostName));
@@ -672,56 +747,136 @@ func tlsAcceptConn(ctx *tlsServerContext, fd i64, deadline int, state *serverSta
             if (sslProcs.peerCertOwned && (sslProcs.x509Free -> int) != 0) sslProcs.x509Free(peer);
         }
     }
+}
+
+async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
+    ssl := sslProcs.sslNew(ctx.ctx);
+    if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
+    rbio := sslProcs.bioNew(sslProcs.bioSMem());
+    wbio := sslProcs.bioNew(sslProcs.bioSMem());
+    if ((rbio -> int) == 0 || (wbio -> int) == 0) {
+        if ((rbio -> int) != 0) _ = sslProcs.bioFree(rbio);
+        if ((wbio -> int) != 0) _ = sslProcs.bioFree(wbio);
+        sslProcs.sslFree(ssl);
+        return Result<*tlsConn>.error("http: BIO_new failed");
+    }
+    // SSL_set_bio transfers ownership of rbio and wbio to ssl.
+    sslProcs.sslSetBio(ssl, rbio, wbio);
+
+    conn := new(tlsConn);
+    conn.stream = stream;
+    conn.ssl = ssl;
+    conn.rbio = rbio;
+    conn.wbio = wbio;
+
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
+    for (;;) {
+        if (state.isClosed()) {
+            conn.freeOnly();
+            return Result<*tlsConn>.error(ErrServerClosed);
+        }
+        rc := sslProcs.sslAccept(ssl);
+        flushed := tlsFlushBio(conn, deadline).await();
+        if (flushed.hasError()) {
+            conn.freeOnly();
+            return Result<*tlsConn>.error(flushed.error());
+        }
+        if (rc == 1) break;
+        err := sslProcs.sslGetError(ssl, rc);
+        if (err == sslErrorWantRead) {
+            fed := tlsFeedBio(conn, deadline).await();
+            if (fed.hasError()) {
+                conn.freeOnly();
+                return Result<*tlsConn>.error(fed.error());
+            }
+            if (fed.unwrap() == 0) {
+                conn.freeOnly();
+                return Result<*tlsConn>.error("http: TLS handshake EOF");
+            }
+            continue;
+        }
+        if (err == sslErrorWantWrite) {
+            continue;
+        }
+        conn.freeOnly();
+        return Result<*tlsConn>.error("http: TLS handshake failed");
+    }
+    populateTLSState(conn);
     return Result<*tlsConn>.value(conn);
 }
 
-func (c *tlsConn) read(buf buffer<i8>, size int, deadline int, state *serverState, idle bool) int {
+async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
-        if (state.isClosed() || (idle && state.isShuttingDown())) return -1;
-        if (deadline > 0 && time.Monotonic() >= deadline) return -2;
-        n := sslProcs.sslRead(c.ssl, buf, size -> i32);
-        if (n > 0) return n -> int;
-        err := sslProcs.sslGetError(c.ssl, n);
-        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
-            waitMs := pollWaitMs(deadline, 20);
-            wantWrite := err == sslErrorWantWrite;
-            ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
-            if (ready < 0 && !isRetryableSockError(lastSockError())) return -1;
+        if (state.isClosed() || (idle && state.isShuttingDown())) {
+            return Result<[]i8>.error(ErrServerClosed);
+        }
+        data, rc, err := sslReadChunk(c.ssl, maxBytes);
+        flushed := tlsFlushBio(c, deadline).await();
+        if (rc > 0) {
+            return Result<[]i8>.value(data);
+        }
+        if (flushed.hasError()) return Result<[]i8>.error(flushed.error());
+        if (err == sslErrorWantRead) {
+            fed := tlsFeedBio(c, deadline).await();
+            if (fed.hasError()) return Result<[]i8>.error(fed.error());
+            if (fed.unwrap() == 0) return Result<[]i8>.value([]i8{});
             continue;
         }
-        if (n == 0) return 0;
-        return -1;
+        if (err == sslErrorWantWrite) {
+            continue;
+        }
+        if (rc == 0) return Result<[]i8>.value([]i8{});
+        return Result<[]i8>.error("http: TLS read failed");
     }
 }
 
-func (c *tlsConn) writeAll(data []i8, deadline int, state *serverState) bool {
+async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<bool> {
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     sent := 0;
     for (sent < len(data)) {
-        if (state.isClosed()) return false;
-        if (deadline > 0 && time.Monotonic() >= deadline) return false;
+        if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
         chunk := len(data) - sent;
-        if (chunk > 65536) chunk = 65536;
-        ptr := (&data[sent]) -> (buffer<const i8>);
-        n := sslProcs.sslWrite(c.ssl, ptr, chunk -> i32);
-        if (n > 0) { sent += n -> int; continue; }
-        err := sslProcs.sslGetError(c.ssl, n);
-        if (err == sslErrorWantRead || err == sslErrorWantWrite) {
-            waitMs := pollWaitMs(deadline, 20);
-            wantWrite := err == sslErrorWantWrite;
-            ready := sockPoll(c.fd, !wantWrite, wantWrite, waitMs);
-            if (ready < 0 && !isRetryableSockError(lastSockError())) return false;
+        if (chunk > 16384) chunk = 16384;
+        slice := data[sent:];
+        rc := sslProcs.sslWrite(c.ssl, slice.data, chunk -> i32);
+        flushed := tlsFlushBio(c, deadline).await();
+        if (flushed.hasError()) return Result<bool>.error(flushed.error());
+        if (rc > 0) {
+            sent += rc -> int;
             continue;
         }
-        return false;
+        err := sslProcs.sslGetError(c.ssl, rc);
+        if (err == sslErrorWantRead) {
+            fed := tlsFeedBio(c, deadline).await();
+            if (fed.hasError()) return Result<bool>.error(fed.error());
+            if (fed.unwrap() == 0) return Result<bool>.error("http: TLS write EOF");
+            continue;
+        }
+        if (err == sslErrorWantWrite) {
+            continue;
+        }
+        return Result<bool>.error("http: TLS write failed");
     }
-    return true;
+    return Result<bool>.value(true);
 }
 
-func (c *tlsConn) close() {
+func (c *tlsConn) freeOnly() {
     if (c == zero(*tlsConn)) return;
     if ((c.ssl -> int) != 0) {
-        sslProcs.sslShutdown(c.ssl);
         sslProcs.sslFree(c.ssl);
         c.ssl = zero(*void);
+        c.rbio = zero(*void);
+        c.wbio = zero(*void);
+    }
+}
+
+async func tlsCloseAsync(c *tlsConn) {
+    if (c == zero(*tlsConn)) return;
+    if ((c.ssl -> int) != 0) {
+        _ = sslProcs.sslShutdown(c.ssl);
+        // Best-effort flush of TLS close_notify alert.
+        _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();
+        c.freeOnly();
     }
 }
