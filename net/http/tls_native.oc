@@ -667,6 +667,7 @@ func sslReadChunk(ssl *void, maxBytes int) ([]i8, i32, i32) {
     capN := maxBytes > 0 ? maxBytes : 16384;
     if (capN > 65536) capN = 65536;
     buf: [capN]i8;
+    clearSSLErrors();
     rc := sslProcs.sslRead(ssl, buf.data, capN -> i32);
     if (rc > 0) {
         out := []i8{};
@@ -674,7 +675,28 @@ func sslReadChunk(ssl *void, maxBytes int) ([]i8, i32, i32) {
         for (i := 0; i < n; i++) out.append(buf[i]);
         return out, rc, 0;
     }
-    return []i8{}, rc, sslProcs.sslGetError(ssl, rc);
+    err := sslProcs.sslGetError(ssl, rc);
+    if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+    return []i8{}, rc, err;
+}
+
+func sslAcceptOnce(ssl *void) (i32, i32) {
+    clearSSLErrors();
+    rc := sslProcs.sslAccept(ssl);
+    if (rc == 1) return rc, 0;
+    err := sslProcs.sslGetError(ssl, rc);
+    if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+    return rc, err;
+}
+
+func sslWriteOnce(ssl *void, data []i8, sent int, chunk int) (i32, i32) {
+    slice := data[sent:];
+    clearSSLErrors();
+    rc := sslProcs.sslWrite(ssl, slice.data, chunk -> i32);
+    if (rc > 0) return rc, 0;
+    err := sslProcs.sslGetError(ssl, rc);
+    if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+    return rc, err;
 }
 
 func remainingTimeoutNs(deadline int) int {
@@ -698,14 +720,14 @@ async func tcpWriteWithTimeout(stream net.TcpStream, data []i8, timeoutNs int) R
     return r.unwrap();
 }
 
-async func tlsFlushBio(c *tlsConn, deadline int) Result<bool> {
+async func tlsFlushBio(c *tlsConn, deadline int) Result<int> {
     out := drainWbio(c.wbio);
-    if (len(out) == 0) return Result<bool>.value(true);
+    if (len(out) == 0) return Result<int>.value(0);
     rem := remainingTimeoutNs(deadline);
-    if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+    if (rem < 0) return Result<int>.error("http: timeout exceeded");
     w := tcpWriteWithTimeout(c.stream, out, rem).await();
-    if (w.hasError()) return Result<bool>.error(w.error());
-    return Result<bool>.value(true);
+    if (w.hasError()) return Result<int>.error(w.error());
+    return Result<int>.value(len(out));
 }
 
 async func tlsFeedBio(c *tlsConn, deadline int) Result<int> {
@@ -775,14 +797,13 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
             conn.freeOnly();
             return Result<*tlsConn>.error(ErrServerClosed);
         }
-        rc := sslProcs.sslAccept(ssl);
+        rc, err := sslAcceptOnce(ssl);
         flushed := tlsFlushBio(conn, deadline).await();
         if (flushed.hasError()) {
             conn.freeOnly();
             return Result<*tlsConn>.error(flushed.error());
         }
         if (rc == 1) break;
-        err := sslProcs.sslGetError(ssl, rc);
         if (err == sslErrorWantRead) {
             fed := tlsFeedBio(conn, deadline).await();
             if (fed.hasError()) {
@@ -796,6 +817,10 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
             continue;
         }
         if (err == sslErrorWantWrite) {
+            if (flushed.unwrap() == 0) {
+                conn.freeOnly();
+                return Result<*tlsConn>.error("http: TLS handshake stalled on write");
+            }
             continue;
         }
         conn.freeOnly();
@@ -824,6 +849,7 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
             continue;
         }
         if (err == sslErrorWantWrite) {
+            if (flushed.unwrap() == 0) return Result<[]i8>.error("http: TLS read stalled on write");
             continue;
         }
         if (rc == 0) return Result<[]i8>.value([]i8{});
@@ -838,15 +864,13 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
         if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
         chunk := len(data) - sent;
         if (chunk > 16384) chunk = 16384;
-        slice := data[sent:];
-        rc := sslProcs.sslWrite(c.ssl, slice.data, chunk -> i32);
+        rc, err := sslWriteOnce(c.ssl, data, sent, chunk);
         flushed := tlsFlushBio(c, deadline).await();
         if (flushed.hasError()) return Result<bool>.error(flushed.error());
         if (rc > 0) {
             sent += rc -> int;
             continue;
         }
-        err := sslProcs.sslGetError(c.ssl, rc);
         if (err == sslErrorWantRead) {
             fed := tlsFeedBio(c, deadline).await();
             if (fed.hasError()) return Result<bool>.error(fed.error());
@@ -854,6 +878,7 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
             continue;
         }
         if (err == sslErrorWantWrite) {
+            if (flushed.unwrap() == 0) return Result<bool>.error("http: TLS write stalled");
             continue;
         }
         return Result<bool>.error("http: TLS write failed");

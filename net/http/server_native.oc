@@ -74,11 +74,16 @@ func newServerState() *serverState {
     return st;
 }
 
+serverInitMu: sync.Mutex;
+
 func ensureServerState(s *Server) *serverState {
+    serverInitMu.Lock();
     if (s.state == zero(*serverState)) {
         s.state = newServerState();
     }
-    return s.state;
+    st := s.state;
+    serverInitMu.Unlock();
+    return st;
 }
 
 func (st *serverState) isClosed() bool {
@@ -234,12 +239,14 @@ func (f *safeStreamFuture) poll(cx *Context) Poll<void> {
         f.started = true;
         startStreamSafely(&f.fut, f.producer, f.writer, &panicked);
         if (panicked) {
+            f.writer.closed = true;
             if (f.logFn.hasValue()) f.logFn.unwrap()("http: stream producer panicked");
             return Poll<void>.ready;
         }
     }
     res := pollVoidSafely(&f.fut, cx, &panicked);
     if (panicked) {
+        f.writer.closed = true;
         if (f.logFn.hasValue()) f.logFn.unwrap()("http: stream producer panicked");
         return Poll<void>.ready;
     }
@@ -406,19 +413,120 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
     return finalKeep;
 }
 
+// findCRLF searches b.data[b.head:] for "\r\n" and returns its offset
+// relative to b.head, or -1 if not yet present.
+func (b *connBuf) findCRLF() int {
+    n := len(b.data);
+    limit := n - 1;
+    for (i := b.head; i < limit; i++) {
+        if (b.data[i] == '\r' && b.data[i + 1] == '\n') {
+            return i - b.head;
+        }
+    }
+    return -1;
+}
+
+// parseChunkSizeLine parses a chunk size hex line (ignoring optional ";ext").
+func parseChunkSizeLine(line string) Result<int> {
+    semi := index(line, ";");
+    raw := trim(semi >= 0 ? line[:semi] : line);
+    if (len(raw) == 0) return Result<int>.error("http: invalid chunk size");
+    size := 0;
+    for (i := 0; i < len(raw); i++) {
+        c := raw[i];
+        d := -1;
+        if (c >= '0' && c <= '9') d = (c - '0') -> int;
+        else if (c >= 'a' && c <= 'f') d = 10 + ((c - 'a') -> int);
+        else if (c >= 'A' && c <= 'F') d = 10 + ((c - 'A') -> int);
+        if (d < 0 || size > (9223372036854775807 - d) / 16) {
+            return Result<int>.error("http: invalid chunk size");
+        }
+        size = size * 16 + d;
+    }
+    return Result<int>.value(size);
+}
+
+async func readLineIntoBuf(c *asyncConn, buf *connBuf, maxLineBytes int, readDeadline int, state *serverState) Result<string> {
+    for (;;) {
+        pos := buf.findCRLF();
+        if (pos >= 0) {
+            if (maxLineBytes > 0 && pos > maxLineBytes) return Result<string>.error("http: line too large");
+            line := buf.sliceString(0, pos);
+            buf.consume(pos + 2);
+            return Result<string>.value(line);
+        }
+        if (maxLineBytes > 0 && buf.avail() > maxLineBytes) return Result<string>.error("http: line too large");
+        rem := remainingTimeoutNs(readDeadline);
+        if (rem < 0) return Result<string>.error("http: timeout exceeded");
+        chunkRes := connRead(c, 16384, rem, state, false).await();
+        if (chunkRes.hasError()) return Result<string>.error(chunkRes.error());
+        chunk := chunkRes.unwrap();
+        if (len(chunk) == 0) return Result<string>.error("http: unexpected EOF");
+        buf.appendBytes(chunk);
+    }
+}
+
+// readChunkedBodyAsync incrementally decodes an HTTP/1.1 chunked request body
+// in O(n) time and memory without re-scanning previously read chunks.
+async func readChunkedBodyAsync(c *asyncConn, buf *connBuf, readDeadline int, maxBodyBytes int, state *serverState) Result<string> {
+    decoded := []i8{};
+    for (;;) {
+        lineRes := readLineIntoBuf(c, buf, 4096, readDeadline, state).await();
+        if (lineRes.hasError()) return Result<string>.error(lineRes.error());
+        szRes := parseChunkSizeLine(lineRes.unwrap());
+        if (szRes.hasError()) return Result<string>.error(szRes.error());
+        size := szRes.unwrap();
+        if (size == 0) {
+            trailerBytes := 0;
+            for (;;) {
+                tRes := readLineIntoBuf(c, buf, 65536, readDeadline, state).await();
+                if (tRes.hasError()) return Result<string>.error(tRes.error());
+                tLine := tRes.unwrap();
+                if (tLine == "") return Result<string>.value(decoded -> string);
+                trailerBytes += len(tLine) + 2;
+                if (trailerBytes > 65536) return Result<string>.error("http: trailers too large");
+                colon := index(tLine, ":");
+                if (colon <= 0 || !token(tLine[:colon]) || !safeValue(tLine[colon + 1:])) {
+                    return Result<string>.error("http: invalid trailer");
+                }
+            }
+        }
+        if (maxBodyBytes > 0 && (size > maxBodyBytes || len(decoded) > maxBodyBytes - size)) {
+            return Result<string>.error("http: request body too large");
+        }
+        need := size + 2;
+        for (buf.avail() < need) {
+            rem := remainingTimeoutNs(readDeadline);
+            if (rem < 0) return Result<string>.error("http: timeout exceeded");
+            want := need - buf.avail();
+            if (want > 65536) want = 65536;
+            if (want < 4096) want = 4096;
+            chunkRes := connRead(c, want, rem, state, false).await();
+            if (chunkRes.hasError()) return Result<string>.error(chunkRes.error());
+            chunk := chunkRes.unwrap();
+            if (len(chunk) == 0) return Result<string>.error("http: unexpected EOF");
+            buf.appendBytes(chunk);
+        }
+        if (buf.data[buf.head + size] != '\r' || buf.data[buf.head + size + 1] != '\n') {
+            return Result<string>.error("http: missing chunk terminator");
+        }
+        for (i := 0; i < size; i++) {
+            decoded.append(buf.data[buf.head + i]);
+        }
+        buf.consume(need);
+    }
+}
+
 async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *connBuf, firstReq bool) bool {
-    // 1. Read request headers.
+    // 1. Read request headers. Mark connection idle while waiting for the first
+    // byte of a request so Shutdown() can close idle connections immediately.
     readDeadline := 0;
-    markedIdle := false;
     if (buf.avail() == 0) {
         waitTimeout := cfg.readTimeout;
-        if (!firstReq) {
-            if (cfg.idleTimeout > 0) waitTimeout = cfg.idleTimeout;
-            if (!state.markIdle(connId, c.tcp)) return false;
-            markedIdle = true;
-        }
-        chunkRes := connRead(c, 16384, waitTimeout, state, !firstReq).await();
-        if (markedIdle) state.clearIdle(connId);
+        if (!firstReq && cfg.idleTimeout > 0) waitTimeout = cfg.idleTimeout;
+        if (!state.markIdle(connId, c.tcp)) return false;
+        chunkRes := connRead(c, 16384, waitTimeout, state, true).await();
+        state.clearIdle(connId);
         if (chunkRes.hasError()) return false;
         chunk := chunkRes.unwrap();
         if (len(chunk) == 0) return false;
@@ -480,52 +588,25 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
             return false;
         }
-        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue")) {
-            _ = connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        buf.consume(bodyStart);
+        if (req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() == 0) {
+            wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+            if (wCont.hasError()) return false;
         }
-        for (;;) {
-            bodyText := buf.sliceString(bodyStart, buf.avail());
-            cc := chunkEnd(bodyText);
-            if (cc.hasError()) {
-                sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-                return false;
-            }
-            consumed := cc.unwrap();
-            if (consumed >= 0) {
-                decRes := unchunk(bodyText[:consumed]);
-                if (decRes.hasError()) {
-                    sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-                    return false;
-                }
-                decoded := decRes.unwrap();
-                if (cfg.maxBodyBytes > 0 && len(decoded) > cfg.maxBodyBytes) {
-                    sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
-                    return false;
-                }
-                req.Body = decoded;
-                buf.consume(bodyStart + consumed);
-                return serveOneRequest(c, connCancel, cfg, state, req).await();
-            }
-            if (cfg.maxBodyBytes > 0 && buf.avail() - bodyStart > cfg.maxBodyBytes * 2 + 1024) {
+        cBodyRes := readChunkedBodyAsync(c, buf, readDeadline, cfg.maxBodyBytes, state).await();
+        if (cBodyRes.hasError()) {
+            errMsg := cBodyRes.error();
+            if (errMsg == "http: request body too large") {
                 sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
-                return false;
-            }
-            rem := remainingTimeoutNs(readDeadline);
-            if (rem < 0) {
+            } else if (errMsg == "http: timeout exceeded") {
                 sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-                return false;
+            } else if (errMsg != "http: unexpected EOF" && errMsg != ErrServerClosed) {
+                sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
             }
-            chunkRes := connRead(c, 16384, rem, state, false).await();
-            if (chunkRes.hasError()) {
-                if (chunkRes.error() == "http: timeout exceeded") {
-                    sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-                }
-                return false;
-            }
-            chunk := chunkRes.unwrap();
-            if (len(chunk) == 0) return false;
-            buf.appendBytes(chunk);
+            return false;
         }
+        req.Body = cBodyRes.unwrap();
+        return serveOneRequest(c, connCancel, cfg, state, req).await();
     }
 
     if (len(clValues) > 0) {
@@ -539,17 +620,18 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
             return false;
         }
-        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() < bodyStart + length) {
-            _ = connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        buf.consume(bodyStart);
+        if (req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() < length) {
+            wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+            if (wCont.hasError()) return false;
         }
-        totalNeeded := bodyStart + length;
-        for (buf.avail() < totalNeeded) {
+        for (buf.avail() < length) {
             rem := remainingTimeoutNs(readDeadline);
             if (rem < 0) {
                 sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
                 return false;
             }
-            want := totalNeeded - buf.avail();
+            want := length - buf.avail();
             if (want > 65536) want = 65536;
             if (want < 4096) want = 4096;
             chunkRes := connRead(c, want, rem, state, false).await();
@@ -564,9 +646,9 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             buf.appendBytes(chunk);
         }
         if (length > 0) {
-            req.Body = buf.sliceString(bodyStart, totalNeeded);
+            req.Body = buf.sliceString(0, length);
         }
-        buf.consume(totalNeeded);
+        buf.consume(length);
         return serveOneRequest(c, connCancel, cfg, state, req).await();
     }
 
@@ -724,6 +806,20 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
             continue;
         }
         _ = runtime.Spawn<bool>(handleConnection(connId, stream, cfg, st));
+    }
+
+    // Signal shutdown and close idle connections so Serve exits cleanly even
+    // when triggered by an external listener.Close().
+    idleToClose := []net.TcpStream{};
+    st.mu.Lock();
+    st.shuttingDown = true;
+    for (_, stream := range st.idleStreams) {
+        idleToClose.append(stream);
+    }
+    st.idleStreams = make(map[int]net.TcpStream);
+    st.mu.Unlock();
+    for (i := 0; i < len(idleToClose); i++) {
+        idleToClose[i].Close();
     }
 
     // Wait for all connection coroutines to finish before freeing tlsCtx.

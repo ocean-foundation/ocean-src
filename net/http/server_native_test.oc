@@ -584,3 +584,50 @@ func TestAsyncFileServerAndServeContent(t *testing.T) {
     _ = srv.Shutdown(5 * time.Second).await();
     _ = srvHandle.await();
 }
+
+async func panicStreamProducer(w *BodyWriter) {
+    _ = w.Write("partial").await();
+    panic "stream boom";
+}
+
+@test
+func TestSecurityAndEdgeCases(t *testing.T) {
+    // 1. Duplicate Host header rejected on HTTP/1.1
+    dupHost := "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n";
+    if (!parseRequest(dupHost, 65536, 1024).hasError()) t.Fatal("duplicate Host must be rejected");
+
+    // 2. Control character in target rejected
+    badTarget := "GET /a\x7fb HTTP/1.1\r\nHost: a\r\n\r\n";
+    if (!parseRequest(badTarget, 65536, 1024).hasError()) t.Fatal("control byte in target must be rejected");
+
+    // 3. CRLF header injection suppressed and Connection: close forced when !keepAlive
+    badResp := Text("ok").WithHeader("X-Bad", "v1\r\nInjected: yes").WithHeader("Connection", "keep-alive");
+    wire := serializeResponseHead(&badResp, MethodGet, false, false) -> string;
+    if (index(wire, "Injected:") >= 0) t.Fatalf("CRLF header leaked: {}", wire);
+    if (index(wire, "connection: close\r\n") < 0) t.Fatalf("expected connection: close, got: {}", wire);
+
+    // 4. Stream producer panic must NOT send 0\r\n\r\n terminator, and idle newly-accepted
+    // connections must not hang Shutdown.
+    app := NewRouter().Get("/badstream", func(req *Request) Future<Response> {
+        _ = req;
+        return readyResponse(StreamResponse(StatusOK, "text/plain", panicStreamProducer));
+    });
+    srv := NewServer("127.0.0.1:0", app);
+    addr := srv.Listen().unwrap();
+    defer srv.Close();
+    srvHandle := runtime.Spawn<Result<bool>>(srv.Serve());
+
+    rawStream := rawExchange(addr, "GET /badstream HTTP/1.1\r\nHost: localhost\r\n\r\n").await().unwrap();
+    if (index(rawStream, "partial") < 0 || index(rawStream, "0\r\n\r\n") >= 0) {
+        t.Fatalf("panicking stream must omit 0\\r\\n\\r\\n terminator, got: {}", rawStream);
+    }
+
+    // Open an idle connection that sends no bytes; Shutdown must close it immediately.
+    idleConn := net.Dial(addr).await().unwrap();
+    defer idleConn.Close();
+    asyncio.Sleep(15 * time.Millisecond).await();
+
+    shutRes := srv.Shutdown(2 * time.Second).await();
+    if (shutRes.hasError()) t.Fatalf("Shutdown hung on idle connection: {}", shutRes.error());
+    _ = srvHandle.await();
+}

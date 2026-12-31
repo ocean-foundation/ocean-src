@@ -148,19 +148,26 @@ func (w *BodyWriter) Write(chunk string) Future<Result<int>> {
     return bodyWriterWriteBytesAsync(w, chunk -> []i8);
 }
 
+async func bodyWriterErrAsync(msg string) Result<int> {
+    return Result<int>.error(msg);
+}
+
 // WriteEvent sends a Server-Sent Event (SSE) frame asynchronously.
 // If event is non-empty, an "event: <event>\n" line is included.
+// Event names containing CR or LF are rejected to prevent SSE field injection.
 func (w *BodyWriter) WriteEvent(event string, data string) Future<Result<int>> {
+    if (index(event, "\r") >= 0 || index(event, "\n") >= 0) {
+        return bodyWriterErrAsync("http: invalid SSE event name");
+    }
     payload := "";
     if (event != "") payload += "event: " + event + "\n";
     pos := 0;
     for (pos <= len(data)) {
         nl := indexFrom(data, "\n", pos);
-        if (nl < 0) {
-            payload += "data: " + data[pos:] + "\n";
-            break;
-        }
-        payload += "data: " + data[pos:nl] + "\n";
+        line := nl >= 0 ? data[pos:nl] : data[pos:];
+        if (len(line) > 0 && line[len(line) - 1] == '\r') line = line[:len(line) - 1];
+        payload += "data: " + line + "\n";
+        if (nl < 0) break;
         pos = nl + 1;
     }
     payload += "\n";
@@ -1039,17 +1046,22 @@ func serializeResponseHead(res *Response, method string, keepAlive bool, chunked
     hasConn := false;
     hasTE := false;
     for (k, vals := range res.Header.values) {
+        if (!token(k)) continue;
         if (k == "content-length") {
             if (chunked || noBody) continue;
             hasCL = true;
         }
         if (k == "content-type") hasCT = true;
-        if (k == "connection") hasConn = true;
+        if (k == "connection") {
+            if (!keepAlive) continue;
+            hasConn = true;
+        }
         if (k == "transfer-encoding") {
             if (!chunked) continue;
             hasTE = true;
         }
         for (_, v := range vals) {
+            if (!safeValue(v)) continue;
             appendStr(&out, k);
             appendStr(&out, ": ");
             appendStr(&out, v);
@@ -1091,6 +1103,10 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
     proto := rest[sp2 + 1:];
     if (proto != "HTTP/1.1" && proto != "HTTP/1.0") return Result<Request>.error("http: unsupported HTTP version");
     if (len(target) == 0) return Result<Request>.error("http: empty request target");
+    for (i := 0; i < len(target); i++) {
+        b := target[i] -> u8;
+        if (b < 0x20 || b == 0x7f) return Result<Request>.error("http: invalid request target");
+    }
 
     req: Request;
     req.Method = method;
@@ -1127,7 +1143,9 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
         }
     }
 
-    req.Host = headerGet(&req.Header, "Host");
+    hostVals := headerValues(&req.Header, "Host");
+    if (proto == "HTTP/1.1" && len(hostVals) != 1) return Result<Request>.error("http: invalid Host header");
+    req.Host = len(hostVals) > 0 ? hostVals[0] : "";
     if (proto == "HTTP/1.1" && req.Host == "") return Result<Request>.error("http: missing Host header");
     return Result<Request>.value(req);
 }
@@ -1176,7 +1194,7 @@ func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<i
     if (len(clValues) > 0) {
         length := try parseContentLength(clValues);
         if (maxBodyBytes > 0 && length > maxBodyBytes) return Result<int>.error("http: request body too large");
-        if (len(text) < bodyStart + length) return Result<int>.value(0);
+        if (length > len(text) - bodyStart) return Result<int>.value(0);
         return Result<int>.value(bodyStart + length);
     }
     return Result<int>.value(bodyStart);
@@ -1206,7 +1224,7 @@ func parseRequest(text string, maxHeaderBytes int, maxBodyBytes int) Result<Requ
     if (len(clValues) > 0) {
         length := try parseContentLength(clValues);
         if (maxBodyBytes > 0 && length > maxBodyBytes) return Result<Request>.error("http: request body too large");
-        if (len(text) < bodyStart + length) return Result<Request>.error("http: truncated request body");
+        if (length > len(text) - bodyStart) return Result<Request>.error("http: truncated request body");
         req.Body = text[bodyStart:bodyStart + length];
     }
     return Result<Request>.value(req);
