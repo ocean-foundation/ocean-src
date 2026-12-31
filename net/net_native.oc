@@ -498,6 +498,7 @@ func (l TcpListener) Accept() Future<Result<TcpStream>> {
 }
 
 dialMu: sync.Mutex;
+dialCleanupTag: const int = 4 << 60;
 nextDialId: int = 1;
 pendingDials: map[int]int = map[int]int{};
 
@@ -537,10 +538,10 @@ struct dialFuture {
 func (f *dialFuture) syncDialWaker(wk Waker) {
     if (f.dialId == 0) return;
     if ((f.registeredWaker.data -> int) == (wk.data -> int)) return;
-    runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
     f.registeredWaker = wk;
     id := f.dialId;
-    runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
+    runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id); });
 }
 
 func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
@@ -605,7 +606,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             id := registerPendingDial(fd);
             f.dialId = id;
             f.registeredWaker = wk;
-            runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
+            runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id); });
             return Poll<Result<TcpStream>>.pending;
         }
         closeRawSock(fd);
@@ -634,7 +635,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         if (!reactorRegisterWrite(fd, wk)) {
             delete(pendingDials, f.dialId);
             dialMu.Unlock();
-            runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+            runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
             f.dialId = 0;
             reactorDeregister(fd);
             closeRawSock(fd);
@@ -645,7 +646,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     }
     delete(pendingDials, f.dialId);
     dialMu.Unlock();
-    runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
+    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
     f.dialId = 0;
     soErr := getSocketError(fd);
     if (soErr != 0) {
