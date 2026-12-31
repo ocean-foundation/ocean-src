@@ -9,6 +9,20 @@ import "threads";
 interestRead: const i32 = 1;
 interestWrite: const i32 = 2;
 
+reactorReadCleanupTag: const int = 5 << 60;
+reactorWriteCleanupTag: const int = 6 << 60;
+reactorCleanupFdMask: const int = (1 << 60) - 1;
+
+func reactorCleanupKey(fd int, isWrite bool) int {
+    tag := isWrite ? reactorWriteCleanupTag : reactorReadCleanupTag;
+    return tag | (fd & reactorCleanupFdMask);
+}
+
+struct wakeItem {
+    w Waker;
+    cleanupKey int;
+}
+
 struct fdEntry {
     fd int;
     interest i32;
@@ -150,7 +164,7 @@ reactorUnparked: bool = false;
         events: buffer<epollEvent, 64>;
         n := extern.epoll_wait(epfd, (&events[0]) -> (*void), 64, timeoutMs);
         if (n <= 0) return;
-        toWake := []Waker{};
+        toWake := []wakeItem{};
         reactorMu.Lock();
         for (i := 0; i < (n -> int); i++) {
             fd := epollEventFd(events[i]);
@@ -165,12 +179,14 @@ reactorUnparked: bool = false;
             oldInt := ent.interest;
             isErr := (evMask & (epollErr | epollHup)) != 0;
             if (((evMask & epollIn) != 0 || isErr) && len(ent.readWakers) > 0) {
-                for (j := 0; j < len(ent.readWakers); j++) toWake.append(ent.readWakers[j]);
+                ck := reactorCleanupKey(key, false);
+                for (j := 0; j < len(ent.readWakers); j++) toWake.append(wakeItem{ent.readWakers[j], ck});
                 ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
             if (((evMask & epollOut) != 0 || isErr) && len(ent.writeWakers) > 0) {
-                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(ent.writeWakers[j]);
+                ck := reactorCleanupKey(key, true);
+                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(wakeItem{ent.writeWakers[j], ck});
                 ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
@@ -178,7 +194,8 @@ reactorUnparked: bool = false;
         }
         reactorMu.Unlock();
         for (i := 0; i < len(toWake); i++) {
-            toWake[i].wake();
+            runtime.UnregisterWakerCleanup(toWake[i].w, toWake[i].cleanupKey);
+            toWake[i].w.wake();
         }
     }
 }
@@ -272,7 +289,7 @@ reactorUnparked: bool = false;
         }
         n := extern.kevent(kqfd, zero(*keventRec), 0, &events[0], 64, tsPtr);
         if (n <= 0) return;
-        toWake := []Waker{};
+        toWake := []wakeItem{};
         reactorMu.Lock();
         for (i := 0; i < (n -> int); i++) {
             fd := events[i].ident -> int;
@@ -283,19 +300,22 @@ reactorUnparked: bool = false;
             ent, ok := reactorEntries[fd];
             if (!ok) continue;
             if (events[i].filter == evfiltRead && len(ent.readWakers) > 0) {
-                for (j := 0; j < len(ent.readWakers); j++) toWake.append(ent.readWakers[j]);
+                ck := reactorCleanupKey(fd, false);
+                for (j := 0; j < len(ent.readWakers); j++) toWake.append(wakeItem{ent.readWakers[j], ck});
                 ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
             if (events[i].filter == evfiltWrite && len(ent.writeWakers) > 0) {
-                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(ent.writeWakers[j]);
+                ck := reactorCleanupKey(fd, true);
+                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(wakeItem{ent.writeWakers[j], ck});
                 ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
         }
         reactorMu.Unlock();
         for (i := 0; i < len(toWake); i++) {
-            toWake[i].wake();
+            runtime.UnregisterWakerCleanup(toWake[i].w, toWake[i].cleanupKey);
+            toWake[i].w.wake();
         }
     }
 }
@@ -362,7 +382,7 @@ reactorUnparked: bool = false;
         waitMs: i32 = timeoutMs < 0 ? 5 : timeoutMs;
         n := ws2.wsaPoll(&fds[0], len(fds) -> u32, waitMs);
         if (n <= 0) return;
-        toWake := []Waker{};
+        toWake := []wakeItem{};
         reactorMu.Lock();
         for (i := 0; i < len(fds); i++) {
             rev := fds[i].revents;
@@ -372,19 +392,22 @@ reactorUnparked: bool = false;
             if (!ok) continue;
             isErr := (rev & (1 | 2 | 4)) != 0; // POLLERR | POLLHUP | POLLNVAL
             if (((rev & pollIn) != 0 || isErr) && len(ent.readWakers) > 0) {
-                for (j := 0; j < len(ent.readWakers); j++) toWake.append(ent.readWakers[j]);
+                ck := reactorCleanupKey(key, false);
+                for (j := 0; j < len(ent.readWakers); j++) toWake.append(wakeItem{ent.readWakers[j], ck});
                 ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
             if (((rev & pollOut) != 0 || isErr) && len(ent.writeWakers) > 0) {
-                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(ent.writeWakers[j]);
+                ck := reactorCleanupKey(key, true);
+                for (j := 0; j < len(ent.writeWakers); j++) toWake.append(wakeItem{ent.writeWakers[j], ck});
                 ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
         }
         reactorMu.Unlock();
         for (i := 0; i < len(toWake); i++) {
-            toWake[i].wake();
+            runtime.UnregisterWakerCleanup(toWake[i].w, toWake[i].cleanupKey);
+            toWake[i].w.wake();
         }
     }
 }
@@ -493,6 +516,51 @@ func spawnFallbackReactorThread() {
     spawned = true;
 }
 
+func reactorRemoveWaker(fd int, w Waker, isWrite bool) {
+    shouldUnpark := false;
+    reactorMu.Lock();
+    ent, ok := reactorEntries[fd];
+    if (!ok) {
+        reactorMu.Unlock();
+        return;
+    }
+    wkey := w.data -> int;
+    if (isWrite) {
+        for (i := 0; i < len(ent.writeWakers); i++) {
+            if ((ent.writeWakers[i].data -> int) == wkey) {
+                ent.writeWakers.remove(i);
+                break;
+            }
+        }
+    } else {
+        for (i := 0; i < len(ent.readWakers); i++) {
+            if ((ent.readWakers[i].data -> int) == wkey) {
+                ent.readWakers.remove(i);
+                break;
+            }
+        }
+    }
+    oldInt := ent.interest;
+    newInt: i32 = 0;
+    if (len(ent.readWakers) > 0) newInt = newInt | interestRead;
+    if (len(ent.writeWakers) > 0) newInt = newInt | interestWrite;
+    if (newInt != oldInt) {
+        _ = osReactorSyncFd(fd, oldInt, newInt);
+        ent.interest = newInt;
+    }
+    if (ent.interest == 0 && len(ent.readWakers) == 0 && len(ent.writeWakers) == 0) {
+        delete(reactorEntries, fd);
+        free(ent);
+    }
+    if (!reactorDrivenByRuntime && !hasActiveInterestsLocked() && reactorThreadRunning) {
+        shouldUnpark = true;
+    }
+    reactorMu.Unlock();
+    if (shouldUnpark) {
+        osReactorUnpark();
+    }
+}
+
 func reactorRegisterRead(fd int, w Waker) bool {
     ensureReactor();
     spawnFallback := false;
@@ -519,6 +587,9 @@ func reactorRegisterRead(fd int, w Waker) bool {
     ent.readWakers = appendUniqueWaker(ent.readWakers, w);
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
+    fdCopy := fd;
+    wCopy := w;
+    runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, false), func() { reactorRemoveWaker(fdCopy, wCopy, false); });
     if (spawnFallback) {
         spawnFallbackReactorThread();
     }
@@ -551,6 +622,9 @@ func reactorRegisterWrite(fd int, w Waker) bool {
     ent.writeWakers = appendUniqueWaker(ent.writeWakers, w);
     spawnFallback = ensureFallbackThreadLocked();
     reactorMu.Unlock();
+    fdCopy := fd;
+    wCopy := w;
+    runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, true), func() { reactorRemoveWaker(fdCopy, wCopy, true); });
     if (spawnFallback) {
         spawnFallbackReactorThread();
     }
@@ -559,6 +633,8 @@ func reactorRegisterWrite(fd int, w Waker) bool {
 
 func reactorDeregisterCollect(fd int) []Waker {
     toWake := []Waker{};
+    readList := []Waker{};
+    writeList := []Waker{};
     shouldUnpark := false;
     reactorMu.Lock();
     if (!reactorInited) {
@@ -570,8 +646,14 @@ func reactorDeregisterCollect(fd int) []Waker {
         if (ent.interest != 0) {
             _ = osReactorSyncFd(fd, ent.interest, 0);
         }
-        for (i := 0; i < len(ent.readWakers); i++) toWake.append(ent.readWakers[i]);
-        for (i := 0; i < len(ent.writeWakers); i++) toWake.append(ent.writeWakers[i]);
+        for (i := 0; i < len(ent.readWakers); i++) {
+            readList.append(ent.readWakers[i]);
+            toWake.append(ent.readWakers[i]);
+        }
+        for (i := 0; i < len(ent.writeWakers); i++) {
+            writeList.append(ent.writeWakers[i]);
+            toWake.append(ent.writeWakers[i]);
+        }
         delete(reactorEntries, fd);
         free(ent);
         if (!reactorDrivenByRuntime && !hasActiveInterestsLocked() && reactorThreadRunning) {
@@ -579,6 +661,10 @@ func reactorDeregisterCollect(fd int) []Waker {
         }
     }
     reactorMu.Unlock();
+    rck := reactorCleanupKey(fd, false);
+    for (i := 0; i < len(readList); i++) runtime.UnregisterWakerCleanup(readList[i], rck);
+    wck := reactorCleanupKey(fd, true);
+    for (i := 0; i < len(writeList); i++) runtime.UnregisterWakerCleanup(writeList[i], wck);
     if (shouldUnpark) {
         osReactorUnpark();
     }
