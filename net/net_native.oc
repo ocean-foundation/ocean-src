@@ -1,0 +1,837 @@
+@target(native)
+package net;
+
+import "io";
+import "runtime";
+import "sync";
+
+func ioBudgetExhausted(cx *Context) bool {
+    limit := runtime.IoBudget();
+    return limit > 0 && cx.ioCalls >= limit;
+}
+
+@target(linux, macos) {
+    struct posixPollFd { fd i32; events i16; revents i16; }
+    extern i32 socket(i32 domain, i32 kind, i32 protocol);
+    extern i32 setsockopt(i32 fd, i32 level, i32 optname, *const void optval, u32 optlen);
+    extern i32 getsockopt(i32 fd, i32 level, i32 optname, *void optval, *u32 optlen);
+    extern i32 bind(i32 fd, *const void addr, u32 addrlen);
+    extern i32 listen(i32 fd, i32 backlog);
+    extern i32 accept(i32 fd, *void addr, *u32 addrlen);
+    extern i32 connect(i32 fd, *const void addr, u32 addrlen);
+    extern i32 getsockname(i32 fd, *void addr, *u32 addrlen);
+    extern int recv(i32 fd, buffer<i8> buf, uint len, i32 flags);
+    extern int send(i32 fd, buffer<const i8> buf, uint len, i32 flags);
+    extern i32 fcntl(i32 fd, i32 cmd, ...);
+    extern i32 close(i32 fd);
+}
+
+@target(linux) {
+    struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    extern i32 poll(*posixPollFd fds, uint nfds, i32 timeout);
+    extern *i32 __errno_location();
+    solSocket: const i32 = 1;
+    soReuseAddr: const i32 = 2;
+    soError: const i32 = 4;
+    oNonBlock: const i32 = 2048;
+    sendFlags: const i32 = 16384; // MSG_NOSIGNAL
+}
+
+@target(macos) {
+    struct sockaddrIn { length u8; family u8; port u16; addr u32; zero buffer<u8, 8>; }
+    extern i32 poll(*posixPollFd fds, u32 nfds, i32 timeout);
+    extern *i32 __error();
+    solSocket: const i32 = 65535;
+    soReuseAddr: const i32 = 4;
+    soError: const i32 = 4103;
+    soNoSigPipe: const i32 = 4130;
+    oNonBlock: const i32 = 4;
+    sendFlags: const i32 = 0;
+}
+
+@target(windows) {
+    extern *void LoadLibraryA(buffer<const i8> name);
+    extern *void GetProcAddress(*void module, buffer<const i8> name);
+    struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    struct pollFd { fd u64; events i16; revents i16; }
+    pollIn: const i16 = 256;
+    pollOut: const i16 = 16;
+    solSocket: const i32 = 65535;
+    soExclusiveAddrUse: const i32 = -5; // ~SO_REUSEADDR in Winsock2.h
+    soError: const i32 = 4103;
+    struct wsaDataBuf { raw buffer<u8, 512>; }
+    struct ws2API {
+        loaded bool;
+        wsaStartup extern func(u16, *void) i32;
+        wsaGetLastError extern func() i32;
+        sock extern func(i32, i32, i32) u64;
+        setSockOpt extern func(u64, i32, i32, *const void, i32) i32;
+        getSockOpt extern func(u64, i32, i32, *void, *i32) i32;
+        bind extern func(u64, *const void, i32) i32;
+        listen extern func(u64, i32) i32;
+        accept extern func(u64, *void, *i32) u64;
+        connect extern func(u64, *const void, i32) i32;
+        getSockName extern func(u64, *void, *i32) i32;
+        wsaPoll extern func(*pollFd, u32, i32) i32;
+        recv extern func(u64, buffer<i8>, i32, i32) i32;
+        send extern func(u64, buffer<const i8>, i32, i32) i32;
+        closeSock extern func(u64) i32;
+        ioctlSock extern func(u64, u32, *u32) i32;
+    }
+    ws2Mutex: sync.Mutex;
+    ws2: ws2API;
+    func loadWinsock() bool {
+        ws2Mutex.Lock(); defer ws2Mutex.Unlock();
+        if (ws2.loaded) return true;
+        cLib := ("ws2_32.dll\0") -> []i8;
+        lib := extern.LoadLibraryA(cLib.data);
+        if ((lib -> int) == 0) return false;
+        pStart := extern.GetProcAddress(lib, (("WSAStartup\0") -> []i8).data);
+        pErr := extern.GetProcAddress(lib, (("WSAGetLastError\0") -> []i8).data);
+        pSock := extern.GetProcAddress(lib, (("socket\0") -> []i8).data);
+        pOpt := extern.GetProcAddress(lib, (("setsockopt\0") -> []i8).data);
+        pGOpt := extern.GetProcAddress(lib, (("getsockopt\0") -> []i8).data);
+        pBind := extern.GetProcAddress(lib, (("bind\0") -> []i8).data);
+        pListen := extern.GetProcAddress(lib, (("listen\0") -> []i8).data);
+        pAccept := extern.GetProcAddress(lib, (("accept\0") -> []i8).data);
+        pConnect := extern.GetProcAddress(lib, (("connect\0") -> []i8).data);
+        pName := extern.GetProcAddress(lib, (("getsockname\0") -> []i8).data);
+        pPoll := extern.GetProcAddress(lib, (("WSAPoll\0") -> []i8).data);
+        pRecv := extern.GetProcAddress(lib, (("recv\0") -> []i8).data);
+        pSend := extern.GetProcAddress(lib, (("send\0") -> []i8).data);
+        pClose := extern.GetProcAddress(lib, (("closesocket\0") -> []i8).data);
+        pIoctl := extern.GetProcAddress(lib, (("ioctlsocket\0") -> []i8).data);
+        if ((pStart -> int) == 0 || (pErr -> int) == 0 || (pSock -> int) == 0 || (pOpt -> int) == 0 ||
+            (pGOpt -> int) == 0 || (pBind -> int) == 0 || (pListen -> int) == 0 || (pAccept -> int) == 0 ||
+            (pConnect -> int) == 0 || (pName -> int) == 0 || (pPoll -> int) == 0 || (pRecv -> int) == 0 ||
+            (pSend -> int) == 0 || (pClose -> int) == 0 || (pIoctl -> int) == 0) return false;
+        ws2.wsaStartup = pStart -> (extern func(u16, *void) i32);
+        ws2.wsaGetLastError = pErr -> (extern func() i32);
+        ws2.sock = pSock -> (extern func(i32, i32, i32) u64);
+        ws2.setSockOpt = pOpt -> (extern func(u64, i32, i32, *const void, i32) i32);
+        ws2.getSockOpt = pGOpt -> (extern func(u64, i32, i32, *void, *i32) i32);
+        ws2.bind = pBind -> (extern func(u64, *const void, i32) i32);
+        ws2.listen = pListen -> (extern func(u64, i32) i32);
+        ws2.accept = pAccept -> (extern func(u64, *void, *i32) u64);
+        ws2.connect = pConnect -> (extern func(u64, *const void, i32) i32);
+        ws2.getSockName = pName -> (extern func(u64, *void, *i32) i32);
+        ws2.wsaPoll = pPoll -> (extern func(*pollFd, u32, i32) i32);
+        ws2.recv = pRecv -> (extern func(u64, buffer<i8>, i32, i32) i32);
+        ws2.send = pSend -> (extern func(u64, buffer<const i8>, i32, i32) i32);
+        ws2.closeSock = pClose -> (extern func(u64) i32);
+        ws2.ioctlSock = pIoctl -> (extern func(u64, u32, *u32) i32);
+        data: wsaDataBuf;
+        if (ws2.wsaStartup(0x0202, (&data) -> (*void)) != 0) return false;
+        ws2.loaded = true;
+        return true;
+    }
+}
+
+func lastSockErr() i32 {
+    @target(linux) { return *extern.__errno_location(); }
+    @target(macos) { return *extern.__error(); }
+    @target(windows) { return ws2.wsaGetLastError(); }
+}
+
+func isWouldBlock(err i32) bool {
+    @target(linux) { return err == 11 || err == 4; }          // EAGAIN/EWOULDBLOCK, EINTR
+    @target(macos) { return err == 35 || err == 4; }          // EAGAIN/EWOULDBLOCK, EINTR
+    @target(windows) { return err == 10035 || err == 10004; } // WSAEWOULDBLOCK, WSAEINTR
+}
+
+func isInProgress(err i32) bool {
+    @target(linux) { return err == 115 || err == 11 || err == 4; }        // EINPROGRESS, EAGAIN, EINTR
+    @target(macos) { return err == 36 || err == 35 || err == 4; }         // EINPROGRESS, EAGAIN, EINTR
+    @target(windows) { return err == 10035 || err == 10036 || err == 10004; } // WSAEWOULDBLOCK, WSAEINPROGRESS, WSAEINTR
+}
+
+func isConnectReady(fd int) bool {
+    @target(linux) {
+        pfd := posixPollFd{fd -> i32, 4, 0}; // POLLOUT
+        return extern.poll(&pfd, 1, 0) > 0;
+    }
+    @target(macos) {
+        pfd := posixPollFd{fd -> i32, 4, 0}; // POLLOUT
+        return extern.poll(&pfd, 1, 0) > 0;
+    }
+    @target(windows) {
+        pfd := pollFd{fd -> u64, pollOut, 0};
+        return ws2.wsaPoll(&pfd, 1, 0) > 0;
+    }
+}
+
+func setNonBlocking(fd int) bool {
+    @target(linux, macos) {
+        flags := extern.fcntl(fd -> i32, 3); // F_GETFL
+        if (flags < 0) return false;
+        return extern.fcntl(fd -> i32, 4, flags | oNonBlock) == 0; // F_SETFL
+    }
+    @target(windows) {
+        mode: u32 = 1;
+        return ws2.ioctlSock(fd -> u64, 0x8004667e, &mode) == 0; // FIONBIO
+    }
+}
+
+func closeRawSock(fd int) {
+    if (fd < 0) return;
+    reactorDeregister(fd);
+    @target(linux, macos) { _ = extern.close(fd -> i32); }
+    @target(windows) { _ = ws2.closeSock(fd -> u64); }
+}
+
+func htons(v u16) u16 { return ((v & 0xff) << 8) | ((v >> 8) & 0xff); }
+func ntohs(v u16) u16 { return htons(v); }
+
+func parseUintDecimal(s string) Result<int> {
+    if (len(s) == 0) return Result<int>.error("net: invalid number");
+    val := 0;
+    for (i := 0; i < len(s); i++) {
+        c := s[i];
+        if (c < '0' || c > '9') return Result<int>.error("net: invalid number");
+        val = val * 10 + ((c - '0') -> int);
+        if (val > 65535) return Result<int>.error("net: number out of range");
+    }
+    return Result<int>.value(val);
+}
+
+func parseIPv4(host string) Result<u32> {
+    if (host == "" || host == "0.0.0.0") return Result<u32>.value(0 -> u32);
+    if (host == "localhost") host = "127.0.0.1";
+    parts: [4]u32;
+    part := 0;
+    pos := 0;
+    for (part < 4) {
+        dot := -1;
+        for (i := pos; i < len(host); i++) {
+            if (host[i] == '.') { dot = i; break; }
+        }
+        seg := dot >= 0 ? host[pos:dot] : host[pos:];
+        if ((part < 3 && dot < 0) || (part == 3 && dot >= 0)) {
+            return Result<u32>.error("net: invalid IPv4 address");
+        }
+        n := try parseUintDecimal(seg);
+        if (n < 0 || n > 255) return Result<u32>.error("net: invalid IPv4 address");
+        parts[part] = n -> u32;
+        part++;
+        if (dot >= 0) pos = dot + 1;
+    }
+    return Result<u32>.value(parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24));
+}
+
+func formatIPv4(addr u32) string {
+    a := (addr & 0xff) -> int;
+    b := ((addr >> 8) & 0xff) -> int;
+    c := ((addr >> 16) & 0xff) -> int;
+    d := ((addr >> 24) & 0xff) -> int;
+    return io.Sprint(a) + "." + io.Sprint(b) + "." + io.Sprint(c) + "." + io.Sprint(d);
+}
+
+struct parsedAddr {
+    ip u32;
+    port u16;
+}
+
+func parseHostPort(addr string) Result<parsedAddr> {
+    colon := -1;
+    for (i := len(addr) - 1; i >= 0; i--) {
+        if (addr[i] == ':') { colon = i; break; }
+    }
+    if (colon < 0) return Result<parsedAddr>.error("net: missing port in address");
+    host := addr[:colon];
+    portStr := addr[colon + 1:];
+    port := try parseUintDecimal(portStr);
+    if (port < 0 || port > 65535) return Result<parsedAddr>.error("net: invalid port");
+    ip := try parseIPv4(host);
+    return Result<parsedAddr>.value(parsedAddr{ip, port -> u16});
+}
+
+func makeSockaddrIn(ip u32, port u16) sockaddrIn {
+    sa: sockaddrIn;
+    @target(macos) {
+        sa.length = 16;
+        sa.family = 2; // AF_INET
+    }
+    @target(linux, windows) {
+        sa.family = 2; // AF_INET
+    }
+    sa.port = htons(port);
+    sa.addr = ip;
+    return sa;
+}
+
+func getSocketError(fd int) i32 {
+    errVal: i32 = 0;
+    @target(linux, macos) {
+        optlen: u32 = 4;
+        if (extern.getsockopt(fd -> i32, solSocket, soError, (&errVal) -> (*void), &optlen) != 0) {
+            return lastSockErr();
+        }
+        return errVal;
+    }
+    @target(windows) {
+        optlen: i32 = 4;
+        if (ws2.getSockOpt(fd -> u64, solSocket, soError, (&errVal) -> (*void), &optlen) != 0) {
+            return lastSockErr();
+        }
+        return errVal;
+    }
+}
+
+// Fixed stripe mutexes and per-stripe handle tables avoid leaking per-socket
+// native sync.Mutex resources and allow Close() to free sockHandle safely even
+// when TcpStream/TcpListener values are copied.
+sockLockStripes: const int = 64;
+sockLocks: [64]sync.Mutex;
+sockTables: [64]map[int]*sockHandle;
+sockIdMu: sync.Mutex;
+nextSockId: int = 1;
+
+struct sockHandle {
+    id int;
+    stripe int;
+    fd int;
+}
+
+func allocSockHandle(fd int) int {
+    sockIdMu.Lock();
+    id := nextSockId;
+    nextSockId++;
+    sockIdMu.Unlock();
+    stripe := id & (sockLockStripes - 1);
+    h := new(sockHandle);
+    h.id = id;
+    h.stripe = stripe;
+    h.fd = fd;
+    sockLocks[stripe].Lock();
+    sockTables[stripe][id] = h;
+    sockLocks[stripe].Unlock();
+    return id;
+}
+
+func lockStripe(id int) int {
+    stripe := id & (sockLockStripes - 1);
+    sockLocks[stripe].Lock();
+    return stripe;
+}
+
+func unlockStripe(stripe int) {
+    sockLocks[stripe].Unlock();
+}
+
+// TcpStream is an async TCP connection.
+struct TcpStream {
+    @private id int;
+    @private remoteAddr string;
+}
+
+// RemoteAddr returns the peer's "ip:port" address, or "" if unknown.
+func (s TcpStream) RemoteAddr() string {
+    return s.remoteAddr;
+}
+
+// TcpListener accepts incoming async TCP connections.
+struct TcpListener {
+    @private id int;
+    @private addr string;
+}
+
+// Addr returns the listener's bound "ip:port" address.
+func (l TcpListener) Addr() string {
+    return l.addr;
+}
+
+func closeSockId(id int) {
+    if (id <= 0) return;
+    stripe := lockStripe(id);
+    h, ok := sockTables[stripe][id];
+    if (!ok) {
+        unlockStripe(stripe);
+        return;
+    }
+    fd := h.fd;
+    delete(sockTables[stripe], id);
+    toWake := reactorDeregisterCollect(fd);
+    if (fd >= 0) {
+        @target(linux, macos) { _ = extern.close(fd -> i32); }
+        @target(windows) { _ = ws2.closeSock(fd -> u64); }
+    }
+    unlockStripe(stripe);
+    free(h);
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
+// Close closes the TCP listener and wakes any pending Accept futures.
+func (l TcpListener) Close() {
+    closeSockId(l.id);
+}
+
+// Close closes the TCP stream and wakes any pending Read/Write futures.
+func (s TcpStream) Close() {
+    closeSockId(s.id);
+}
+
+// Listen binds and listens for TCP connections on addr (e.g. "127.0.0.1:0").
+func Listen(addr string) Result<TcpListener> {
+    @target(windows) {
+        if (!loadWinsock()) return Result<TcpListener>.error("net: failed to initialize Winsock");
+    }
+    parsed := try parseHostPort(addr);
+    fd := -1;
+    @target(linux, macos) {
+        fd = extern.socket(2, 1, 0) -> int; // AF_INET, SOCK_STREAM
+        if (fd < 0) return Result<TcpListener>.error("net: socket failed");
+        one: i32 = 1;
+        _ = extern.setsockopt(fd -> i32, solSocket, soReuseAddr, (&one) -> (*const void), 4);
+    }
+    @target(windows) {
+        raw := ws2.sock(2, 1, 0);
+        if (raw == (~(0 -> u64))) return Result<TcpListener>.error("net: socket failed");
+        fd = raw -> int;
+        one: i32 = 1;
+        _ = ws2.setSockOpt(raw, solSocket, soExclusiveAddrUse, (&one) -> (*const void), 4);
+    }
+    if (!setNonBlocking(fd)) {
+        closeRawSock(fd);
+        return Result<TcpListener>.error("net: failed to set non-blocking mode");
+    }
+    sa := makeSockaddrIn(parsed.ip, parsed.port);
+    bindOk := false;
+    listenOk := false;
+    @target(linux, macos) {
+        bindOk = extern.bind(fd -> i32, (&sa) -> (*const void), 16) == 0;
+        if (bindOk) listenOk = extern.listen(fd -> i32, 128) == 0;
+    }
+    @target(windows) {
+        bindOk = ws2.bind(fd -> u64, (&sa) -> (*const void), 16) == 0;
+        if (bindOk) listenOk = ws2.listen(fd -> u64, 128) == 0;
+    }
+    if (!bindOk) {
+        closeRawSock(fd);
+        return Result<TcpListener>.error("net: bind failed");
+    }
+    if (!listenOk) {
+        closeRawSock(fd);
+        return Result<TcpListener>.error("net: listen failed");
+    }
+    boundSa: sockaddrIn;
+    @target(linux, macos) {
+        slen: u32 = 16;
+        _ = extern.getsockname(fd -> i32, (&boundSa) -> (*void), &slen);
+    }
+    @target(windows) {
+        slen: i32 = 16;
+        _ = ws2.getSockName(fd -> u64, (&boundSa) -> (*void), &slen);
+    }
+    boundAddr := formatIPv4(boundSa.addr) + ":" + io.Sprint(ntohs(boundSa.port) -> int);
+    id := allocSockHandle(fd);
+    return Result<TcpListener>.value(TcpListener{id, boundAddr});
+}
+
+struct acceptFuture {
+    id int;
+}
+
+func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<TcpStream>>.pending;
+    }
+    if (f.id <= 0) {
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
+    }
+    stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: listener closed"));
+    }
+    fd := h.fd;
+
+    clientFd := -1;
+    sa: sockaddrIn;
+    @target(linux, macos) {
+        slen: u32 = 16;
+        clientFd = extern.accept(fd -> i32, (&sa) -> (*void), &slen) -> int;
+    }
+    @target(windows) {
+        slen: i32 = 16;
+        raw := ws2.accept(fd -> u64, (&sa) -> (*void), &slen);
+        if (raw != (~(0 -> u64))) clientFd = raw -> int;
+    }
+    if (clientFd >= 0) {
+        stripeLocked = false;
+        unlockStripe(stripe);
+        if (!setNonBlocking(clientFd)) {
+            closeRawSock(clientFd);
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
+        }
+        one: i32 = 1;
+        @target(linux, macos) {
+            _ = extern.setsockopt(clientFd -> i32, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
+        }
+        @target(macos) {
+            _ = extern.setsockopt(clientFd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
+        }
+        @target(windows) {
+            _ = ws2.setSockOpt(clientFd -> u64, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
+        }
+        peer := formatIPv4(sa.addr) + ":" + io.Sprint(ntohs(sa.port) -> int);
+        cid := allocSockHandle(clientFd);
+        cx.ioCalls++;
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, peer}));
+    }
+    err := lastSockErr();
+    if (isWouldBlock(err)) {
+        regOk := reactorRegisterRead(fd, cx.Waker());
+        if (!regOk) {
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+        }
+        return Poll<Result<TcpStream>>.pending;
+    }
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: accept failed"));
+}
+
+// Accept returns a Future that resolves to the next incoming TCP connection.
+func (l TcpListener) Accept() Future<Result<TcpStream>> {
+    return acceptFuture{l.id};
+}
+
+struct pendingDial {
+    fd int;
+    wakerKey int;
+}
+
+dialMu: sync.Mutex;
+dialCleanupTag: const int = 4 << 60;
+nextDialId: int = 1;
+pendingDials: map[int]pendingDial = map[int]pendingDial{};
+
+func registerPendingDial(fd int, wakerKey int) int {
+    dialMu.Lock();
+    id := nextDialId;
+    nextDialId++;
+    pendingDials[id] = pendingDial{fd, wakerKey};
+    dialMu.Unlock();
+    return id;
+}
+
+func cancelPendingDial(id int, expectedWkKey int) {
+    if (id == 0) return;
+    dialMu.Lock();
+    ent, ok := pendingDials[id];
+    if (!ok || (expectedWkKey != 0 && ent.wakerKey != expectedWkKey)) {
+        dialMu.Unlock();
+        return;
+    }
+    delete(pendingDials, id);
+    dialMu.Unlock();
+    reactorDeregister(ent.fd);
+    closeRawSock(ent.fd);
+}
+
+struct dialFuture {
+    addr string;
+    resolvedAddr string;
+    started bool;
+    dialId int;
+    registeredWaker Waker;
+}
+
+func (f *dialFuture) syncDialWaker(wk Waker) {
+    if (f.dialId == 0) return;
+    newKey := wk.data -> int;
+    if ((f.registeredWaker.data -> int) == newKey) return;
+    id := f.dialId;
+    dialMu.Lock();
+    ent, ok := pendingDials[id];
+    if (ok) {
+        pendingDials[id] = pendingDial{ent.fd, newKey};
+    }
+    dialMu.Unlock();
+    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | id);
+    f.registeredWaker = wk;
+    if (ok && newKey != 0) {
+        runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id, newKey); });
+    }
+}
+
+func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
+    if (ioBudgetExhausted(cx)) {
+        wk := cx.Waker();
+        if (f.started && f.dialId != 0) f.syncDialWaker(wk);
+        wk.wake();
+        return Poll<Result<TcpStream>>.pending;
+    }
+    if (!f.started) {
+        f.started = true;
+        @target(windows) {
+            if (!loadWinsock()) {
+                return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to initialize Winsock"));
+            }
+        }
+        parsed := parseHostPort(f.addr);
+        if (parsed.hasError()) {
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error(parsed.error()));
+        }
+        p := parsed.unwrap();
+        resolved := formatIPv4(p.ip) + ":" + io.Sprint(p.port -> int);
+        f.resolvedAddr = resolved;
+        fd := -1;
+        @target(linux, macos) {
+            fd = extern.socket(2, 1, 0) -> int;
+            if (fd < 0) return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: socket failed"));
+        }
+        @target(windows) {
+            raw := ws2.sock(2, 1, 0);
+            if (raw == (~(0 -> u64))) return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: socket failed"));
+            fd = raw -> int;
+        }
+        if (!setNonBlocking(fd)) {
+            closeRawSock(fd);
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
+        }
+        @target(macos) {
+            one: i32 = 1;
+            _ = extern.setsockopt(fd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
+        }
+        sa := makeSockaddrIn(p.ip, p.port);
+        rc: i32 = -1;
+        @target(linux, macos) {
+            rc = extern.connect(fd -> i32, (&sa) -> (*const void), 16);
+        }
+        @target(windows) {
+            rc = ws2.connect(fd -> u64, (&sa) -> (*const void), 16);
+        }
+        if (rc == 0) {
+            cid := allocSockHandle(fd);
+            cx.ioCalls++;
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, resolved}));
+        }
+        err := lastSockErr();
+        if (isInProgress(err)) {
+            wk := cx.Waker();
+            if (!reactorRegisterWrite(fd, wk)) {
+                closeRawSock(fd);
+                return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+            }
+            wkKey := wk.data -> int;
+            id := registerPendingDial(fd, wkKey);
+            f.dialId = id;
+            f.registeredWaker = wk;
+            if (wkKey != 0) {
+                runtime.RegisterWakerCleanup(wk, dialCleanupTag | id, func() { cancelPendingDial(id, wkKey); });
+            }
+            return Poll<Result<TcpStream>>.pending;
+        }
+        closeRawSock(fd);
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
+    }
+
+    if (f.dialId == 0) {
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
+    wk := cx.Waker();
+
+    // Hold dialMu across isConnectReady + reactorRegisterWrite so a concurrent
+    // cancelPendingDial cannot close and let the OS reuse fd mid-check.
+    dialMu.Lock();
+    dialLocked := true;
+    defer func() { if (dialLocked) dialMu.Unlock(); }();
+    ent, ok := pendingDials[f.dialId];
+    if (!ok) {
+        dialLocked = false;
+        dialMu.Unlock();
+        runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
+        f.dialId = 0;
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
+    fd := ent.fd;
+    newKey := wk.data -> int;
+    // Second+ poll: verify the non-blocking connect has actually completed
+    // (writability or error) before checking SO_ERROR so spurious polls from
+    // JoinAll/Timeout do not return an unconnected TcpStream.
+    if (!isConnectReady(fd)) {
+        if (!reactorRegisterWrite(fd, wk)) {
+            delete(pendingDials, f.dialId);
+            dialLocked = false;
+            dialMu.Unlock();
+            runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
+            f.dialId = 0;
+            reactorDeregister(fd);
+            closeRawSock(fd);
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
+        }
+        if (ent.wakerKey != newKey) {
+            pendingDials[f.dialId] = pendingDial{fd, newKey};
+        }
+        dialLocked = false;
+        dialMu.Unlock();
+        f.syncDialWaker(wk);
+        return Poll<Result<TcpStream>>.pending;
+    }
+    delete(pendingDials, f.dialId);
+    dialLocked = false;
+    dialMu.Unlock();
+    runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
+    f.dialId = 0;
+    soErr := getSocketError(fd);
+    if (soErr != 0) {
+        reactorDeregister(fd);
+        closeRawSock(fd);
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
+    }
+    reactorDeregister(fd);
+    cid := allocSockHandle(fd);
+    cx.ioCalls++;
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.resolvedAddr}));
+}
+
+// Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").
+func Dial(addr string) Future<Result<TcpStream>> {
+    return dialFuture{addr, "", false, 0, Waker{}};
+}
+
+struct readFuture {
+    id int;
+    maxBytes int;
+}
+
+func (f *readFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<[]i8>>.pending;
+    }
+    if (f.id <= 0) {
+        return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
+    }
+    capN := f.maxBytes > 0 ? f.maxBytes : 4096;
+    if (capN > 1048576) capN = 1048576;
+    buf: [capN]i8;
+
+    stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: stream closed"));
+    }
+    fd := h.fd;
+    n := -1;
+    @target(linux, macos) {
+        n = extern.recv(fd -> i32, buf.data, capN -> uint, 0);
+    }
+    @target(windows) {
+        n = ws2.recv(fd -> u64, buf.data, capN -> i32, 0) -> int;
+    }
+    if (n >= 0) {
+        stripeLocked = false;
+        unlockStripe(stripe);
+        out := []i8{};
+        for (i := 0; i < n; i++) out.append(buf[i]);
+        cx.ioCalls++;
+        return Poll<Result<[]i8>>.ready(Result<[]i8>.value(out));
+    }
+    err := lastSockErr();
+    if (isWouldBlock(err)) {
+        regOk := reactorRegisterRead(fd, cx.Waker());
+        if (!regOk) {
+            return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: reactor registration failed"));
+        }
+        return Poll<Result<[]i8>>.pending;
+    }
+    return Poll<Result<[]i8>>.ready(Result<[]i8>.error("net: read failed"));
+}
+
+// Read returns a Future that reads up to maxBytes from the stream.
+// An empty slice indicates EOF.
+func (s TcpStream) Read(maxBytes int) Future<Result<[]i8>> {
+    return readFuture{s.id, maxBytes};
+}
+
+struct writeFuture {
+    id int;
+    data []i8;
+    offset int;
+}
+
+func (f *writeFuture) poll(cx *Context) Poll<Result<int>> {
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<Result<int>>.pending;
+    }
+    if (f.id <= 0) {
+        return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
+    }
+    stripe := lockStripe(f.id);
+    stripeLocked := true;
+    defer func() { if (stripeLocked) unlockStripe(stripe); }();
+    h, ok := sockTables[stripe][f.id];
+    if (!ok || h.fd < 0) {
+        return Poll<Result<int>>.ready(Result<int>.error("net: stream closed"));
+    }
+    fd := h.fd;
+
+    wroteAny := false;
+    for (f.offset < len(f.data)) {
+        rem := len(f.data) - f.offset;
+        if (rem > 1048576) rem = 1048576;
+        ptr := (&f.data[f.offset]) -> (buffer<const i8>);
+        n := -1;
+        @target(linux, macos) {
+            n = extern.send(fd -> i32, ptr, rem -> uint, sendFlags);
+        }
+        @target(windows) {
+            n = ws2.send(fd -> u64, ptr, rem -> i32, 0) -> int;
+        }
+        if (n > 0) {
+            f.offset += n;
+            wroteAny = true;
+            cx.ioCalls++;
+            if (f.offset < len(f.data) && ioBudgetExhausted(cx)) {
+                stripeLocked = false;
+                unlockStripe(stripe);
+                cx.Waker().wake();
+                return Poll<Result<int>>.pending;
+            }
+            continue;
+        }
+        if (n == 0) {
+            return Poll<Result<int>>.ready(Result<int>.error("net: short write"));
+        }
+        err := lastSockErr();
+        if (isWouldBlock(err)) {
+            regOk := reactorRegisterWrite(fd, cx.Waker());
+            if (!regOk) {
+                return Poll<Result<int>>.ready(Result<int>.error("net: reactor registration failed"));
+            }
+            return Poll<Result<int>>.pending;
+        }
+        return Poll<Result<int>>.ready(Result<int>.error("net: write failed"));
+    }
+    stripeLocked = false;
+    unlockStripe(stripe);
+    if (!wroteAny) cx.ioCalls++;
+    return Poll<Result<int>>.ready(Result<int>.value(f.offset));
+}
+
+// Write returns a Future that writes all bytes in data to the stream.
+func (s TcpStream) Write(data []i8) Future<Result<int>> {
+    return writeFuture{s.id, data, 0};
+}
+
+// WriteString returns a Future that writes text to the stream.
+func (s TcpStream) WriteString(text string) Future<Result<int>> {
+    return s.Write(text -> []i8);
+}
+
+// ReadString returns a Future that reads up to maxBytes as a string.
+async func readStringAsync(s TcpStream, maxBytes int) Result<string> {
+    bytes := s.Read(maxBytes).await();
+    if (bytes.hasError()) return Result<string>.error(bytes.error());
+    return Result<string>.value(bytes.unwrap() -> string);
+}
+
+func (s TcpStream) ReadString(maxBytes int) Future<Result<string>> {
+    return readStringAsync(s, maxBytes);
+}

@@ -90,6 +90,22 @@ func curlActiveSSLBackend() string {
     return trim(activeBytes -> string);
 }
 
+func openSSLMatchesCurlBackend(activeBackend string) bool {
+    if (len(activeBackend) <= 8 || activeBackend[:8] != "openssl/") return false;
+    if ((sslProcs.opensslVersion -> int) == 0) return false;
+    curlRest := activeBackend[8:];
+    sp := index(curlRest, " ");
+    curlVer := sp >= 0 ? curlRest[:sp] : curlRest;
+    rawLoaded := sslProcs.opensslVersion(0);
+    if ((rawLoaded -> int) == 0) return false;
+    loaded := lower(cStringToOcean(rawLoaded));
+    if (len(loaded) <= 8 || loaded[:8] != "openssl ") return false;
+    loadedRest := loaded[8:];
+    lsp := index(loadedRest, " ");
+    loadedVer := lsp >= 0 ? loadedRest[:lsp] : loadedRest;
+    return curlVer != "" && curlVer == loadedVer;
+}
+
 func clientConnectionState(easy *void, cfg TLSConfig, sniHost string) ConnectionState {
     cs: ConnectionState;
     cs.HandshakeComplete = true;
@@ -97,7 +113,7 @@ func clientConnectionState(easy *void, cfg TLSConfig, sniHost string) Connection
     cs.PeerCertificateVerified = !cfg.InsecureSkipVerify;
     tlsPtr := zero(*curlTLSSessionInfo);
     if (extern.curl_easy_getinfo(easy, infoTLSSslPtr, &tlsPtr) == 0 && (tlsPtr -> int) != 0) {
-        if (tlsPtr.backend == 1 && (tlsPtr.internals -> int) != 0 && loadOpenSSL()) {
+        if (tlsPtr.backend == 1 && (tlsPtr.internals -> int) != 0 && loadOpenSSL() && openSSLMatchesCurlBackend(curlActiveSSLBackend())) {
             cs.Version = tlsVersionFromWire(sslProcs.sslVersion(tlsPtr.internals));
             if ((sslProcs.sslGetCurrentCipher -> int) != 0 && (sslProcs.sslCipherGetName -> int) != 0) {
                 cipher := sslProcs.sslGetCurrentCipher(tlsPtr.internals);

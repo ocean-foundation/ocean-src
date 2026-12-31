@@ -1,0 +1,44 @@
+package runtime;
+
+// defaultIoBudget is the default per-poll cooperative I/O budget (matching Tokio).
+defaultIoBudget: const int = 128;
+
+// IoBudget returns the maximum number of immediately-ready async I/O calls a
+// task may perform in a single poll before yielding cooperatively to the
+// runtime. Returning 0 (or a negative value) disables the limit.
+func IoBudget() int {
+    return defaultIoBudget;
+}
+
+func ioBudgetExhausted(cx *Context) bool {
+    limit := IoBudget();
+    return limit > 0 && cx.ioCalls >= limit;
+}
+
+// IoDriver is an optional OS I/O parker hook implemented by async I/O reactors
+// (such as package net). When registered via SetIoDriver, a supporting runtime
+// parks at most one idle worker directly inside Park() instead of spawning a
+// dedicated reactor thread, wakes it via Unpark(), and periodically calls
+// non-blocking Poll() while all workers are busy.
+interface IoDriver {
+    Park();
+    Poll();
+    Unpark();
+}
+
+struct yieldFuture {
+    yielded bool;
+}
+
+func (y *yieldFuture) poll(cx *Context) Poll<void> {
+    if (y.yielded) return Poll<void>.ready;
+    y.yielded = true;
+    cx.Waker().wake();
+    return Poll<void>.pending;
+}
+
+// YieldNow returns a future that yields control to the runtime once and then
+// completes.
+func YieldNow() Future<void> {
+    return yieldFuture{false};
+}

@@ -1,0 +1,291 @@
+@target(native)
+package asyncio;
+
+import "os";
+import "os/exec";
+import "runtime";
+import "testing";
+import "time";
+
+async func computeVal(x int) int {
+    Yield().await();
+    return x * 2;
+}
+
+async func slowVal(ms int, v int) int {
+    Sleep(ms * time.Millisecond).await();
+    return v;
+}
+
+@test func TestYieldAndJoinAll(t *testing.T) {
+    Yield().await();
+    futs := []Future<int>{};
+    futs.append(computeVal(1));
+    futs.append(computeVal(2));
+    futs.append(computeVal(3));
+    vals := JoinAll<int>(futs).await();
+    if (len(vals) != 3) { t.Errorf("expected 3 results, got {}", len(vals)); return; }
+    if (vals[0] != 2 || vals[1] != 4 || vals[2] != 6) {
+        t.Errorf("unexpected JoinAll results: {}, {}, {}", vals[0], vals[1], vals[2]);
+    }
+    empty := JoinAll<int>([]Future<int>{}).await();
+    if (len(empty) != 0) t.Errorf("expected 0 results for empty JoinAll, got {}", len(empty));
+}
+
+@test func TestSleepAndTimeout(t *testing.T) {
+    start := time.Monotonic();
+    Sleep(30 * time.Millisecond).await();
+    elapsed := time.Monotonic() - start;
+    if (elapsed < 10 * time.Millisecond) {
+        t.Errorf("Sleep returned too early: {} ns", elapsed);
+    }
+
+    // Fast future completes before timeout.
+    okRes := Timeout<int>(2 * time.Second, computeVal(21)).await();
+    if (okRes.hasError()) {
+        t.Errorf("expected fast Timeout to succeed, got: {}", okRes.error());
+    } else if (okRes.unwrap() != 42) {
+        t.Errorf("expected 42, got {}", okRes.unwrap());
+    }
+
+    // Slow future times out.
+    errRes := Timeout<int>(20 * time.Millisecond, slowVal(400, 7)).await();
+    if (!errRes.hasError()) {
+        t.Errorf("expected slow Timeout to fail, got value {}", errRes.unwrap());
+    }
+}
+
+@test func TestSpawnBlockingAndFileIO(t *testing.T) {
+    v := SpawnBlocking<int>(func() int { return 123; }).await();
+    if (v != 123) t.Errorf("expected 123, got {}", v);
+
+    tmpRes := os.CreateTemp("ocean-async-test-");
+    if (tmpRes.hasError()) { t.Error("CreateTemp failed: " + tmpRes.error()); return; }
+    path := tmpRes.unwrap();
+    defer func() { _ = os.Remove(path); }();
+
+    wRes := WriteFile(path, "hello async file").await();
+    if (wRes.hasError()) { t.Error("WriteFile failed: " + wRes.error()); return; }
+
+    rRes := ReadFile(path).await();
+    if (rRes.hasError()) { t.Error("ReadFile failed: " + rRes.error()); return; }
+    if (rRes.unwrap() != "hello async file") {
+        t.Error("ReadFile mismatch: " + rRes.unwrap());
+    }
+
+    openRes := Open(path, os.FileMode.Read).await();
+    if (openRes.hasError()) { t.Error("Open failed: " + openRes.error()); return; }
+    f := openRes.unwrap();
+    chunkRes := f.Readchunk(5).await();
+    if (chunkRes.hasError()) { f.Close(); t.Error("Readchunk failed: " + chunkRes.error()); return; }
+    if ((chunkRes.unwrap() -> string) != "hello") {
+        f.Close();
+        t.Error("Readchunk mismatch: " + (chunkRes.unwrap() -> string));
+        return;
+    }
+
+    // Close while a queued read is in flight: Close returns immediately,
+    // subsequent ops fail immediately, and the in-flight read finishes cleanly.
+    inFlight := f.Readall();
+    f.Close();
+    afterClose := f.Readchunk(1).await();
+    if (!afterClose.hasError()) {
+        t.Error("expected Readchunk after Close to fail");
+    }
+    restRes := inFlight.await();
+    if (restRes.hasError()) {
+        t.Error("in-flight Readall failed: " + restRes.error());
+    } else if ((restRes.unwrap() -> string) != "hello async file") {
+        t.Error("in-flight Readall mismatch: " + (restRes.unwrap() -> string));
+    }
+}
+
+@test func TestWaitProcess(t *testing.T) {
+    @target(linux, macos) {
+        cmd := exec.Command("/bin/sh", "-c", "exit 0");
+        res := Wait(&cmd).await();
+        if (res.hasError()) { t.Error("Wait failed: " + res.error()); return; }
+        if (res.unwrap() != 0) t.Errorf("expected exit code 0, got {}", res.unwrap());
+    }
+}
+
+func testBudgetWake(raw *void) {
+    p := raw -> (*int);
+    *p = *p + 1;
+}
+
+async func sleepZeroLoop(n int) int {
+    for (i := 0; i < n; i++) {
+        Sleep(0).await();
+    }
+    return n;
+}
+
+async func sleepZeroInt() int {
+    Sleep(0).await();
+    return 1;
+}
+
+async func timeoutSleepZeroLoop(n int) int {
+    for (i := 0; i < n; i++) {
+        res := Timeout<int>(time.Second, sleepZeroInt()).await();
+        if (res.hasError()) return -1;
+    }
+    return n;
+}
+
+async func busyUntilStopped(stop *bool) int {
+    iters := 0;
+    for (!(*stop)) {
+        Sleep(0).await();
+        iters++;
+    }
+    return iters;
+}
+
+async func timeoutSetsStop(stop *bool) int {
+    res := Timeout<int>(0, slowVal(400, 9)).await();
+    *stop = true;
+    return res.hasError() ? 1 : 0;
+}
+
+@test func TestJoinAllFairRotationWithBusyChild(t *testing.T) {
+    // 1. Flat JoinAll: busy child at index 0 must not starve Timeout(0, ...) at index 1.
+    stop1 := false;
+    flatFuts := []Future<int>{};
+    flatFuts.append(busyUntilStopped(&stop1));
+    flatFuts.append(timeoutSetsStop(&stop1));
+    flatRes := JoinAll<int>(flatFuts).await();
+    if (len(flatRes) != 2 || flatRes[1] != 1) {
+        t.Errorf("expected flat JoinAll timeout to fire and stop busy child, got len={} res1={}", len(flatRes), len(flatRes) > 1 ? flatRes[1] : -1);
+    }
+
+    // 2. Nested JoinAll with equal child counts (2x2): rotation must not lockstep-starve inner Timeout(0).
+    stop2 := false;
+    innerA := []Future<int>{};
+    innerA.append(busyUntilStopped(&stop2));
+    innerA.append(busyUntilStopped(&stop2));
+    innerB := []Future<int>{};
+    innerB.append(timeoutSetsStop(&stop2));
+    innerB.append(busyUntilStopped(&stop2));
+    outerFuts := []Future<[]int>{};
+    outerFuts.append(JoinAll<int>(innerA));
+    outerFuts.append(JoinAll<int>(innerB));
+    outerRes := JoinAll<[]int>(outerFuts).await();
+    if (len(outerRes) != 2 || len(outerRes[1]) != 2 || outerRes[1][0] != 1) {
+        t.Error("expected nested 2x2 JoinAll timeout to fire and stop all busy children");
+    }
+}
+
+@test func TestIoBudgetLimitAndPropagation(t *testing.T) {
+    budget := runtime.IoBudget();
+    if (budget != 128) {
+        t.Errorf("expected runtime.IoBudget() == 128, got {}", budget);
+    }
+
+    // 1. Sleep(0) loop yields after exactly `budget` immediately-ready completions.
+    wakes := 0;
+    f := sleepZeroLoop(200);
+    cx := Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    p1 := f.poll(&cx);
+    if (!p1.isPending()) t.Error("expected sleepZeroLoop(200) to yield after reaching budget");
+    if (cx.IoCalls() != budget) t.Errorf("expected IoCalls == {}, got {}", budget, cx.IoCalls());
+    if (wakes != 1) t.Errorf("expected 1 wake on budget yield, got {}", wakes);
+
+    cx.ioCalls = 0;
+    p2 := f.poll(&cx);
+    match (p2) {
+        Poll<int>.ready(v) => {
+            if (v != 200) t.Errorf("expected 200, got {}", v);
+        }
+        Poll<int>.pending => {
+            t.Error("expected remaining 72 Sleep(0) calls to complete in second poll");
+        }
+    }
+    if (cx.IoCalls() != 200 - budget) {
+        t.Errorf("expected IoCalls == {}, got {}", 200 - budget, cx.IoCalls());
+    }
+
+    // 2. Timeout propagates cx.ioCalls into and out of its child Context.
+    wakes = 0;
+    tf := timeoutSleepZeroLoop(200);
+    cx = Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    tp1 := tf.poll(&cx);
+    if (!tp1.isPending()) t.Error("expected timeoutSleepZeroLoop(200) to yield after reaching budget");
+    if (cx.IoCalls() != budget) t.Errorf("expected Timeout to propagate IoCalls == {}, got {}", budget, cx.IoCalls());
+    if (wakes != 1) t.Errorf("expected 1 wake from Timeout budget yield, got {}", wakes);
+
+    cx.ioCalls = 0;
+    tp2 := tf.poll(&cx);
+    match (tp2) {
+        Poll<int>.ready(v) => {
+            if (v != 200) t.Errorf("expected 200 from timeoutSleepZeroLoop, got {}", v);
+        }
+        Poll<int>.pending => {
+            t.Error("expected timeoutSleepZeroLoop to complete on second poll");
+        }
+    }
+
+    // 3. blockingFuture respects budget when already completed.
+    bst := new(blockingState<int>);
+    bst.done = true;
+    bst.result = Poll<int>.ready(77);
+    bf := newBlockingFuture<int>(bst);
+    wakes = 0;
+    cx = Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)},
+        ioCalls: budget,
+    };
+    bp1 := bf.poll(&cx);
+    if (!bp1.isPending()) t.Error("expected blockingFuture to yield when budget is exhausted");
+    if (wakes != 1) t.Errorf("expected 1 wake from blockingFuture budget yield, got {}", wakes);
+    cx.ioCalls = 0;
+    bp2 := bf.poll(&cx);
+    match (bp2) {
+        Poll<int>.ready(v) => { if (v != 77) t.Errorf("expected 77, got {}", v); }
+        Poll<int>.pending => { t.Error("expected blockingFuture ready after budget reset"); }
+    }
+    if (cx.IoCalls() != 1) t.Errorf("expected IoCalls == 1 after blockingFuture ready, got {}", cx.IoCalls());
+
+    // 4. Timeout(0, ...) respects budget on timer expiration (no spurious timeout when budget exhausted, and increments ioCalls).
+    wakes = 0;
+    tZeroReady := Timeout<int>(0, sleepZeroInt());
+    cx = Context{
+        waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)},
+        ioCalls: budget,
+    };
+    tzp1 := tZeroReady.poll(&cx);
+    if (!tzp1.isPending()) t.Error("expected Timeout(0, readyFut) to yield when budget is exhausted instead of timing out");
+    if (wakes < 1) t.Errorf("expected wake from Timeout(0) budget yield, got {}", wakes);
+    cx.ioCalls = 0;
+    tzp2 := tZeroReady.poll(&cx);
+    match (tzp2) {
+        Poll<Result<int>>.ready(res) => {
+            if (res.hasError()) t.Error("expected readyFut to win after budget reset, got: " + res.error());
+            else if (res.unwrap() != 1) t.Errorf("expected 1, got {}", res.unwrap());
+        }
+        Poll<Result<int>>.pending => { t.Error("expected Timeout(0, readyFut) ready after budget reset"); }
+    }
+
+    // Expired Timeout(0, pending) increments cx.ioCalls on timeout ready.
+    cx = Context{waker: Waker{(&wakes) -> (*void), Optional<func(*void)>.value(testBudgetWake)}};
+    tZeroExp := Timeout<int>(0, slowVal(400, 9));
+    tzExp := tZeroExp.poll(&cx);
+    match (tzExp) {
+        Poll<Result<int>>.ready(res) => {
+            if (!res.hasError()) t.Error("expected Timeout(0, slowVal) to return timeout error");
+        }
+        Poll<Result<int>>.pending => { t.Error("expected Timeout(0, slowVal) to complete with timeout error"); }
+    }
+    if (cx.IoCalls() != 1) t.Errorf("expected Timeout(0) expiration to increment IoCalls to 1, got {}", cx.IoCalls());
+
+    // Expired Timeout(0, busyChild) still times out even if the child consumes the entire budget.
+    busyRes := Timeout<int>(0, sleepZeroLoop(500)).await();
+    if (!busyRes.hasError()) {
+        t.Errorf("expected Timeout(0, sleepZeroLoop(500)) to time out, got {}", busyRes.unwrap());
+    }
+
+    // 5. End-to-end through runtime.BlockOn completes >128 calls cleanly.
+    got := sleepZeroLoop(200).await();
+    if (got != 200) t.Errorf("expected 200 from BlockOn sleepZeroLoop, got {}", got);
+}

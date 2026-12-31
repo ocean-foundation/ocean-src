@@ -89,50 +89,7 @@ func mimeTypeByExtension(filePath string) string {
     }
 }
 
-// StripPrefix returns a Handler that serves HTTP requests by removing the
-// given prefix from the request's Path (and URL) and invoking handler h.
-// Requests whose Path does not begin with prefix receive 404 Not Found.
-func StripPrefix(prefix string, h Handler) Handler {
-    if (prefix == "") return h;
-    pfx := prefix;
-    next := h;
-    fn := func(w ResponseWriter, r *Request) {
-        p := requestPath(r);
-        if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
-            NotFound(w, r);
-            return;
-        }
-        stripped := p[len(pfx):];
-        if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
-        rawQuery := r.RawQuery;
-        if (rawQuery == "") {
-            q := index(r.URL, "?");
-            if (q >= 0) rawQuery = r.URL[q + 1:];
-        }
-        r2 := *r;
-        if (r2.origPath == "") r2.origPath = p;
-        r2.Path = stripped;
-        r2.RawQuery = rawQuery;
-        r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
-        next.ServeHTTP(w, &r2);
-    };
-    return fn -> HandlerFunc;
-}
-
-// MaxBytesHandler returns a Handler that rejects requests whose body exceeds
-// maxBytes with 413 Payload Too Large before invoking h. Negative values disable the limit.
-func MaxBytesHandler(h Handler, maxBytes int) Handler {
-    limit := maxBytes;
-    next := h;
-    fn := func(w ResponseWriter, r *Request) {
-        if (limit >= 0 && len(r.Body) > limit) {
-            Error(w, "413 payload too large", StatusRequestEntityTooLarge);
-            return;
-        }
-        next.ServeHTTP(w, r);
-    };
-    return fn -> HandlerFunc;
-}
+// fnv1aHex computes a 64-bit FNV-1a digest rendered as 16 lowercase hex chars.
 
 func fnv1aHex(data string) string {
     hash: u64 = 14695981039346656037;
@@ -154,38 +111,43 @@ struct byteRange {
 }
 
 // parseSingleByteRange parses "bytes=start-end", "bytes=start-", or "bytes=-suffix".
-func parseSingleByteRange(header string, total int) Optional<byteRange> {
-    if (total <= 0) return .none;
+// Returns (status, range) where status is:
+//   0 = unsupported range unit or multi-range (ignore Range header, return 200 OK per RFC 9110 §14.2)
+//   1 = valid satisfiable single byte range (return 206 Partial Content)
+//   2 = syntactically invalid or unsatisfiable bytes= range (return 416 Range Not Satisfiable)
+func parseSingleByteRange(header string, total int) (int, byteRange) {
+    empty := byteRange{start: 0, end: 0};
     raw := trim(header);
-    if (len(raw) < 7 || lower(raw[:6]) != "bytes=") return .none;
+    if (len(raw) < 7 || lower(raw[:6]) != "bytes=") return 0, empty;
     spec := trim(raw[6:]);
-    if (index(spec, ",") >= 0) return .none;
+    if (index(spec, ",") >= 0) return 0, empty;
+    if (total <= 0) return 2, empty;
     dash := index(spec, "-");
-    if (dash < 0) return .none;
+    if (dash < 0) return 2, empty;
     left := trim(spec[:dash]);
     right := trim(spec[dash + 1:]);
-    if (left == "" && right == "") return .none;
+    if (left == "" && right == "") return 2, empty;
     if (left == "") {
         n := decimal(right);
-        if (n.hasError()) return .none;
+        if (n.hasError()) return 2, empty;
         suffix := n.unwrap();
-        if (suffix <= 0) return .none;
+        if (suffix <= 0) return 2, empty;
         start := suffix >= total ? 0 : total - suffix;
-        return .value(byteRange{start: start, end: total - 1});
+        return 1, byteRange{start: start, end: total - 1};
     }
     sRes := decimal(left);
-    if (sRes.hasError()) return .none;
+    if (sRes.hasError()) return 2, empty;
     start := sRes.unwrap();
-    if (start >= total) return .none;
+    if (start >= total) return 2, empty;
     end := total - 1;
     if (right != "") {
         eRes := decimal(right);
-        if (eRes.hasError()) return .none;
+        if (eRes.hasError()) return 2, empty;
         end = eRes.unwrap();
-        if (end < start) return .none;
+        if (end < start) return 2, empty;
         if (end >= total) end = total - 1;
     }
-    return .value(byteRange{start: start, end: end});
+    return 1, byteRange{start: start, end: end};
 }
 
 func weakETagMatches(ifNoneMatch string, etag string) bool {
@@ -205,46 +167,44 @@ func weakETagMatches(ifNoneMatch string, etag string) bool {
     return false;
 }
 
-// ServeContent writes static bytes with MIME type, ETag/If-None-Match (304),
-// and single byte-range (206 Partial Content) support.
-func ServeContent(w ResponseWriter, r *Request, name string, data string) {
+// ServeContent builds a Response for static bytes with MIME type detection,
+// ETag/If-None-Match (304), and single byte-range (206 Partial Content) support.
+func ServeContent(r *Request, name string, data string) Response {
     if (r.Method != MethodGet && r.Method != MethodHead) {
-        w.Header().Set("Allow", "GET, HEAD");
-        Error(w, "405 method not allowed", StatusMethodNotAllowed);
-        return;
+        return ErrorResponse(StatusMethodNotAllowed, "405 method not allowed").WithHeader("Allow", "GET, HEAD");
     }
-    ct := w.Header().Get("Content-Type");
-    if (ct == "") {
-        ct = mimeTypeByExtension(name);
-        if (ct == "") ct = DetectContentType(data);
-        w.Header().Set("Content-Type", ct);
-    }
+    ct := mimeTypeByExtension(name);
+    if (ct == "") ct = DetectContentType(data);
     etag := "\"" + fnv1aHex(data) + "\"";
-    w.Header().Set("ETag", etag);
-    w.Header().Set("Accept-Ranges", "bytes");
     for (_, inm := range r.Header.Values("If-None-Match")) {
         if (weakETagMatches(inm, etag)) {
-            w.WriteHeader(StatusNotModified);
-            return;
+            return Status(StatusNotModified)
+                .WithHeader("Content-Type", ct)
+                .WithHeader("ETag", etag)
+                .WithHeader("Accept-Ranges", "bytes");
         }
     }
     rangeHdr := r.Header.Get("Range");
     if (r.Method == MethodGet && rangeHdr != "") {
-        rng := parseSingleByteRange(rangeHdr, len(data));
-        if (!rng.hasValue()) {
-            w.Header().Set("Content-Range", "bytes */" + io.Sprint(len(data)));
-            Error(w, "416 range not satisfiable", 416);
-            return;
+        rStatus, br := parseSingleByteRange(rangeHdr, len(data));
+        if (rStatus == 2) {
+            return ErrorResponse(StatusRangeNotSatisfiable, "416 range not satisfiable")
+                .WithHeader("Content-Range", "bytes */" + io.Sprint(len(data)));
         }
-        br := rng.unwrap();
-        slice := data[br.start:br.end + 1];
-        w.Header().Set("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)));
-        w.Header().Set("Content-Length", io.Sprint(len(slice)));
-        w.WriteHeader(StatusPartialContent);
-        w.Write(slice);
-        return;
+        if (rStatus == 1) {
+            slice := data[br.start:br.end + 1];
+            return NewResponse(StatusPartialContent, slice)
+                .WithHeader("Content-Type", ct)
+                .WithHeader("ETag", etag)
+                .WithHeader("Accept-Ranges", "bytes")
+                .WithHeader("Content-Range", "bytes " + io.Sprint(br.start) + "-" + io.Sprint(br.end) + "/" + io.Sprint(len(data)))
+                .WithHeader("Content-Length", io.Sprint(len(slice)));
+        }
     }
-    w.Header().Set("Content-Length", io.Sprint(len(data)));
-    w.WriteHeader(StatusOK);
-    if (r.Method != MethodHead) w.Write(data);
+    body := r.Method == MethodHead ? "" : data;
+    return NewResponse(StatusOK, body)
+        .WithHeader("Content-Type", ct)
+        .WithHeader("ETag", etag)
+        .WithHeader("Accept-Ranges", "bytes")
+        .WithHeader("Content-Length", io.Sprint(len(data)));
 }

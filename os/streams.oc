@@ -1,13 +1,39 @@
 package os;
 
+import "internal/native";
+
 // Copies share a registry identity, so Close invalidates every copy safely.
 struct File { @private slot int; @private generation int; }
 struct fileRecord { handle int; readable bool; writable bool; closed bool; generation int; binary bool; readEnded bool; seekVersion int; }
 files: []fileRecord;
 
+@target(macos) { fileRegistryMutex := [8]int{0x32aaaba7, 0, 0, 0, 0, 0, 0, 0}; }
+@target(linux) { fileRegistryMutex := [8]int{}; }
+@target(windows) {
+    extern void AcquireSRWLockExclusive(*void lock);
+    extern void ReleaseSRWLockExclusive(*void lock);
+    fileRegistryLock := [1]u64{0};
+}
+
+func lockFileRegistry() {
+    @target(linux, macos) {
+        if (native.pthread_mutex_lock(fileRegistryMutex.data -> (*void)) != 0) panic "could not lock file registry";
+    }
+    @target(windows) {
+        extern.AcquireSRWLockExclusive(fileRegistryLock.data -> (*void));
+    }
+}
+
+func unlockFileRegistry() {
+    @target(linux, macos) { native.pthread_mutex_unlock(fileRegistryMutex.data -> (*void)); }
+    @target(windows) { extern.ReleaseSRWLockExclusive(fileRegistryLock.data -> (*void)); }
+}
+
 // registerFile adds a native handle to the file registry, reusing a closed
 // slot when possible.
 func registerFile(handle int, readable bool, writable bool) File {
+    lockFileRegistry();
+    defer unlockFileRegistry();
     for (i := 0; i < len(files); i++) {
         if (files[i].closed && files[i].generation < 9223372036854775807) {
             generation := files[i].generation + 1;
@@ -24,29 +50,74 @@ func FromDescriptor(handle int, readable bool, writable bool) File {
     if (handle < 0) return panic "invalid file descriptor";
     return registerFile(handle, readable, writable);
 }
-// IsOpen reports whether file has not been closed.
-func (file File) IsOpen() bool {
+func isOpenLocked(file File) bool {
     index := file.slot;
     return index >= 0 && index < len(files) && !files[index].closed && files[index].generation == file.generation;
 }
+// IsOpen reports whether file has not been closed.
+func (file File) IsOpen() bool {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    return isOpenLocked(file);
+}
 // CanRead reports whether file is open and readable.
 func (file File) CanRead() bool {
-    if (!file.IsOpen()) return false;
-    index := file.slot;
-    return files[index].readable;
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return false;
+    return files[file.slot].readable;
 }
 // CanWrite reports whether file is open and writable.
 func (file File) CanWrite() bool {
-    if (!file.IsOpen()) return false;
-    index := file.slot;
-    return files[index].writable;
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return false;
+    return files[file.slot].writable;
 }
 // NativeHandle returns the native descriptor or handle. It panics if file is
 // closed.
 func (file File) NativeHandle() int {
-    if (!file.IsOpen()) return panic "file is closed";
-    index := file.slot;
-    return files[index].handle;
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return panic "file is closed";
+    return files[file.slot].handle;
+}
+
+func setFileBinary(file File, binary bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) files[file.slot].binary = binary;
+}
+
+func getFileReadEnded(file File) bool {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    return isOpenLocked(file) && files[file.slot].readEnded;
+}
+
+func setFileReadEnded(file File, ended bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) files[file.slot].readEnded = ended;
+}
+
+func bumpFileSeekVersion(file File) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (isOpenLocked(file)) {
+        if (files[file.slot].seekVersion == 9223372036854775807) return panic "file seek version exhausted";
+        files[file.slot].seekVersion++;
+        files[file.slot].readEnded = false;
+    }
+}
+
+func markFileClosed(file File) (int, bool) {
+    lockFileRegistry();
+    defer unlockFileRegistry();
+    if (!isOpenLocked(file)) return -1, false;
+    h := files[file.slot].handle;
+    files[file.slot].closed = true;
+    return h, true;
 }
 
 // standardFile opens standard stream number (0, 1 or 2).
@@ -258,8 +329,7 @@ func (file File) Readchunk(n int) Result<[]i8> {
     }
     if (result == -4096) return Result<[]i8>.error("reading is unsupported on this architecture/platform");
     if (result < 0 || result > n) return Result<[]i8>.error("stream read failed");
-    index := file.slot;
-    files[index].readEnded = result == 0;
+    setFileReadEnded(file, result == 0);
     output := []i8{};
     for (i := 0; i < result; i++) output.append(bytes[i]);
     return Result<[]i8>.value(output);
@@ -730,7 +800,7 @@ func (file File) Write(text string) Result<int> {
         if (written == -4) continue;
         if (written <= 0 || written > count) return Result<int>.error("stream write failed");
         offset += written;
-        index := file.slot; files[index].readEnded = false;
+        setFileReadEnded(file, false);
     }
     return Result<int>.value(offset);
 }
@@ -738,10 +808,8 @@ func (file File) Write(text string) Result<int> {
 // Close closes the native handle and invalidates every copy of file.
 // Closing a closed file does nothing; a native failure panics.
 func (file File) Close() {
-    if (!file.IsOpen()) return;
-    handle := file.NativeHandle();
-    index := file.slot;
-    files[index].closed = true;
+    handle, wasOpen := markFileClosed(file);
+    if (!wasOpen) return;
     result := -4096;
     asm x86_64/linux {
         mov eax, 3

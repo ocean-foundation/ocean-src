@@ -1,8 +1,9 @@
 # net/http
 
-Go-inspired HTTP/1.1 and HTTPS clients and servers with full TLS 1.2/1.3
-support, mutual TLS, deadlines, and cancellation. Bodies are owned strings;
-errors use Ocean `Result<T>`.
+HTTP/1.1 and HTTPS client and coroutine-based async server (`async func`,
+`.await()`, `runtime`, `asyncio`, and `net`) with full TLS 1.2/1.3 support,
+mutual TLS, deadlines, and cancellation. Bodies are owned strings; errors use
+Ocean `Result<T>`.
 
 ```ocean
 import "net/http";
@@ -13,15 +14,19 @@ client: http.Client;
 client.Timeout = 5 * time.Second;
 response := client.Get("https://example.com/status").unwrap();
 
-// Server (Go-style API)
-mux := http.NewServeMux();
-mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
-    w.Header().Set("Content-Type", "text/plain");
-    w.Write("hello world");
-});
-http.ListenAndServe(":8080", mux);
+// Async Server (Axum-inspired Router + async handlers)
+async func hello(req *http.Request) http.Response {
+    nameOpt := req.PathValue("name");
+    name := nameOpt.hasValue() ? nameOpt.unwrap() : "world";
+    return http.Text("hello " + name);
+}
+
+router := http.NewRouter()
+    .Get("/hello/{name}", hello);
+
+http.ListenAndServe(":8080", router).await();
 // Or HTTPS:
-http.ListenAndServeTLS(":8443", "server.pem", "server.key", mux);
+http.ListenAndServeTLS(":8443", "server.pem", "server.key", router).await();
 ```
 
 ## API
@@ -58,45 +63,59 @@ http.ListenAndServeTLS(":8443", "server.pem", "server.key", mux);
   `SameSite` (`Default`, `Lax`, `Strict`, `None`), `ParseSetCookie`,
   `ParseCookies`, `SetCookie`, `CookieJar`, and `MemoryCookieJar` (`NewCookieJar()`).
 
-## Server API
+## Async Server API
 
-The server API follows Go's `net/http` design:
+The HTTP server is built on Ocean's stackless coroutines (`runtime.Spawn`,
+`net.TcpListener`, `net.TcpStream`, and `asyncio.Timeout`) and inspired by
+Rust's `axum` / `hyper` ecosystem:
 
-- `ResponseWriter` interface provides `Header() *Header`, `Write(data string) Result<int>`,
-  and `WriteHeader(statusCode int)`. Calling `Write` without `WriteHeader` implicitly
-  writes `StatusOK` (200). Live server writers also implement `Flusher` (`Flush() Result<bool>`)
-  for chunked streaming / SSE responses.
-- `Handler` interface provides `ServeHTTP(w ResponseWriter, r *Request)`.
-- `HandlerFunc` (`type HandlerFunc func(ResponseWriter, *Request)`) adapts ordinary
-  functions into `Handler` values (`fn -> http.HandlerFunc`).
-- `ServeMux` (`NewServeMux()`) provides thread-safe longest-prefix routing with
-  optional HTTP method prefixes (`"GET /items"`), host prefixes (`"api.example.com/v1"`),
-  and named path wildcards (`"/users/{id}"`, `"/files/{path...}"`, accessed via
-  `r.PathValue("id")`). Non-matching methods receive `405 Method Not Allowed` with
-  an `Allow` header; unknown paths receive `404 Not Found`.
-- `DefaultServeMux` is used when `Server.Handler` is `null`, with package-level
-  `Handle(pattern, handler)` and `HandleFunc(pattern, fn)` helpers.
-- Static files & middleware: `DetectContentType`, `ServeContent` (MIME, `ETag`/`If-None-Match`
-  304, single `Range` 206), `ServeFile`, `FileServer`, `StripPrefix`, and `MaxBytesHandler`.
-- Helper functions: `StatusText(code)`, `Error(w, message, code)`, `NotFound(w, r)`,
-  `NotFoundHandler()`, `Redirect(w, r, url, code)`, and `RedirectHandler(url, code)`.
-- Standard `Method*` and `Status*` constants.
-- `Server` struct configures `Addr` (IPv4 or bracketed IPv6 such as `"[::1]:8080"`),
-  `Handler`, `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`,
-  `MaxHeaderBytes` (default 64 KiB), `MaxBodyBytes` (default 16 MiB),
-  `MaxConnections` (default 1024), and `ErrorLog Optional<func(string)>`.
-  - `Listen() Result<string>` binds and returns the resolved address (useful with `:0`).
-  - `Serve() Result<bool>` and `ServeTLS(certFile, keyFile) Result<bool>` accept and
-    serve HTTP/1.1 (including keep-alive, chunked request/response bodies, and
-    per-connection `Request.Cancel`) concurrently, recovering handler panics with
-    `500 Internal Server Error`.
+- `Handler` interface provides `Serve(req *Request) Future<Response>`.
+- `HandlerFunc` (`type HandlerFunc func(*Request) Future<Response>`) adapts
+  async functions into `Handler` values (`fn -> http.HandlerFunc`).
+- Ergonomic `Response` constructors & chainable builders: `NewResponse`, `Ok`,
+  `Text`, `Html`, `Json`, `Bytes`, `Status`, `NoContent`, `RedirectResponse`,
+  `ErrorResponse`, `NotFoundResponse`, `StreamResponse`, `SSEResponse`, plus
+  `WithStatus`, `WithHeader`, `AddHeader`, `WithCookie`, `WithBody`, and
+  `WithStream`.
+- `BodyWriter` streams HTTP/1.1 chunked responses and Server-Sent Events
+  asynchronously via `Write(chunk)`, `WriteBytes(data)`, and
+  `WriteEvent(event, data)`.
+- `Middleware` (`type Middleware func(*Request, Next) Future<Response>`) and
+  `Next` (`next.Run(req)`) provide composable async middleware chains via
+  `Router.Use(mw)` and `Wrap(handler, mws...)`. Built-in middlewares include
+  `MaxBodyBytes(limit)` and `TimeoutMiddleware(duration)`.
+- `Router` (`NewRouter()`) provides thread-safe O(1) static route lookup,
+  fluent method registration (`Get`, `Post`, `Put`, `Patch`, `Delete`, `Head`,
+  `Options`, `Any`, `Route`, `Handle`, `HandleFunc`), sub-router mounting via
+  `Nest(prefix, sub)`, custom `Fallback(handler)`, optional host prefixes
+  (`"api.example.com/v1/"`), and named path parameters (`"/users/{id}"`,
+  `"/files/{path...}"`, accessed via `req.PathValue("id")` or
+  `req.PathParam("id")`). Non-matching methods receive `405 Method Not Allowed`
+  with an `Allow` header; unknown paths receive `404 Not Found`.
+- Static files & helpers: `DetectContentType`, `ServeContent` (MIME,
+  `ETag`/`If-None-Match` 304, single `Range` 206), async `ServeFile`,
+  `FileServer`, `StripPrefix`, `NotFoundHandler`, `RedirectHandler`,
+  `StatusText(code)`, and standard `Method*` / `Status*` constants.
+- `Server` (`NewServer(addr, handler)`) configures `Addr`, `Handler`,
+  `TLSConfig`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`
+  (default 64 KiB), `MaxBodyBytes` (default 16 MiB), `MaxConnections` (default
+  4096), and `ErrorLog Optional<func(string)>`.
+  - `Listen() Result<string>` binds a `net.TcpListener` and returns the
+    resolved `"ip:port"` address (useful with `127.0.0.1:0`).
+  - `Serve() Future<Result<bool>>` and
+    `ServeTLS(certFile, keyFile) Future<Result<bool>>` accept connections and
+    spawn a lightweight coroutine per connection (supporting keep-alive,
+    pipelining, chunked request/response bodies, SSE, async memory-BIO TLS, and
+    panic recovery to `500 Internal Server Error`).
   - `ListenAndServe()` / `ListenAndServeTLS(certFile, keyFile)` and top-level
-    `ListenAndServe(addr, handler)` / `ListenAndServeTLS(addr, certFile, keyFile, handler)`.
-  - `Close()` stops accepting, releases the listener before returning, and signals
-    active connections to stop.
-  - `Shutdown(timeout int)` stops accepting, releases the listener, and waits up to
-    `timeout` nanoseconds for active requests to finish (nonpositive `timeout <= 0`
-    waits indefinitely). Closed servers return `ErrServerClosed`.
+    `Serve(listener, handler)`, `ListenAndServe(addr, handler)`, and
+    `ListenAndServeTLS(addr, certFile, keyFile, handler)`.
+  - `Close()` immediately stops accepting, closes the listener, and closes
+    active streams.
+  - `Shutdown(timeout int) Future<Result<bool>>` stops accepting, closes idle
+    keep-alive connections, and asynchronously drains in-flight requests up to
+    `timeout` nanoseconds (nonpositive `timeout <= 0` waits until drained).
+    Closed servers return `ErrServerClosed`.
 - Incoming server `Request` values populate `Method`, `URL`, `Path`, `RawQuery`,
   `Proto`, `Host`, `Header`, `Body`, `RemoteAddr`, `Cancel`, and (on HTTPS)
   `TLS Optional<ConnectionState>`.

@@ -1,0 +1,65 @@
+package asyncio;
+
+import "runtime";
+
+func ioBudgetExhausted(cx *Context) bool {
+    limit := runtime.IoBudget();
+    return limit > 0 && cx.ioCalls >= limit;
+}
+
+// Yield returns a future that yields control to the runtime once and then
+// completes.
+func Yield() Future<void> {
+    return runtime.YieldNow();
+}
+
+struct joinAllFuture<T> {
+    futures []Future<T>;
+    results []Poll<T>;
+    remaining int;
+    start int;
+}
+
+func (j *joinAllFuture<T>) poll(cx *Context) Poll<[]T> {
+    n := len(j.futures);
+    if (n > 0) {
+        exhaustedAtEntry := ioBudgetExhausted(cx);
+        start := j.start % n;
+        for (i := 0; i < n; i++) {
+            idx := (start + i) % n;
+            if (j.results[idx].isReady()) continue;
+            match (j.futures[idx].poll(cx)) {
+                Poll<T>.ready(v) => {
+                    j.results[idx] = Poll<T>.ready(v);
+                    j.remaining--;
+                }
+                Poll<T>.pending => {}
+            }
+        }
+        if (!exhaustedAtEntry) {
+            j.start = (start + 1) % n;
+        }
+    }
+    if (j.remaining == 0) {
+        out := []T{};
+        for (i := 0; i < len(j.results); i++) {
+            match (j.results[i]) {
+                Poll<T>.ready(v) => { out.append(v); }
+                Poll<T>.pending => {}
+            }
+        }
+        return Poll<[]T>.ready(out);
+    }
+    return Poll<[]T>.pending;
+}
+
+// JoinAll polls all futures concurrently until every one completes and returns
+// their outputs in input order.
+func JoinAll<T>(futures []Future<T>) Future<[]T> {
+    n := len(futures);
+    results := []Poll<T>{};
+    for (i := 0; i < n; i++) {
+        results.append(Poll<T>.pending);
+    }
+    return joinAllFuture<T>{futures, results, n, 0};
+}

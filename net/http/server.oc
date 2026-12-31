@@ -1,6 +1,7 @@
 package http;
 
 import "io";
+import "net";
 
 // Standard HTTP methods.
 MethodGet: const string = "GET";
@@ -36,9 +37,11 @@ StatusGone: const int = 410;
 StatusLengthRequired: const int = 411;
 StatusRequestEntityTooLarge: const int = 413;
 StatusUnsupportedMediaType: const int = 415;
+StatusRangeNotSatisfiable: const int = 416;
 StatusTeapot: const int = 418;
 StatusUnprocessableEntity: const int = 422;
 StatusTooManyRequests: const int = 429;
+StatusRequestHeaderFieldsTooLarge: const int = 431;
 StatusInternalServerError: const int = 500;
 StatusNotImplemented: const int = 501;
 StatusBadGateway: const int = 502;
@@ -77,9 +80,11 @@ func StatusText(code int) string {
         case 411: return "Length Required";
         case 413: return "Payload Too Large";
         case 415: return "Unsupported Media Type";
+        case 416: return "Range Not Satisfiable";
         case 418: return "I'm a teapot";
         case 422: return "Unprocessable Entity";
         case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 502: return "Bad Gateway";
@@ -89,66 +94,391 @@ func StatusText(code int) string {
     }
 }
 
-// ResponseWriter is used by an HTTP handler to construct an HTTP response.
-interface ResponseWriter {
-    func Header() *Header;
-    func Write(data string) Result<int>;
-    func WriteHeader(statusCode int);
+// ---- Async Streaming BodyWriter ----
+
+// BodyWriter streams HTTP/1.1 chunked (or HTTP/1.0 close-delimited) response
+// bodies (including SSE) asynchronously over the underlying connection.
+// A *BodyWriter is borrowed for the duration of the StreamResponse/SSEResponse
+// producer future and must not be retained or used after the producer returns.
+struct BodyWriter {
+    @private sendFn func([]i8) Future<Result<bool>>;
+    @private raw bool;
+    @private closed bool;
+    @private writing bool;
 }
 
-// Flusher is implemented by ResponseWriters that allow an HTTP handler to
-// flush buffered data to the client (using chunked transfer encoding, e.g. SSE).
-interface Flusher {
-    func Flush() Result<bool>;
+func formatHex(n int) string {
+    if (n <= 0) return "0";
+    hex := "0123456789abcdef";
+    rev := []i8{};
+    v := n;
+    for (v > 0) {
+        rev.append(hex[v & 15]);
+        v = v >> 4;
+    }
+    out := []i8{};
+    for (i := len(rev) - 1; i >= 0; i--) out.append(rev[i]);
+    return out -> string;
 }
 
-// Handler responds to an HTTP request.
+func buildChunkFrame(data []i8) []i8 {
+    frame := []i8{};
+    appendStr(&frame, formatHex(len(data)));
+    appendStr(&frame, "\r\n");
+    for (i := 0; i < len(data); i++) frame.append(data[i]);
+    appendStr(&frame, "\r\n");
+    return frame;
+}
+
+async func bodyWriterWriteBytesAsync(w *BodyWriter, data []i8) Result<int> {
+    if (w.closed) return Result<int>.error("http: stream closed");
+    if (w.writing) return Result<int>.error("http: concurrent write on BodyWriter");
+    if (len(data) == 0) return Result<int>.value(0);
+    payload := w.raw ? data : buildChunkFrame(data);
+    w.writing = true;
+    res := w.sendFn(payload).await();
+    w.writing = false;
+    if (res.hasError()) {
+        w.closed = true;
+        return Result<int>.error(res.error());
+    }
+    return Result<int>.value(len(data));
+}
+
+// WriteBytes sends a raw chunk asynchronously to the client.
+func (w *BodyWriter) WriteBytes(data []i8) Future<Result<int>> {
+    return bodyWriterWriteBytesAsync(w, data);
+}
+
+// Write sends a string chunk asynchronously to the client.
+func (w *BodyWriter) Write(chunk string) Future<Result<int>> {
+    return bodyWriterWriteBytesAsync(w, chunk -> []i8);
+}
+
+async func bodyWriterErrAsync(msg string) Result<int> {
+    return Result<int>.error(msg);
+}
+
+// WriteEvent sends a Server-Sent Event (SSE) frame asynchronously.
+// If event is non-empty, an "event: <event>\n" line is included.
+// Event names containing CR or LF are rejected to prevent SSE field injection,
+// and CR, LF, and CRLF line breaks in data are all split into separate data: lines.
+func (w *BodyWriter) WriteEvent(event string, data string) Future<Result<int>> {
+    if (index(event, "\r") >= 0 || index(event, "\n") >= 0) {
+        return bodyWriterErrAsync("http: invalid SSE event name");
+    }
+    payload := "";
+    if (event != "") payload += "event: " + event + "\n";
+    pos := 0;
+    n := len(data);
+    for (pos <= n) {
+        end := pos;
+        for (end < n && data[end] != '\n' && data[end] != '\r') end++;
+        payload += "data: " + data[pos:end] + "\n";
+        if (end >= n) break;
+        if (data[end] == '\r' && end + 1 < n && data[end + 1] == '\n') {
+            pos = end + 2;
+        } else {
+            pos = end + 1;
+        }
+    }
+    payload += "\n";
+    return bodyWriterWriteBytesAsync(w, payload -> []i8);
+}
+
+// ---- Ergonomic Response Constructors & Builders ----
+
+// NewResponse creates a Response with the given status code and body.
+func NewResponse(statusCode int, body string) Response {
+    code := statusCode > 0 ? statusCode : StatusOK;
+    reason := StatusText(code);
+    status := reason != "" ? io.Sprint(code) + " " + reason : io.Sprint(code);
+    return Response{Status: status, StatusCode: code, Body: body};
+}
+
+// Ok returns a 200 OK text/plain response.
+func Ok(body string) Response {
+    return Text(body);
+}
+
+// Text returns a 200 OK response with Content-Type: text/plain; charset=utf-8.
+func Text(body string) Response {
+    r := NewResponse(StatusOK, body);
+    r.Header.Set("Content-Type", "text/plain; charset=utf-8");
+    return r;
+}
+
+// Html returns a 200 OK response with Content-Type: text/html; charset=utf-8.
+func Html(body string) Response {
+    r := NewResponse(StatusOK, body);
+    r.Header.Set("Content-Type", "text/html; charset=utf-8");
+    return r;
+}
+
+// Json returns a 200 OK response with Content-Type: application/json; charset=utf-8.
+func Json(body string) Response {
+    r := NewResponse(StatusOK, body);
+    r.Header.Set("Content-Type", "application/json; charset=utf-8");
+    return r;
+}
+
+// Bytes returns a 200 OK response with the given Content-Type and body.
+func Bytes(contentType string, body string) Response {
+    r := NewResponse(StatusOK, body);
+    if (contentType != "") r.Header.Set("Content-Type", contentType);
+    return r;
+}
+
+// Status returns a response with the given status code and an empty body.
+func Status(code int) Response {
+    return NewResponse(code, "");
+}
+
+// NoContent returns a 204 No Content response.
+func NoContent() Response {
+    return NewResponse(StatusNoContent, "");
+}
+
+// RedirectResponse returns a redirect response to url with the given status code.
+func RedirectResponse(url string, code int) Response {
+    r := NewResponse(code, "");
+    r.Header.Set("Location", url);
+    return r;
+}
+
+// ErrorResponse returns a plain-text error response with X-Content-Type-Options: nosniff.
+func ErrorResponse(code int, message string) Response {
+    r := NewResponse(code, message + "\n");
+    r.Header.Set("Content-Type", "text/plain; charset=utf-8");
+    r.Header.Set("X-Content-Type-Options", "nosniff");
+    return r;
+}
+
+// NotFoundResponse returns a standard 404 Not Found response.
+func NotFoundResponse() Response {
+    return ErrorResponse(StatusNotFound, "404 page not found");
+}
+
+// StreamResponse returns a chunked streaming response driven by producer.
+func StreamResponse(statusCode int, contentType string, producer func(*BodyWriter) Future<void>) Response {
+    r := NewResponse(statusCode, "");
+    if (contentType != "") r.Header.Set("Content-Type", contentType);
+    r.stream = Optional<func(*BodyWriter) Future<void>>.value(producer);
+    return r;
+}
+
+// SSEResponse returns a 200 OK Server-Sent Events streaming response.
+func SSEResponse(producer func(*BodyWriter) Future<void>) Response {
+    r := StreamResponse(StatusOK, "text/event-stream", producer);
+    r.Header.Set("Cache-Control", "no-cache");
+    return r;
+}
+
+// WithStatus returns a copy of r with its status code updated.
+func (r Response) WithStatus(code int) Response {
+    r.StatusCode = code;
+    reason := StatusText(code);
+    r.Status = reason != "" ? io.Sprint(code) + " " + reason : io.Sprint(code);
+    return r;
+}
+
+// WithHeader returns a copy of r with header key set to value.
+func (r Response) WithHeader(key string, value string) Response {
+    r.Header.Set(key, value);
+    return r;
+}
+
+// AddHeader returns a copy of r with value appended to header key.
+func (r Response) AddHeader(key string, value string) Response {
+    r.Header.Add(key, value);
+    return r;
+}
+
+// WithCookie returns a copy of r with a Set-Cookie header appended for c.
+func (r Response) WithCookie(c Cookie) Response {
+    val := c.String();
+    if (val != "") r.Header.Add("Set-Cookie", val);
+    return r;
+}
+
+// WithBody returns a copy of r with its body replaced.
+func (r Response) WithBody(body string) Response {
+    r.Body = body;
+    return r;
+}
+
+// WithStream attaches an async chunked streaming producer to r.
+func (r Response) WithStream(producer func(*BodyWriter) Future<void>) Response {
+    r.stream = Optional<func(*BodyWriter) Future<void>>.value(producer);
+    return r;
+}
+
+// ---- Async Handler & Middleware Abstractions ----
+
+// Handler handles an HTTP request asynchronously and returns a Response future.
+// The *Request pointer is borrowed for the duration of the handler (and any
+// returned StreamResponse producer); handlers offloading work to background
+// threads (such as asyncio.SpawnBlocking) should copy any needed fields first.
 interface Handler {
-    func ServeHTTP(w ResponseWriter, r *Request);
+    func Serve(req *Request) Future<Response>;
 }
 
-// HandlerFunc adapts an ordinary function into an HTTP Handler.
-type HandlerFunc func(ResponseWriter, *Request);
+// HandlerFunc adapts an async function into an HTTP Handler.
+type HandlerFunc func(*Request) Future<Response>;
 
-// ServeHTTP calls f(w, r).
-func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) { f(w, r); }
-
-// Error replies to the request with the specified error message and HTTP code.
-func Error(w ResponseWriter, message string, code int) {
-    h := w.Header();
-    h.Set("Content-Type", "text/plain; charset=utf-8");
-    h.Set("X-Content-Type-Options", "nosniff");
-    w.WriteHeader(code);
-    w.Write(message + "\n");
+// Serve invokes f(req).
+func (f HandlerFunc) Serve(req *Request) Future<Response> {
+    return f(req);
 }
 
-// NotFound replies to the request with an HTTP 404 not found error.
-func NotFound(w ResponseWriter, r *Request) {
-    Error(w, "404 page not found", StatusNotFound);
+// Middleware wraps an async request/response pipeline.
+type Middleware func(*Request, Next) Future<Response>;
+
+// Next represents the remaining middleware chain and final Handler.
+struct Next {
+    @private middlewares []Middleware;
+    @private index int;
+    @private handler Handler;
 }
 
-// NotFoundHandler returns a simple request handler that replies to each
-// request with a 404 page not found reply.
+// Run invokes the next middleware in the chain or the final Handler.
+func (n Next) Run(req *Request) Future<Response> {
+    if (n.index < len(n.middlewares)) {
+        mw := n.middlewares[n.index];
+        rest := Next{middlewares: n.middlewares, index: n.index + 1, handler: n.handler};
+        return mw(req, rest);
+    }
+    return n.handler.Serve(req);
+}
+
+struct middlewareHandler {
+    middlewares []Middleware;
+    handler Handler;
+}
+
+func (m *middlewareHandler) Serve(req *Request) Future<Response> {
+    n := Next{middlewares: m.middlewares, index: 0, handler: m.handler};
+    return n.Run(req);
+}
+
+// Wrap wraps handler with one or more middlewares applied outer-to-inner.
+func Wrap(handler Handler, middlewares ...Middleware) Handler {
+    if (len(middlewares) == 0) return handler;
+    list := []Middleware{};
+    for (i := 0; i < len(middlewares); i++) list.append(middlewares[i]);
+    mh := new(middlewareHandler);
+    mh.middlewares = list;
+    mh.handler = handler;
+    return mh;
+}
+
+async func readyResponse(res Response) Response {
+    return res;
+}
+
+// NotFoundHandler returns a Handler that always replies with 404 Not Found.
 func NotFoundHandler() Handler {
-    fn := func(w ResponseWriter, r *Request) { NotFound(w, r); };
+    fn := func(req *Request) Future<Response> {
+        _ = req;
+        return readyResponse(NotFoundResponse());
+    };
     return fn -> HandlerFunc;
 }
 
-// Redirect replies to the request with a redirect to url.
-func Redirect(w ResponseWriter, r *Request, url string, code int) {
-    w.Header().Set("Location", url);
-    w.WriteHeader(code);
-}
-
-// RedirectHandler returns a request handler that redirects each request it
-// receives to the given url using the given status code.
+// RedirectHandler returns a Handler that redirects every request to url.
 func RedirectHandler(url string, code int) Handler {
-    target := url; status := code;
-    fn := func(w ResponseWriter, r *Request) { Redirect(w, r, target, status); };
+    target := url;
+    status := code;
+    fn := func(req *Request) Future<Response> {
+        _ = req;
+        return readyResponse(RedirectResponse(target, status));
+    };
     return fn -> HandlerFunc;
 }
 
-struct muxEntry {
+// MaxBodyBytes returns a Middleware that rejects requests whose body exceeds
+// limit bytes with 413 Payload Too Large. Negative values disable the limit.
+func MaxBodyBytes(limit int) Middleware {
+    maxB := limit;
+    fn := func(req *Request, next Next) Future<Response> {
+        if (maxB >= 0 && len(req.Body) > maxB) {
+            return readyResponse(ErrorResponse(StatusRequestEntityTooLarge, "413 payload too large"));
+        }
+        return next.Run(req);
+    };
+    return fn -> Middleware;
+}
+
+// TimeoutMiddleware returns a Middleware that aborts handlers exceeding
+// timeoutNs nanoseconds with 504 Gateway Timeout.
+func TimeoutMiddleware(timeoutNs int) Middleware {
+    budget := timeoutNs;
+    fn := func(req *Request, next Next) Future<Response> {
+        return runHandlerWithTimeout(req, next, budget);
+    };
+    return fn -> Middleware;
+}
+
+func freeRequestTree(req *Request) {
+    if (req == zero(*Request)) return;
+    for (i := 0; i < len(req.cleanupReqs); i++) {
+        freeRequestTree(req.cleanupReqs[i]);
+    }
+    free(req);
+}
+
+async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
+    p := requestPath(req);
+    if (len(p) < len(pfx) || p[:len(pfx)] != pfx) {
+        return NotFoundResponse();
+    }
+    if (pfx[len(pfx) - 1] != '/' && len(p) > len(pfx) && p[len(pfx)] != '/') {
+        return NotFoundResponse();
+    }
+    stripped := p[len(pfx):];
+    if (stripped == "" || stripped[0] != '/') stripped = "/" + stripped;
+    rawQuery := req.RawQuery;
+    if (rawQuery == "") {
+        q := index(req.URL, "?");
+        if (q >= 0) rawQuery = req.URL[q + 1:];
+    }
+    r2 := new(Request);
+    *r2 = *req;
+    r2.cleanupReqs = []*Request{};
+    if (r2.origPath == "") r2.origPath = p;
+    r2.Path = stripped;
+    r2.RawQuery = rawQuery;
+    r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
+    req.cleanupReqs.append(r2);
+    res := next.Serve(r2).await();
+    if (!res.stream.hasValue()) {
+        for (i := len(req.cleanupReqs) - 1; i >= 0; i--) {
+            if (req.cleanupReqs[i] == r2) {
+                req.cleanupReqs.remove(i);
+                break;
+            }
+        }
+        freeRequestTree(r2);
+    }
+    return res;
+}
+
+// StripPrefix returns a Handler that strips prefix from req.Path (and req.URL)
+// before delegating to h. Requests not matching prefix on a path-segment
+// boundary receive 404 Not Found.
+func StripPrefix(prefix string, h Handler) Handler {
+    if (prefix == "") return h;
+    pfx := prefix;
+    next := h;
+    fn := func(req *Request) Future<Response> {
+        return stripPrefixAsync(pfx, next, req);
+    };
+    return fn -> HandlerFunc;
+}
+
+// ---- Axum-Inspired Async Router ----
+
+struct routeEntry {
     method string;
     host string;
     pattern string;
@@ -161,20 +491,24 @@ struct muxEntry {
     handler Handler;
 }
 
-// ServeMux is an HTTP request multiplexer that matches incoming request URLs
-// against registered patterns using longest-prefix routing, optional HTTP
-// method prefixes ("GET /items"), optional host prefixes ("example.com/"),
-// and named path parameters ("/users/{id}", "/files/{path...}").
-struct ServeMux {
+// Router dispatches incoming HTTP requests to async handlers with O(1) static
+// route lookup, named path parameters ("/users/{id}", "/files/{path...}"),
+// optional host prefixes, nested sub-routers, middleware layers, and automatic
+// 405 Method Not Allowed responses with Allow headers.
+struct Router {
     @private lock stripedRWLock;
-    @private entries []muxEntry;
+    @private entries []routeEntry;
     @private exactMethod map[string]int;
     @private exactAny map[string]int;
     @private hasHostRules bool;
+    @private middlewares []Middleware;
+    @private fallback Optional<Handler>;
 }
 
-// NewServeMux allocates and returns a new ServeMux.
-func NewServeMux() *ServeMux { return new(ServeMux); }
+// NewRouter allocates and returns a new empty Router.
+func NewRouter() *Router {
+    return new(Router);
+}
 
 func splitPattern(pattern string) (string, string, string) {
     method := "";
@@ -195,12 +529,12 @@ func splitPattern(pattern string) (string, string, string) {
     return method, host, path;
 }
 
-func (m *ServeMux) rebuildIndexLocked() {
+func (rt *Router) rebuildIndexLocked() {
     exactMethod := make(map[string]int);
     exactAny := make(map[string]int);
     hasHost := false;
-    for (i := 0; i < len(m.entries); i++) {
-        e := m.entries[i];
+    for (i := 0; i < len(rt.entries); i++) {
+        e := rt.entries[i];
         if (e.host != "") hasHost = true;
         if (e.host == "" && !e.hasWildcard && e.exactPath) {
             if (e.method != "") {
@@ -210,16 +544,15 @@ func (m *ServeMux) rebuildIndexLocked() {
             }
         }
     }
-    m.exactMethod = exactMethod;
-    m.exactAny = exactAny;
-    m.hasHostRules = hasHost;
+    rt.exactMethod = exactMethod;
+    rt.exactAny = exactAny;
+    rt.hasHostRules = hasHost;
 }
 
-// Handle registers the handler for the given pattern.
-// Patterns may optionally begin with an HTTP method followed by a space
-// ("GET /items"), a host ("example.com/api/"), and named wildcards
-// ("/users/{id}" or trailing "/files/{path...}").
-func (m *ServeMux) Handle(pattern string, handler Handler) {
+// Handle registers handler for pattern. Patterns may optionally begin with an
+// HTTP method ("GET /items"), a host ("api.example.com/v1/"), and named
+// wildcards ("/users/{id}" or trailing "/files/{path...}").
+func (rt *Router) Handle(pattern string, handler Handler) *Router {
     if (pattern == "") panic "http: invalid pattern";
     if (handler == null) panic "http: nil handler";
     method, host, path := splitPattern(pattern);
@@ -227,7 +560,7 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
     hasWild := index(path, "{") >= 0;
     segs := splitSegments(path);
     exactPath := !hasWild && path[len(path) - 1] != '/';
-    entry := muxEntry{
+    entry := routeEntry{
         method: method,
         host: host,
         pattern: path,
@@ -239,25 +572,130 @@ func (m *ServeMux) Handle(pattern string, handler Handler) {
         segments: segs,
         handler: handler
     };
-    m.lock.wlock(); defer m.lock.wunlock();
-    // Disable the fast path before mutating entries or indexes so cancellation
-    // mid-update leaves requests on the general matcher rather than stale indexes.
-    m.hasHostRules = true;
+    rt.lock.wlock(); defer rt.lock.wunlock();
+    rt.hasHostRules = true;
     replaced := false;
-    for (i := 0; i < len(m.entries); i++) {
-        if (m.entries[i].method == method && m.entries[i].host == host && m.entries[i].pattern == path) {
-            m.entries[i] = entry;
+    for (i := 0; i < len(rt.entries); i++) {
+        if (rt.entries[i].method == method && rt.entries[i].host == host && rt.entries[i].pattern == path) {
+            rt.entries[i] = entry;
             replaced = true;
             break;
         }
     }
-    if (!replaced) m.entries.append(entry);
-    m.rebuildIndexLocked();
+    if (!replaced) rt.entries.append(entry);
+    rt.rebuildIndexLocked();
+    return rt;
 }
 
-// HandleFunc registers the handler function for the given pattern.
-func (m *ServeMux) HandleFunc(pattern string, handler func(ResponseWriter, *Request)) {
-    m.Handle(pattern, handler -> HandlerFunc);
+// HandleFunc registers an async handler function for pattern.
+func (rt *Router) HandleFunc(pattern string, fn func(*Request) Future<Response>) *Router {
+    return rt.Handle(pattern, fn -> HandlerFunc);
+}
+
+// Route registers handler for an explicit HTTP method and path.
+func (rt *Router) Route(method string, path string, handler Handler) *Router {
+    if (method == "") return rt.Handle(path, handler);
+    return rt.Handle(method + " " + path, handler);
+}
+
+// Get registers an async handler for HTTP GET requests at path.
+func (rt *Router) Get(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodGet, path, fn -> HandlerFunc);
+}
+
+// Post registers an async handler for HTTP POST requests at path.
+func (rt *Router) Post(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodPost, path, fn -> HandlerFunc);
+}
+
+// Put registers an async handler for HTTP PUT requests at path.
+func (rt *Router) Put(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodPut, path, fn -> HandlerFunc);
+}
+
+// Patch registers an async handler for HTTP PATCH requests at path.
+func (rt *Router) Patch(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodPatch, path, fn -> HandlerFunc);
+}
+
+// Delete registers an async handler for HTTP DELETE requests at path.
+func (rt *Router) Delete(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodDelete, path, fn -> HandlerFunc);
+}
+
+// Head registers an async handler for HTTP HEAD requests at path.
+func (rt *Router) Head(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodHead, path, fn -> HandlerFunc);
+}
+
+// Options registers an async handler for HTTP OPTIONS requests at path.
+func (rt *Router) Options(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Route(MethodOptions, path, fn -> HandlerFunc);
+}
+
+// Any registers an async handler matching any HTTP method at path.
+func (rt *Router) Any(path string, fn func(*Request) Future<Response>) *Router {
+    return rt.Handle(path, fn -> HandlerFunc);
+}
+
+// Use attaches a Middleware to this Router (executed in registration order).
+// Copy-on-write replacement ensures concurrent readers never race with mutations.
+func (rt *Router) Use(mw Middleware) *Router {
+    rt.lock.wlock(); defer rt.lock.wunlock();
+    next := []Middleware{};
+    for (i := 0; i < len(rt.middlewares); i++) next.append(rt.middlewares[i]);
+    next.append(mw);
+    rt.middlewares = next;
+    return rt;
+}
+
+// Fallback sets a custom handler invoked when no route matches a request.
+func (rt *Router) Fallback(handler Handler) *Router {
+    rt.lock.wlock(); defer rt.lock.wunlock();
+    if (handler == null) {
+        rt.fallback = Optional<Handler>.none;
+    } else {
+        rt.fallback = Optional<Handler>.value(handler);
+    }
+    return rt;
+}
+
+// Nest mounts sub-router sub under prefix (e.g. "/api/v1"). Sub-router
+// middlewares are preserved for all mounted routes.
+func (rt *Router) Nest(prefix string, sub *Router) *Router {
+    if (sub == zero(*Router)) return rt;
+    cleanPrefix := prefix;
+    for (len(cleanPrefix) > 1 && cleanPrefix[len(cleanPrefix) - 1] == '/') {
+        cleanPrefix = cleanPrefix[:len(cleanPrefix) - 1];
+    }
+    if (cleanPrefix == "" || cleanPrefix == "/") cleanPrefix = "";
+    else if (cleanPrefix[0] != '/') cleanPrefix = "/" + cleanPrefix;
+
+    subStripe := sub.lock.rlock();
+    subEntries := []routeEntry{};
+    for (i := 0; i < len(sub.entries); i++) subEntries.append(sub.entries[i]);
+    subMws := []Middleware{};
+    for (i := 0; i < len(sub.middlewares); i++) subMws.append(sub.middlewares[i]);
+    sub.lock.runlock(subStripe);
+
+    for (i := 0; i < len(subEntries); i++) {
+        e := subEntries[i];
+        joined := cleanPrefix + e.pattern;
+        if (joined == "") joined = "/";
+        pat := "";
+        if (e.method != "") pat += e.method + " ";
+        if (e.host != "") pat += e.host;
+        pat += joined;
+        h := e.handler;
+        if (len(subMws) > 0) {
+            mh := new(middlewareHandler);
+            mh.middlewares = subMws;
+            mh.handler = h;
+            h = mh;
+        }
+        rt.Handle(pat, h);
+    }
+    return rt;
 }
 
 func splitSegments(p string) []string {
@@ -276,105 +714,150 @@ func splitSegments(p string) []string {
     return segs;
 }
 
-// matchWildcardSegments matches pre-split pattern segments containing {name} or
-// trailing {name...} against path, returning (matched, literalSegmentCount, totalSegments, isCatchAll, extractedParams).
-func matchWildcardSegments(pSegs []string, path string) (bool, int, int, bool, map[string]string) {
+func matchWildcardSegments(pattern string, pSegs []string, path string) (bool, int, int, bool, map[string]string) {
     empty: map[string]string;
-    rSegs := splitSegments(path);
+    if (len(path) == 0 || path[0] != '/') return false, 0, 0, false, empty;
+    patTrailing := len(pattern) > 1 && pattern[len(pattern) - 1] == '/';
+    pathTrailing := len(path) > 1 && path[len(path) - 1] == '/';
     literals := 0;
-    // Fast pre-check before allocating params map.
+
+    // Walk path segment by segment so trailing slashes and catch-all remainders are exact.
+    pos := 1;
+    n := len(path);
+    captured := []string{};
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
             if (len(ps) > 5 && ps[len(ps) - 4:len(ps) - 1] == "...") {
                 if (i != len(pSegs) - 1) return false, 0, 0, false, empty;
+                // Catch-all requires a slash separating the preceding prefix from the remainder.
+                if (pos > n) return false, 0, 0, false, empty;
                 params := make(map[string]string);
                 for (k := 0; k < i; k++) {
                     ks := pSegs[k];
                     if (len(ks) >= 3 && ks[0] == '{' && ks[len(ks) - 1] == '}') {
-                        params[ks[1:len(ks) - 1]] = rSegs[k];
+                        params[ks[1:len(ks) - 1]] = captured[k];
                     }
                 }
-                rest := "";
-                for (j := i; j < len(rSegs); j++) {
-                    if (j > i) rest += "/";
-                    rest += rSegs[j];
-                }
-                params[ps[1:len(ps) - 4]] = rest;
+                params[ps[1:len(ps) - 4]] = path[pos:];
                 return true, literals, len(pSegs), true, params;
             }
-            if (i >= len(rSegs) || rSegs[i] == "") return false, 0, 0, false, empty;
+            if (pos >= n) return false, 0, 0, false, empty;
+            slash := indexFrom(path, "/", pos);
+            seg := slash >= 0 ? path[pos:slash] : path[pos:];
+            if (seg == "") return false, 0, 0, false, empty;
+            captured.append(seg);
+            pos = slash >= 0 ? slash + 1 : n + 1;
             continue;
         }
-        if (i >= len(rSegs) || rSegs[i] != ps) return false, 0, 0, false, empty;
+        if (pos >= n) return false, 0, 0, false, empty;
+        slash := indexFrom(path, "/", pos);
+        seg := slash >= 0 ? path[pos:slash] : path[pos:];
+        if (seg != ps) return false, 0, 0, false, empty;
+        captured.append(seg);
+        pos = slash >= 0 ? slash + 1 : n + 1;
         literals++;
     }
-    if (len(rSegs) != len(pSegs)) return false, 0, 0, false, empty;
+    if (patTrailing != pathTrailing) return false, 0, 0, false, empty;
+    if (patTrailing) {
+        if (pos != n) return false, 0, 0, false, empty;
+    } else {
+        if (pos != n + 1) return false, 0, 0, false, empty;
+    }
     params := make(map[string]string);
     for (i := 0; i < len(pSegs); i++) {
         ps := pSegs[i];
         if (len(ps) >= 3 && ps[0] == '{' && ps[len(ps) - 1] == '}') {
-            params[ps[1:len(ps) - 1]] = rSegs[i];
+            params[ps[1:len(ps) - 1]] = captured[i];
         }
     }
     return true, literals, len(pSegs), false, params;
 }
 
 func pathMatches(pattern string, path string) bool {
-    if (len(pattern) == 0) return false;
-    if (pattern[len(pattern) - 1] != '/') return pattern == path;
-    if (len(path) < len(pattern)) return false;
-    return path[:len(pattern)] == pattern;
+    if (pattern == "/") return true;
+    if (pattern[len(pattern) - 1] != '/') return path == pattern;
+    if (len(path) >= len(pattern) && path[:len(pattern)] == pattern) return true;
+    return false;
+}
+
+func isDigitsOnly(s string) bool {
+    if (len(s) == 0) return false;
+    for (i := 0; i < len(s); i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+func validHostHeader(h string) bool {
+    if (len(h) == 0) return false;
+    if (h[0] == '[') {
+        close := index(h, "]");
+        if (close <= 1) return false;
+        for (i := 1; i < close; i++) {
+            c := h[i];
+            ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+            if (!ok) return false;
+        }
+        if (close + 1 == len(h)) return true;
+        return h[close + 1] == ':' && isDigitsOnly(h[close + 2:]);
+    }
+    colon := index(h, ":");
+    hostPart := colon >= 0 ? h[:colon] : h;
+    if (len(hostPart) == 0) return false;
+    for (i := 0; i < len(hostPart); i++) {
+        c := hostPart[i];
+        if (c <= ' ' || c >= 127 || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c == '[' || c == ']' || c == ':') {
+            return false;
+        }
+    }
+    if (colon >= 0) {
+        return isDigitsOnly(h[colon + 1:]);
+    }
+    return true;
 }
 
 func hostMatches(patternHost string, reqHost string) bool {
     if (patternHost == "") return true;
-    rh := lower(reqHost);
-    if (rh == patternHost) return true;
-    // Strip port from reqHost when patternHost omits a port (bracket-aware for IPv6).
-    patternHasPort := len(patternHost) > 0 && patternHost[0] == '['
-        ? index(patternHost, "]:") >= 0
-        : index(patternHost, ":") >= 0;
-    if (!patternHasPort) {
-        if (len(rh) > 0 && rh[0] == '[') {
-            cb := index(rh, "]");
-            if (cb > 0) rh = rh[:cb + 1];
-        } else {
-            colon := index(rh, ":");
-            if (colon >= 0) rh = rh[:colon];
+    h := lower(trim(reqHost));
+    if (!validHostHeader(h)) return false;
+    if (h == patternHost) return true;
+    if (len(h) > 0 && h[0] == '[') {
+        close := index(h, "]");
+        if (close > 0 && (close + 1 == len(h) || (h[close + 1] == ':' && isDigitsOnly(h[close + 2:]))) && h[:close + 1] == patternHost) {
+            return true;
         }
+        return false;
     }
-    return rh == patternHost;
+    colon := index(h, ":");
+    if (colon > 0 && isDigitsOnly(h[colon + 1:]) && h[:colon] == patternHost) return true;
+    return false;
 }
 
 func requestPath(r *Request) string {
     if (r.Path != "") return r.Path;
-    raw := r.URL;
-    if (raw == "") return "/";
-    q := index(raw, "?");
-    if (q >= 0) raw = raw[:q];
-    if (raw == "") return "/";
-    return raw;
+    if (r.URL == "") return "/";
+    p := r.URL;
+    q := index(p, "?");
+    if (q >= 0) p = p[:q];
+    if (len(p) == 0 || p[0] != '/') return "/";
+    return p;
 }
 
-// headerHasToken reports whether any value of header key contains token
-// (case-insensitive) in a comma-separated token list.
 func headerHasToken(h Header, key string, tok string) bool {
     return headerHasTokenPtr(&h, key, tok);
 }
 
 func headerHasTokenPtr(h *Header, key string, tok string) bool {
-    vals := headerValues(h, key);
-    if (len(vals) == 0) return false;
     want := lower(tok);
-    for (_, val := range vals) {
+    for (_, v := range headerValues(h, key)) {
         pos := 0;
-        for (pos <= len(val)) {
-            comma := indexFrom(val, ",", pos);
-            part := comma >= 0 ? val[pos:comma] : (pos == 0 ? val : val[pos:]);
+        for (pos <= len(v)) {
+            comma := index(v[pos:], ",");
+            part := comma >= 0 ? v[pos:pos + comma] : v[pos:];
             if (lower(trim(part)) == want) return true;
             if (comma < 0) break;
-            pos = comma + 1;
+            pos += comma + 1;
         }
     }
     return false;
@@ -387,147 +870,162 @@ func appendUnique(list *[]string, item string) {
     (*list).append(item);
 }
 
-func (m *ServeMux) matchRequest(r *Request) (Handler, string, map[string]string) {
-    emptyParams: map[string]string;
+func (rt *Router) matchRequest(r *Request) (Handler, map[string]string, []Middleware) {
     path := requestPath(r);
-    method := r.Method;
-    stripe := m.lock.rlock();
-    defer m.lock.runlock(stripe);
-    if (len(m.entries) == 0) {
-        return NotFoundHandler(), "", emptyParams;
-    }
+    method := r.Method != "" ? r.Method : MethodGet;
+    emptyParams: map[string]string;
 
-    // O(1) fast path for exact routes when no host-specific rules exist.
-    // Exact path matches always outrank wildcard and subtree prefix patterns.
-    if (!m.hasHostRules) {
-        idx, ok := m.exactMethod[method + " " + path];
-        if (ok) {
-            return m.entries[idx].handler, m.entries[idx].pattern, emptyParams;
+    stripe := rt.lock.rlock();
+    mws := rt.middlewares;
+    fb := rt.fallback;
+
+    // Fast path: O(1) lookup for static exact routes when no host rules exist.
+    if (!rt.hasHostRules) {
+        if (idx, ok := rt.exactMethod[method + " " + path]; ok) {
+            h := rt.entries[idx].handler;
+            rt.lock.runlock(stripe);
+            return h, emptyParams, mws;
         }
         if (method == MethodHead) {
-            idx2, ok2 := m.exactMethod["GET " + path];
-            if (ok2) {
-                return m.entries[idx2].handler, m.entries[idx2].pattern, emptyParams;
+            if (idx, ok := rt.exactMethod["GET " + path]; ok) {
+                h := rt.entries[idx].handler;
+                rt.lock.runlock(stripe);
+                return h, emptyParams, mws;
             }
         }
-        idxAny, okAny := m.exactAny[path];
-        if (okAny) {
-            return m.entries[idxAny].handler, m.entries[idxAny].pattern, emptyParams;
+        if (idx, ok := rt.exactAny[path]; ok) {
+            h := rt.entries[idx].handler;
+            rt.lock.runlock(stripe);
+            return h, emptyParams, mws;
         }
     }
 
     reqHost := r.Host != "" ? r.Host : headerGet(&r.Header, "Host");
     bestIdx := -1;
-    bestHostMatch := false;
-    bestExactPath := false;
-    bestLiterals := -1;
+    bestHostSpec := false;
+    bestExact := false;
     bestNonCatchAll := false;
+    bestMethodRank := -1;
+    bestLiterals := -1;
     bestSegs := -1;
-    bestRank := -1;
+    bestLen := -1;
     bestParams: map[string]string;
-    allowed := []string{};
-    for (i := 0; i < len(m.entries); i++) {
-        e := m.entries[i];
+    allowedMethods := []string{};
+
+    for (i := 0; i < len(rt.entries); i++) {
+        e := rt.entries[i];
         if (!hostMatches(e.host, reqHost)) continue;
-        exactPath := false;
+        matched := false;
+        isExact := false;
+        isNonCatchAll := true;
         literals := 0;
-        nonCatchAll := false;
         totalSegs := 0;
-        hasParams := false;
         params: map[string]string;
         if (e.hasWildcard) {
-            ok, lits, segs, catchAll, p := matchWildcardSegments(e.segments, path);
-            if (!ok) continue;
-            exactPath = false;
+            mOk, lits, segs, catchAll, p := matchWildcardSegments(e.pattern, e.segments, path);
+            if (!mOk) continue;
+            matched = true;
+            isExact = false;
+            isNonCatchAll = !catchAll;
             literals = lits;
-            nonCatchAll = !catchAll;
             totalSegs = segs;
             params = p;
-            hasParams = true;
         } else {
             if (!pathMatches(e.pattern, path)) continue;
-            exactPath = e.exactPath;
+            matched = true;
+            isExact = e.exactPath;
+            isNonCatchAll = e.nonCatchAll;
             literals = e.literals;
-            nonCatchAll = e.nonCatchAll;
             totalSegs = e.totalSegs;
         }
-        rank := 0;
-        if (e.method != "") {
-            if (e.method == method) {
-                rank = 2;
-            } else if (e.method == MethodGet && method == MethodHead) {
-                rank = 1;
-            } else {
-                appendUnique(&allowed, e.method);
-                if (e.method == MethodGet) appendUnique(&allowed, MethodHead);
-                continue;
-            }
+        if (!matched) continue;
+
+        methodRank := -1;
+        if (e.method == method) methodRank = 2;
+        else if (method == MethodHead && e.method == MethodGet) methodRank = 1;
+        else if (e.method == "") methodRank = 0;
+        if (methodRank < 0) {
+            appendUnique(&allowedMethods, e.method);
+            if (e.method == MethodGet) appendUnique(&allowedMethods, MethodHead);
+            continue;
         }
-        hasHost := e.host != "";
+
+        hostSpec := e.host != "";
+        patLen := len(e.pattern);
+
         better := false;
-        if (bestIdx < 0) better = true;
-        else if (hasHost != bestHostMatch) better = hasHost;
-        else if (exactPath != bestExactPath) better = exactPath;
-        else if (literals != bestLiterals) better = literals > bestLiterals;
-        else if (nonCatchAll != bestNonCatchAll) better = nonCatchAll;
-        else if (totalSegs != bestSegs) better = totalSegs > bestSegs;
-        else if (rank > bestRank) better = true;
+        if (bestIdx < 0) {
+            better = true;
+        } else if (hostSpec != bestHostSpec) {
+            better = hostSpec;
+        } else if (isExact != bestExact) {
+            better = isExact;
+        } else if (isNonCatchAll != bestNonCatchAll) {
+            better = isNonCatchAll;
+        } else if (literals != bestLiterals) {
+            better = literals > bestLiterals;
+        } else if (totalSegs != bestSegs) {
+            better = totalSegs > bestSegs;
+        } else if (methodRank != bestMethodRank) {
+            better = methodRank > bestMethodRank;
+        } else if (patLen != bestLen) {
+            better = patLen > bestLen;
+        }
+
         if (better) {
             bestIdx = i;
-            bestHostMatch = hasHost;
-            bestExactPath = exactPath;
+            bestHostSpec = hostSpec;
+            bestExact = isExact;
+            bestNonCatchAll = isNonCatchAll;
+            bestMethodRank = methodRank;
             bestLiterals = literals;
-            bestNonCatchAll = nonCatchAll;
             bestSegs = totalSegs;
-            bestRank = rank;
-            if (hasParams) bestParams = params;
-            else bestParams = emptyParams;
+            bestLen = patLen;
+            bestParams = params;
         }
     }
+
     if (bestIdx >= 0) {
-        return m.entries[bestIdx].handler, m.entries[bestIdx].pattern, bestParams;
+        h := rt.entries[bestIdx].handler;
+        rt.lock.runlock(stripe);
+        return h, bestParams, mws;
     }
-    if (len(allowed) > 0) {
-        allowHeader := "";
-        for (i, a := range allowed) {
-            if (i > 0) allowHeader += ", ";
-            allowHeader += a;
+    rt.lock.runlock(stripe);
+
+    if (len(allowedMethods) > 0) {
+        allow := "";
+        for (i := 0; i < len(allowedMethods); i++) {
+            if (i > 0) allow += ", ";
+            allow += allowedMethods[i];
         }
-        allowVal := allowHeader;
-        fn := func(w ResponseWriter, req *Request) {
-            w.Header().Set("Allow", allowVal);
-            Error(w, "405 method not allowed", StatusMethodNotAllowed);
+        allowHeader := allow;
+        fn := func(req *Request) Future<Response> {
+            _ = req;
+            return readyResponse(ErrorResponse(StatusMethodNotAllowed, "405 method not allowed").WithHeader("Allow", allowHeader));
         };
-        return fn -> HandlerFunc, "", emptyParams;
+        return fn -> HandlerFunc, emptyParams, mws;
     }
-    return NotFoundHandler(), "", emptyParams;
+    if (fb.hasValue()) {
+        return fb.unwrap(), emptyParams, mws;
+    }
+    return NotFoundHandler(), emptyParams, mws;
 }
 
-// Handler returns the handler to use for the given request, along with the
-// pattern that matched (or "" if no route matched).
-func (m *ServeMux) Handler(r *Request) (Handler, string) {
-    h, pat, _ := m.matchRequest(r);
-    return h, pat;
+// Serve dispatches req to the matching route and runs any router middleware.
+func (rt *Router) Serve(req *Request) Future<Response> {
+    h, params, mws := rt.matchRequest(req);
+    if (len(params) > 0) req.pathValues = params;
+    if (len(mws) > 0) {
+        n := Next{middlewares: mws, index: 0, handler: h};
+        return n.Run(req);
+    }
+    return h.Serve(req);
 }
 
-// ServeHTTP dispatches the request to the handler whose pattern most closely
-// matches the request URL, populating path parameters on r.
-func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
-    h, _, params := m.matchRequest(r);
-    if (len(params) > 0) r.pathValues = params;
-    h.ServeHTTP(w, r);
-}
+// ---- Async HTTP Server ----
 
-// DefaultServeMux is the default ServeMux used by Serve, Handle, and HandleFunc.
-DefaultServeMux: ServeMux;
-
-// Handle registers the handler for the given pattern in DefaultServeMux.
-func Handle(pattern string, handler Handler) { DefaultServeMux.Handle(pattern, handler); }
-
-// HandleFunc registers the handler function for the given pattern in DefaultServeMux.
-func HandleFunc(pattern string, handler func(ResponseWriter, *Request)) { DefaultServeMux.HandleFunc(pattern, handler); }
-
-// Server defines parameters for running an HTTP or HTTPS server.
+// Server defines parameters for running an async coroutine-based HTTP/1.1 or
+// HTTPS server.
 struct Server {
     Addr string;
     Handler Handler;
@@ -542,55 +1040,72 @@ struct Server {
     @private state *serverState;
 }
 
-// Listen binds and listens on s.Addr (default ":80") and returns the resolved
-// listening address (for example "127.0.0.1:41234" when binding to ":0").
-func (s *Server) Listen() Result<string> { return serverListen(s); }
-
-// Serve accepts incoming HTTP connections on the listener bound by Listen
-// (calling Listen automatically if not yet bound).
-func (s *Server) Serve() Result<bool> { return serverServe(s, false, "", ""); }
-
-// ServeTLS accepts incoming HTTPS connections on the listener bound by Listen,
-// using certFile and keyFile (falling back to s.TLSConfig.CertFile/KeyFile).
-func (s *Server) ServeTLS(certFile string, keyFile string) Result<bool> { return serverServe(s, true, certFile, keyFile); }
-
-// ListenAndServe listens on s.Addr and serves HTTP requests until closed.
-func (s *Server) ListenAndServe() Result<bool> {
-    if (s.Addr == "") s.Addr = ":80";
-    return serverServe(s, false, "", "");
+// NewServer creates a Server bound to addr with the given async Handler.
+func NewServer(addr string, handler Handler) *Server {
+    s := new(Server);
+    s.Addr = addr;
+    s.Handler = handler;
+    return s;
 }
 
-// ListenAndServeTLS listens on s.Addr and serves HTTPS requests until closed.
-func (s *Server) ListenAndServeTLS(certFile string, keyFile string) Result<bool> {
-    if (s.Addr == "") s.Addr = ":443";
+// Listen binds the TCP listener and returns the resolved "ip:port" address.
+func (s *Server) Listen() Result<string> { return serverListen(s); }
+
+// Serve accepts incoming connections on the bound listener and serves each
+// connection on a lightweight coroutine until Close or Shutdown is called.
+func (s *Server) Serve() Future<Result<bool>> { return serverServe(s, false, "", ""); }
+
+// ServeTLS accepts incoming TLS connections on the bound listener and serves
+// HTTPS until Close or Shutdown is called.
+func (s *Server) ServeTLS(certFile string, keyFile string) Future<Result<bool>> {
     return serverServe(s, true, certFile, keyFile);
 }
 
-// Close immediately stops accepting new connections and signals active
-// connections to close.
+async func serverListenAndServeAsync(s *Server, useTLS bool, certFile string, keyFile string) Result<bool> {
+    return serverServe(s, useTLS, certFile, keyFile).await();
+}
+
+// ListenAndServe binds s.Addr and serves HTTP until Close or Shutdown.
+func (s *Server) ListenAndServe() Future<Result<bool>> {
+    return serverListenAndServeAsync(s, false, "", "");
+}
+
+// ListenAndServeTLS binds s.Addr and serves HTTPS until Close or Shutdown.
+func (s *Server) ListenAndServeTLS(certFile string, keyFile string) Future<Result<bool>> {
+    return serverListenAndServeAsync(s, true, certFile, keyFile);
+}
+
+// Close immediately closes the listener and signals active connections to stop.
 func (s *Server) Close() Result<bool> { return serverClose(s); }
 
-// Shutdown gracefully shuts down the server without interrupting active
-// connections, waiting up to timeout nanoseconds (or indefinitely if <= 0).
-func (s *Server) Shutdown(timeout int) Result<bool> { return serverShutdown(s, timeout); }
+// Shutdown gracefully stops accepting new connections and waits up to timeout
+// nanoseconds for in-flight requests to complete (nonpositive waits until done).
+func (s *Server) Shutdown(timeout int) Future<Result<bool>> { return serverShutdown(s, timeout); }
 
-// ListenAndServe listens on addr and serves HTTP requests using handler
-// (or DefaultServeMux if handler is null).
-func ListenAndServe(addr string, handler Handler) Result<bool> {
-    s: Server;
-    s.Addr = addr;
-    s.Handler = handler;
-    return s.ListenAndServe();
+// Serve serves HTTP requests on an already-bound net.TcpListener (Axum-style).
+func Serve(listener net.TcpListener, handler Handler) Future<Result<bool>> {
+    return serverServeListener(listener, handler);
 }
 
-// ListenAndServeTLS listens on addr and serves HTTPS requests using certFile,
-// keyFile, and handler (or DefaultServeMux if handler is null).
-func ListenAndServeTLS(addr string, certFile string, keyFile string, handler Handler) Result<bool> {
-    s: Server;
-    s.Addr = addr;
-    s.Handler = handler;
-    return s.ListenAndServeTLS(certFile, keyFile);
+async func listenAndServeOwnedAsync(addr string, useTLS bool, certFile string, keyFile string, handler Handler) Result<bool> {
+    s := NewServer(addr, handler);
+    res := serverListenAndServeAsync(s, useTLS, certFile, keyFile).await();
+    serverDestroyState(s);
+    free(s);
+    return res;
 }
+
+// ListenAndServe binds addr and serves HTTP using handler.
+func ListenAndServe(addr string, handler Handler) Future<Result<bool>> {
+    return listenAndServeOwnedAsync(addr, false, "", "", handler);
+}
+
+// ListenAndServeTLS binds addr and serves HTTPS using handler and PEM files.
+func ListenAndServeTLS(addr string, certFile string, keyFile string, handler Handler) Future<Result<bool>> {
+    return listenAndServeOwnedAsync(addr, true, certFile, keyFile, handler);
+}
+
+// ---- Wire Serialization & Parsing ----
 
 func appendStr(dst *[]i8, s string) {
     for (i := 0; i < len(s); i++) {
@@ -612,335 +1127,232 @@ func appendInt(dst *[]i8, n int) {
     count := 0;
     for (v > 0) {
         digits[count] = ('0' + (v % 10)) -> i8;
-        v /= 10;
         count++;
+        v = v / 10;
     }
     for (i := count - 1; i >= 0; i--) {
         (*dst).append(digits[i]);
     }
 }
 
-// bufferedResponseWriter buffers an HTTP/1.1 response for a single request,
-// and switches to chunked streaming when Flush() is invoked on a live connection.
-struct bufferedResponseWriter {
-    header Header;
-    statusCode int;
-    wroteHeader bool;
-    isHead bool;
-    isHTTP10 bool;
-    body []i8;
-    streamed bool;
-    streamFailed bool;
-    streamKeepAlive bool;
-    streamWriter Optional<func(string) bool>;
-    streamFd i64;
-    streamWriteTimeout int;
-    streamTLS *void;
-    streamState *void;
-    streamWriteFn Optional<func(i64, *void, []i8, int, *void) bool>;
+func statusDisallowsBody(code int) bool {
+    return (code >= 100 && code < 200) || code == 204 || code == 304;
 }
 
-func (w *bufferedResponseWriter) Header() *Header { return &w.header; }
-
-func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
-    if (w.wroteHeader) return;
-    // Informational 1xx statuses (other than 101) do not commit the final response.
-    if (statusCode >= 100 && statusCode < 200 && statusCode != StatusSwitchingProtocols) return;
-    if (statusCode < 100 || statusCode > 999) statusCode = StatusInternalServerError;
-    w.statusCode = statusCode;
-    w.wroteHeader = true;
-}
-
-func (w *bufferedResponseWriter) Write(data string) Result<int> {
-    if (!w.wroteHeader) w.WriteHeader(StatusOK);
-    if (w.statusCode == StatusNoContent || w.statusCode == StatusNotModified) {
-        return Result<int>.value(len(data));
+// serializeResponseHead serializes the HTTP/1.1 status line and headers into
+// a single byte slice. streamMode: 0 = buffered body, 1 = chunked stream (HTTP/1.1),
+// 2 = close-delimited raw stream (HTTP/1.0), 3 = HEAD on streaming response.
+func serializeResponseHead(res *Response, method string, keepAlive bool, streamMode int) []i8 {
+    code := StatusOK;
+    if (res.StatusCode != 0) {
+        code = (res.StatusCode >= 100 && res.StatusCode <= 999) ? res.StatusCode : StatusInternalServerError;
     }
-    appendStr(&w.body, data);
-    return Result<int>.value(len(data));
-}
-
-func formatHex(n int) string {
-    if (n == 0) return "0";
-    digits := "0123456789abcdef";
-    rev := []i8{};
-    v := n;
-    for (v > 0) {
-        rev.append(digits[v & 15]);
-        v = v >> 4;
-    }
-    out := []i8{};
-    for (i := len(rev) - 1; i >= 0; i--) out.append(rev[i]);
-    return out -> string;
-}
-
-func (w *bufferedResponseWriter) hasStreamSink() bool {
-    return w.streamWriter.hasValue() || w.streamWriteFn.hasValue();
-}
-
-func (w *bufferedResponseWriter) writeStreamChunk(payload string) bool {
-    if (w.streamWriter.hasValue()) return w.streamWriter.unwrap()(payload);
-    if (w.streamWriteFn.hasValue()) {
-        return w.streamWriteFn.unwrap()(w.streamFd, w.streamTLS, payload -> []i8, w.streamWriteTimeout, w.streamState);
-    }
-    return true;
-}
-
-// Flush immediately sends buffered headers and data to the client using
-// chunked transfer encoding (for streaming responses such as SSE).
-func (w *bufferedResponseWriter) Flush() Result<bool> {
-    if (w.streamFailed) return Result<bool>.error("http: flush write failed");
-    if (!w.hasStreamSink()) return Result<bool>.value(true);
-    if (!w.wroteHeader) w.WriteHeader(StatusOK);
-    code := w.statusCode;
-    noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
-    useChunked := !w.isHTTP10 && !noBody && !w.isHead;
-    if (w.isHTTP10) w.streamKeepAlive = false;
-    if (!w.streamed) {
-        w.streamed = true;
-        reason := StatusText(code);
-        if (reason == "") reason = "Status";
-        wire := "HTTP/1.1 " + io.Sprint(code) + " " + reason + "\r\n";
-        hasConnection := false;
-        for (key, values := range w.header.values) {
-            if (!token(key)) continue;
-            if (key == "content-length" || key == "transfer-encoding") continue;
-            if (key == "connection") {
-                if (!w.streamKeepAlive) continue;
-                hasConnection = true;
-            }
-            for (_, value := range values) {
-                if (!safeValue(value)) continue;
-                wire += key + ": " + value + "\r\n";
-            }
-        }
-        if (useChunked) wire += "Transfer-Encoding: chunked\r\n";
-        if (!hasConnection) {
-            wire += w.streamKeepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
-        }
-        wire += "\r\n";
-        if (!w.writeStreamChunk(wire)) {
-            w.streamFailed = true;
-            return Result<bool>.error("http: flush write failed");
-        }
-    }
-    if (noBody || w.isHead) {
-        // Discard any buffered body bytes so HEAD streams never grow unboundedly.
-        w.body = []i8{};
-        return Result<bool>.value(true);
-    }
-    if (len(w.body) > 0) {
-        payload := useChunked ? formatHex(len(w.body)) + "\r\n" + (w.body -> string) + "\r\n" : (w.body -> string);
-        w.body = []i8{};
-        if (!w.writeStreamChunk(payload)) {
-            w.streamFailed = true;
-            return Result<bool>.error("http: flush write failed");
-        }
-    }
-    return Result<bool>.value(true);
-}
-
-func (w *bufferedResponseWriter) finishStream() bool {
-    if (w.streamFailed) return false;
-    if (!w.streamed || !w.hasStreamSink()) return true;
-    res := w.Flush();
-    if (res.hasError()) return false;
-    code := w.statusCode;
-    noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
-    if (!w.isHTTP10 && !noBody && !w.isHead) {
-        if (!w.writeStreamChunk("0\r\n\r\n")) {
-            w.streamFailed = true;
-            return false;
-        }
-    }
-    return true;
-}
-
-func (w *bufferedResponseWriter) serializeBytes(keepAlive bool) []i8 {
-    if (!w.wroteHeader) w.WriteHeader(StatusOK);
-    code := w.statusCode;
     reason := StatusText(code);
-    if (reason == "") reason = "Status";
+    noBody := statusDisallowsBody(code);
+    isStream := streamMode != 0;
+    chunked := streamMode == 1;
+    sendBufferedBody := !isStream && !noBody && method != MethodHead;
+
     out := []i8{};
     appendStr(&out, "HTTP/1.1 ");
     appendInt(&out, code);
-    out.append(' ');
+    appendStr(&out, " ");
     appendStr(&out, reason);
     appendStr(&out, "\r\n");
-    noBody := code == StatusNoContent || code == StatusNotModified || (code >= 100 && code < 200);
-    forbidContentLength := code == StatusNoContent || (code >= 100 && code < 200);
-    sendingBody := !noBody && !w.isHead;
-    bodyLen := noBody ? 0 : len(w.body);
-    hasContentLength := false;
-    hasConnection := false;
-    for (key, values := range w.header.values) {
-        if (!token(key)) continue;
-        if (key == "transfer-encoding") continue;
-        if (key == "content-length") {
-            // Never emit Content-Length on 1xx/204, and always use the actual
-            // buffered body length when sending a body.
-            if (forbidContentLength || sendingBody) continue;
-            hasContentLength = true;
+
+    hasCL := false;
+    hasCT := false;
+    hasConn := false;
+    for (k, vals := range res.Header.values) {
+        if (!token(k)) continue;
+        if (k == "transfer-encoding") continue;
+        if (k == "content-length") {
+            // Derive Content-Length from buffered body whenever sending it, and omit for streams / no-body statuses.
+            // Preserve a single valid explicit Content-Length only for HEAD responses.
+            if (isStream || noBody || sendBufferedBody) continue;
+            for (_, v := range vals) {
+                if (hasCL || !safeValue(v)) continue;
+                parsed := decimal(trim(v));
+                if (parsed.hasError()) continue;
+                hasCL = true;
+                appendStr(&out, "content-length: ");
+                appendInt(&out, parsed.unwrap());
+                appendStr(&out, "\r\n");
+            }
+            continue;
         }
-        if (key == "connection") {
-            if (!keepAlive) continue;
-            hasConnection = true;
-        }
-        for (_, value := range values) {
-            if (!safeValue(value)) continue;
-            appendStr(&out, key);
+        if (k == "connection" && !keepAlive) continue;
+        for (_, v := range vals) {
+            if (!safeValue(v)) continue;
+            if (k == "content-type") hasCT = true;
+            if (k == "connection") hasConn = true;
+            appendStr(&out, k);
             appendStr(&out, ": ");
-            appendStr(&out, value);
+            appendStr(&out, v);
             appendStr(&out, "\r\n");
         }
     }
-    if (!hasContentLength && !noBody) {
-        appendStr(&out, "Content-Length: ");
-        appendInt(&out, bodyLen);
+    if (!hasCT && !noBody && (isStream || len(res.Body) > 0)) {
+        appendStr(&out, "content-type: text/plain; charset=utf-8\r\n");
+    }
+    if (chunked && !noBody) {
+        appendStr(&out, "transfer-encoding: chunked\r\n");
+    } else if (!isStream && !noBody && !hasCL) {
+        appendStr(&out, "content-length: ");
+        appendInt(&out, len(res.Body));
         appendStr(&out, "\r\n");
     }
-    if (!hasConnection) {
-        appendStr(&out, keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+    if (!hasConn) {
+        appendStr(&out, keepAlive ? "connection: keep-alive\r\n" : "connection: close\r\n");
     }
     appendStr(&out, "\r\n");
-    if (sendingBody && len(w.body) > 0) {
-        out.append(w.body...);
+    if (sendBufferedBody && len(res.Body) > 0) {
+        appendStr(&out, res.Body);
     }
     return out;
 }
 
-func (w *bufferedResponseWriter) serialize(keepAlive bool) string {
-    return w.serializeBytes(keepAlive) -> string;
-}
-
-// requestComplete returns the byte length of a complete HTTP/1.x request at
-// the start of text, or -1 if more bytes are needed.
-func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<int> {
-    if (maxHeaderBytes <= 0) maxHeaderBytes = 65536;
-    if (maxBodyBytes <= 0) maxBodyBytes = 16777216;
-    end := index(text, "\r\n\r\n");
-    if (end < 0) {
-        if (len(text) > maxHeaderBytes + 4) return Result<int>.error("http: request headers exceed size limit");
-        return Result<int>.value(-1);
-    }
-    if (end > maxHeaderBytes) return Result<int>.error("http: request headers exceed size limit");
-    parsed := parseRequestHeaders(text[:end + 4]);
-    if (parsed.hasError()) return Result<int>.error(parsed.error());
-    req := parsed.unwrap();
-    offset := end + 4;
-    transfer := lower(req.Header.Get("Transfer-Encoding"));
-    length := req.Header.Get("Content-Length");
-    if (transfer != "") {
-        if (transfer != "chunked" || length != "") return Result<int>.error("http: unsupported or conflicting transfer encoding");
-        chunks := chunkEnd(text[offset:]);
-        if (chunks.hasError()) return Result<int>.error(chunks.error());
-        n := chunks.unwrap();
-        if (n < 0) {
-            if (len(text) - offset > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
-            return Result<int>.value(-1);
-        }
-        if (n > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
-        return Result<int>.value(offset + n);
-    }
-    if (length == "") return Result<int>.value(offset);
-    count := decimal(length);
-    if (count.hasError()) return Result<int>.error(count.error());
-    n := count.unwrap();
-    if (n > maxBodyBytes) return Result<int>.error("http: request body exceeds size limit");
-    if (n > len(text) - offset) return Result<int>.value(-1);
-    return Result<int>.value(offset + n);
-}
-
+// parseRequestHeaders parses the request line and header section into a Request.
 func parseRequestHeaders(headerBlock string) Result<Request> {
-    end := index(headerBlock, "\r\n\r\n");
-    if (end < 0) return Result<Request>.error("http: invalid request headers");
-    lineEnd := index(headerBlock, "\r\n");
-    if (lineEnd < 0) return Result<Request>.error("http: invalid request line");
-    line := headerBlock[:lineEnd];
-    sp1 := index(line, " ");
-    if (sp1 <= 0) return Result<Request>.error("http: invalid request line");
-    method := line[:sp1];
-    if (!token(method)) return Result<Request>.error("http: invalid method");
-    rest := line[sp1 + 1:];
+    firstEnd := index(headerBlock, "\r\n");
+    reqLine := firstEnd >= 0 ? headerBlock[:firstEnd] : headerBlock;
+    sp1 := index(reqLine, " ");
+    if (sp1 <= 0) return Result<Request>.error("http: malformed request line");
+    method := reqLine[:sp1];
+    if (!token(method)) return Result<Request>.error("http: invalid request method");
+    rest := reqLine[sp1 + 1:];
     sp2 := index(rest, " ");
-    if (sp2 <= 0) return Result<Request>.error("http: invalid request line");
-    rawTarget := rest[:sp2];
+    if (sp2 <= 0) return Result<Request>.error("http: malformed request line");
+    target := rest[:sp2];
     proto := rest[sp2 + 1:];
-    if (proto != "HTTP/1.1" && proto != "HTTP/1.0") return Result<Request>.error("http: unsupported protocol version");
-    if (len(rawTarget) == 0) return Result<Request>.error("http: empty request target");
-    for (_, c := range rawTarget) {
-        if ((c -> u8) <= 32 || (c -> u8) == 127) return Result<Request>.error("http: invalid request target");
+    if (proto != "HTTP/1.1" && proto != "HTTP/1.0") return Result<Request>.error("http: unsupported HTTP version");
+    if (len(target) == 0) return Result<Request>.error("http: empty request target");
+    for (i := 0; i < len(target); i++) {
+        b := target[i] -> u8;
+        if (b < 0x20 || b == 0x7f) return Result<Request>.error("http: invalid request target");
     }
-    h: Header;
-    pos := lineEnd + 2;
-    for (pos < end) {
-        next := indexFrom(headerBlock, "\r\n", pos);
-        if (next < 0) return Result<Request>.error("http: invalid request header");
-        entry := headerBlock[pos:next];
-        pos = next + 2;
-        colon := index(entry, ":");
-        if (colon <= 0 || !token(entry[:colon]) || !safeValue(entry[colon + 1:]))
-            return Result<Request>.error("http: invalid request header");
-        key := lower(entry[:colon]);
-        value := trim(entry[colon + 1:]);
-        if (key == "content-length") {
-            length := decimal(value);
-            if (length.hasError()) return Result<Request>.error(length.error());
-            previous := headerValues(&h, key);
-            if (len(previous) > 0 && previous[0] != value) return Result<Request>.error("http: conflicting lengths");
-        }
-        if (key == "transfer-encoding" && (len(headerValues(&h, key)) > 0 || lower(value) != "chunked"))
-            return Result<Request>.error("http: unsupported or duplicate transfer encoding");
-        h.Add(key, value);
-    }
-    if (headerGet(&h, "transfer-encoding") != "" && headerGet(&h, "content-length") != "")
-        return Result<Request>.error("http: conflicting transfer encoding and length");
-    hosts := headerValues(&h, "host");
-    if (proto == "HTTP/1.1" && len(hosts) != 1)
-        return Result<Request>.error("http: HTTP/1.1 requires exactly one Host header");
-    if (proto == "HTTP/1.0" && len(hosts) > 1)
-        return Result<Request>.error("http: duplicate Host header");
+
     req: Request;
     req.Method = method;
-    req.URL = rawTarget;
+    req.URL = target;
     req.Proto = proto;
-    req.Host = len(hosts) > 0 ? hosts[0] : "";
-    req.Header = h;
-    q := index(rawTarget, "?");
+    q := index(target, "?");
     if (q >= 0) {
-        req.Path = rawTarget[:q];
-        req.RawQuery = rawTarget[q + 1:];
+        req.Path = target[:q];
+        req.RawQuery = target[q + 1:];
     } else {
-        req.Path = rawTarget;
+        req.Path = target;
     }
+
+    if (firstEnd >= 0) {
+        pos := firstEnd + 2;
+        for (pos < len(headerBlock)) {
+            lineEnd := indexFrom(headerBlock, "\r\n", pos);
+            line := lineEnd >= 0 ? headerBlock[pos:lineEnd] : headerBlock[pos:];
+            if (len(line) > 0) {
+                colon := index(line, ":");
+                if (colon <= 0) return Result<Request>.error("http: malformed request header");
+                name := line[:colon];
+                if (!token(name)) return Result<Request>.error("http: invalid request header name");
+                val := trim(line[colon + 1:]);
+                if (!safeValue(val)) {
+                    return Result<Request>.error("http: invalid request header value");
+                }
+                req.Header.Add(name, val);
+            }
+            if (lineEnd < 0) break;
+            pos = lineEnd + 2;
+        }
+    }
+
+    hostVals := headerValues(&req.Header, "Host");
+    if (len(hostVals) > 1) return Result<Request>.error("http: invalid Host header");
+    if (proto == "HTTP/1.1" && len(hostVals) != 1) return Result<Request>.error("http: invalid Host header");
+    req.Host = len(hostVals) > 0 ? hostVals[0] : "";
+    if (proto == "HTTP/1.1" && req.Host == "") return Result<Request>.error("http: missing Host header");
+    if (req.Host != "" && !validHostHeader(req.Host)) return Result<Request>.error("http: invalid Host header");
     return Result<Request>.value(req);
 }
 
-// parseRequest parses a complete HTTP/1.x request message.
+func parseContentLength(vals []string) Result<int> {
+    if (len(vals) == 0) return Result<int>.value(0);
+    first := try decimal(trim(vals[0]));
+    for (i := 1; i < len(vals); i++) {
+        v := try decimal(trim(vals[i]));
+        if (v != first) return Result<int>.error("http: conflicting Content-Length headers");
+    }
+    return Result<int>.value(first);
+}
+
+// requestComplete checks whether text contains a complete HTTP/1.1 request,
+// returning the total byte length of the request, 0 if incomplete, or an error.
+func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<int> {
+    headEnd := index(text, "\r\n\r\n");
+    if (headEnd < 0) {
+        if (maxHeaderBytes > 0 && len(text) - 4 > maxHeaderBytes) return Result<int>.error("http: request headers too large");
+        return Result<int>.value(0);
+    }
+    if (maxHeaderBytes > 0 && headEnd > maxHeaderBytes) return Result<int>.error("http: request headers too large");
+    reqRes := parseRequestHeaders(text[:headEnd]);
+    if (reqRes.hasError()) return Result<int>.error(reqRes.error());
+    req := reqRes.unwrap();
+    bodyStart := headEnd + 4;
+    teValues := headerValues(&req.Header, "Transfer-Encoding");
+    clValues := headerValues(&req.Header, "Content-Length");
+    if (len(teValues) > 0 && len(clValues) > 0) return Result<int>.error("http: conflicting Transfer-Encoding and Content-Length");
+    if (len(teValues) > 0) {
+        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+            return Result<int>.error("http: unsupported Transfer-Encoding");
+        }
+        res := chunkEnd(text[bodyStart:]);
+        if (res.hasError()) return Result<int>.error(res.error());
+        consumed := res.unwrap();
+        if (consumed < 0) {
+            if (maxBodyBytes > 0) {
+                wireLimit := maxBodyBytes > (9223372036854775807 - 1024) / 2 ? 9223372036854775807 : maxBodyBytes * 2 + 1024;
+                if (len(text) - bodyStart > wireLimit) {
+                    return Result<int>.error("http: request body too large");
+                }
+            }
+            return Result<int>.value(0);
+        }
+        return Result<int>.value(bodyStart + consumed);
+    }
+    if (len(clValues) > 0) {
+        length := try parseContentLength(clValues);
+        if (maxBodyBytes > 0 && length > maxBodyBytes) return Result<int>.error("http: request body too large");
+        if (length > len(text) - bodyStart) return Result<int>.value(0);
+        return Result<int>.value(bodyStart + length);
+    }
+    return Result<int>.value(bodyStart);
+}
+
+// parseRequest parses a complete HTTP/1.1 request from text.
 func parseRequest(text string, maxHeaderBytes int, maxBodyBytes int) Result<Request> {
-    if (maxHeaderBytes <= 0) maxHeaderBytes = 65536;
-    if (maxBodyBytes <= 0) maxBodyBytes = 16777216;
-    end := index(text, "\r\n\r\n");
-    if (end < 0 || end > maxHeaderBytes) return Result<Request>.error("http: invalid request headers");
-    parsed := parseRequestHeaders(text[:end + 4]);
-    if (parsed.hasError()) return parsed;
-    req := parsed.unwrap();
-    body := text[end + 4:];
-    transfer := lower(req.Header.Get("Transfer-Encoding"));
-    length := req.Header.Get("Content-Length");
-    if (transfer != "") {
-        decoded := unchunk(body);
-        if (decoded.hasError()) return Result<Request>.error(decoded.error());
-        req.Body = decoded.unwrap();
-        if (len(req.Body) > maxBodyBytes) return Result<Request>.error("http: request body exceeds size limit");
-    } else if (length != "") {
-        n := decimal(length);
-        if (n.hasError()) return Result<Request>.error(n.error());
-        if (n.unwrap() != len(body)) return Result<Request>.error("http: body length mismatch");
-        if (len(body) > maxBodyBytes) return Result<Request>.error("http: request body exceeds size limit");
-        req.Body = body;
-    } else if (len(body) > 0) {
-        return Result<Request>.error("http: unexpected request body");
+    headEnd := index(text, "\r\n\r\n");
+    if (headEnd < 0) return Result<Request>.error("http: incomplete request headers");
+    if (maxHeaderBytes > 0 && headEnd > maxHeaderBytes) return Result<Request>.error("http: request headers too large");
+    req := try parseRequestHeaders(text[:headEnd]);
+    bodyStart := headEnd + 4;
+    teValues := headerValues(&req.Header, "Transfer-Encoding");
+    clValues := headerValues(&req.Header, "Content-Length");
+    if (len(teValues) > 0 && len(clValues) > 0) return Result<Request>.error("http: conflicting Transfer-Encoding and Content-Length");
+    if (len(teValues) > 0) {
+        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+            return Result<Request>.error("http: unsupported Transfer-Encoding");
+        }
+        chunkedRes := unchunk(text[bodyStart:]);
+        if (chunkedRes.hasError()) return Result<Request>.error(chunkedRes.error());
+        decoded := chunkedRes.unwrap();
+        if (maxBodyBytes > 0 && len(decoded) > maxBodyBytes) return Result<Request>.error("http: request body too large");
+        req.Body = decoded;
+        return Result<Request>.value(req);
+    }
+    if (len(clValues) > 0) {
+        length := try parseContentLength(clValues);
+        if (maxBodyBytes > 0 && length > maxBodyBytes) return Result<Request>.error("http: request body too large");
+        if (length > len(text) - bodyStart) return Result<Request>.error("http: truncated request body");
+        req.Body = text[bodyStart:bodyStart + length];
     }
     return Result<Request>.value(req);
 }

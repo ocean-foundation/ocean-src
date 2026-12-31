@@ -1,0 +1,61 @@
+@target(wasm)
+package net;
+
+struct TcpStream {}
+
+struct TcpListener {}
+
+func (l TcpListener) Addr() string { return ""; }
+func (l TcpListener) Close() {}
+func (s TcpStream) RemoteAddr() string { return ""; }
+func (s TcpStream) Close() {}
+
+async func wasmAcceptErr() Result<TcpStream> {
+    return Result<TcpStream>.error("net: unsupported on wasm");
+}
+
+async func wasmReadErr() Result<[]i8> {
+    return Result<[]i8>.error("net: unsupported on wasm");
+}
+
+async func wasmReadStrErr() Result<string> {
+    return Result<string>.error("net: unsupported on wasm");
+}
+
+async func wasmWriteErr() Result<int> {
+    return Result<int>.error("net: unsupported on wasm");
+}
+
+func Listen(addr string) Result<TcpListener> {
+    _ = addr;
+    return Result<TcpListener>.error("net: unsupported on wasm");
+}
+
+func Dial(addr string) Future<Result<TcpStream>> {
+    _ = addr;
+    return wasmAcceptErr();
+}
+
+func (l TcpListener) Accept() Future<Result<TcpStream>> {
+    return wasmAcceptErr();
+}
+
+func (s TcpStream) Read(maxBytes int) Future<Result<[]i8>> {
+    _ = maxBytes;
+    return wasmReadErr();
+}
+
+func (s TcpStream) ReadString(maxBytes int) Future<Result<string>> {
+    _ = maxBytes;
+    return wasmReadStrErr();
+}
+
+func (s TcpStream) Write(data []i8) Future<Result<int>> {
+    _ = data;
+    return wasmWriteErr();
+}
+
+func (s TcpStream) WriteString(text string) Future<Result<int>> {
+    _ = text;
+    return wasmWriteErr();
+}

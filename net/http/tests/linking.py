@@ -86,18 +86,17 @@ func main() int {
             source.write_text(f'''package main;
 import "io";
 import "net/http";
+async func pingHandler(r *http.Request) http.Response {{
+    _ = r;
+    return http.Text("pong-static");
+}}
 func main() int {{
-    mux := http.NewServeMux();
-    mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {{
-        _ = w.Write("pong-static");
-    }});
-    srv := new(http.Server);
-    srv.Addr = "127.0.0.1:0";
-    srv.Handler = mux;
+    router := http.NewRouter().Get("/ping", pingHandler);
+    srv := http.NewServer("127.0.0.1:0", router);
     addrRes := srv.Listen();
     if (addrRes.hasError()) return 1;
     io.Println("READY ", addrRes.unwrap());
-    _ = srv.ServeTLS("{cert}", "{key}");
+    _ = srv.ServeTLS("{cert}", "{key}").await();
     return 0;
 }}
 ''')

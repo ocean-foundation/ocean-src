@@ -1,0 +1,734 @@
+@target(native)
+package runtime;
+
+import "sync";
+import "threads";
+
+defaultWorkers: const int = 4;
+ioPollInterval: const int = 61;
+
+struct joinState<T> {
+    done bool;
+    taken bool;
+    result Poll<T>;
+    waker Optional<Waker>;
+}
+
+// JoinHandle<T> awaits the completion of a task created by Spawn.
+struct JoinHandle<T> {
+    @private state *joinState<T>;
+    @private id int;
+}
+
+func (h *JoinHandle<T>) poll(cx *Context) Poll<T> {
+    if (h.id == 0) panic "runtime: polling uninitialized JoinHandle";
+    taskMu.Lock();
+    _, alive := liveJoins[h.id];
+    if (!alive) {
+        taskMu.Unlock();
+        panic "runtime: JoinHandle polled after completion";
+    }
+    st := h.state;
+    if (st.done) {
+        if (st.taken) {
+            taskMu.Unlock();
+            panic "runtime: JoinHandle polled after completion";
+        }
+        if (ioBudgetExhausted(cx)) {
+            taskMu.Unlock();
+            cx.Waker().wake();
+            return Poll<T>.pending;
+        }
+        delete(liveJoins, h.id);
+        st.taken = true;
+        res := st.result;
+        st.result = Poll<T>.pending;
+        taskMu.Unlock();
+        free(st);
+        h.state = zero(*joinState<T>);
+        cx.ioCalls++;
+        return res;
+    }
+    st.waker = Optional<Waker>.value(cx.Waker());
+    taskMu.Unlock();
+    return Poll<T>.pending;
+}
+
+struct taskBox<T> {
+    fut Future<T>;
+    state *joinState<T>;
+}
+
+struct detachedBox<T> {
+    fut Future<T>;
+}
+
+struct taskNode {
+    id int;
+    data *void;
+    pollFn func(*void, *Context) bool;
+    scheduled bool;
+    running bool;
+    done bool;
+}
+
+struct workerWaiter {
+    wg sync.WaitGroup;
+    woken bool;
+}
+
+struct blockState {
+    id int;
+    woken bool;
+    parked bool;
+    done bool;
+    wg sync.WaitGroup;
+}
+
+// Tagged Waker ID namespaces ensure task IDs, BlockOn IDs, and asyncio timeout
+// IDs never collide with one another or with raw pointer addresses in reactor
+// waker lists or timeout waker maps.
+taskWakerTag: const int = 1 << 60;
+blockWakerTag: const int = 2 << 60;
+
+execMu: sync.Mutex;
+taskMu: sync.Mutex;
+blockMu: sync.Mutex;
+nextTaskId: int = 1;
+liveTasks: map[int]*taskNode = map[int]*taskNode{};
+nextJoinId: int = 1;
+liveJoins: map[int]bool = map[int]bool{};
+
+func newJoinHandle<T>(st *joinState<T>) JoinHandle<T> {
+    taskMu.Lock();
+    jid := nextJoinId;
+    nextJoinId++;
+    liveJoins[jid] = true;
+    taskMu.Unlock();
+    return JoinHandle<T>{st, jid};
+}
+nextBlockId: int = 1;
+liveBlocks: map[int]*blockState = map[int]*blockState{};
+activeTasks: int = 0;
+activeWorkers: int = 0;
+runQueue: []*taskNode = []*taskNode{};
+runHead: int = 0;
+waiters: []*workerWaiter = []*workerWaiter{};
+blockWaiters: []int = []int{};
+exitedWorkers: []int = []int{};
+hasIoDriver: bool = false;
+ioDriver: IoDriver;
+parkedDriver: IoDriver;
+driverParked: bool = false;
+
+// SetIoDriver registers (or replaces) an optional OS I/O driver with the native
+// runtime. Returns true on the default native runtime, indicating that idle
+// runtime workers will drive Park()/Poll()/Unpark() directly. If a thread is
+// currently parked in a previously registered driver, it is unparked so it
+// switches cleanly to the new driver.
+func SetIoDriver(driver IoDriver) bool {
+    if (driver == null) return false;
+    execMu.Lock();
+    shouldUnparkOld := hasIoDriver && driverParked;
+    oldDrv := parkedDriver;
+    hasIoDriver = true;
+    ioDriver = driver;
+    execMu.Unlock();
+    if (shouldUnparkOld) {
+        oldDrv.Unpark();
+    }
+    return true;
+}
+
+func unparkIoDriverIfParked() {
+    execMu.Lock();
+    shouldUnpark := hasIoDriver && driverParked;
+    drv := parkedDriver;
+    execMu.Unlock();
+    if (shouldUnpark) {
+        drv.Unpark();
+    }
+}
+
+func tryClaimIoDriver() bool {
+    execMu.Lock();
+    if (hasIoDriver && !driverParked) {
+        driverParked = true;
+        parkedDriver = ioDriver;
+        execMu.Unlock();
+        return true;
+    }
+    execMu.Unlock();
+    return false;
+}
+
+func popBlockWaiterLocked() Optional<int> {
+    if (len(blockWaiters) == 0) return Optional<int>.none;
+    last := len(blockWaiters) - 1;
+    bid := blockWaiters[last];
+    blockWaiters = blockWaiters[:last];
+    return Optional<int>.value(bid);
+}
+
+func removeBlockWaiter(bid int) {
+    execMu.Lock();
+    for (i := 0; i < len(blockWaiters); i++) {
+        if (blockWaiters[i] == bid) {
+            last := len(blockWaiters) - 1;
+            blockWaiters[i] = blockWaiters[last];
+            blockWaiters = blockWaiters[:last];
+            break;
+        }
+    }
+    execMu.Unlock();
+}
+
+func handoffIoDriverLocked() Optional<int> {
+    if (!hasIoDriver || driverParked) return Optional<int>.none;
+    if (activeTasks > 0 && len(waiters) > 0) {
+        last := len(waiters) - 1;
+        w := waiters[last];
+        waiters = waiters[:last];
+        w.woken = true;
+        w.wg.Done();
+        return Optional<int>.none;
+    }
+    return popBlockWaiterLocked();
+}
+
+func handoffIoDriverIfFree() {
+    execMu.Lock();
+    bw := handoffIoDriverLocked();
+    execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
+}
+
+func parkInIoDriver() {
+    defer releaseIoDriver();
+    execMu.Lock();
+    drv := parkedDriver;
+    execMu.Unlock();
+    drv.Park();
+}
+
+func releaseIoDriver() {
+    execMu.Lock();
+    driverParked = false;
+    bw := handoffIoDriverLocked();
+    execMu.Unlock();
+    if (bw.hasValue()) {
+        wakeBlock(bw.unwrap() -> (*void));
+    }
+}
+
+func maybePollIoDriver() {
+    execMu.Lock();
+    if (!hasIoDriver || driverParked) {
+        execMu.Unlock();
+        return;
+    }
+    driverParked = true;
+    parkedDriver = ioDriver;
+    drv := parkedDriver;
+    execMu.Unlock();
+    defer releaseIoDriver();
+    drv.Poll();
+}
+
+func wakeAllIdleWorkers() {
+    execMu.Lock();
+    for (i := 0; i < len(waiters); i++) {
+        waiters[i].woken = true;
+        waiters[i].wg.Done();
+    }
+    waiters = []*workerWaiter{};
+    shouldUnpark := hasIoDriver && driverParked;
+    drv := parkedDriver;
+    execMu.Unlock();
+    if (shouldUnpark) {
+        drv.Unpark();
+    }
+}
+
+func reapExitedWorkers() {
+    execMu.Lock();
+    if (len(exitedWorkers) == 0) {
+        execMu.Unlock();
+        return;
+    }
+    ready := []int{};
+    stillRunning := []int{};
+    for (i := 0; i < len(exitedWorkers); i++) {
+        id := exitedWorkers[i];
+        if (threads.IsDone(id)) ready.append(id);
+        else stillRunning.append(id);
+    }
+    exitedWorkers = stillRunning;
+    execMu.Unlock();
+    for (i := 0; i < len(ready); i++) {
+        threads.Await(ready[i]);
+    }
+}
+
+func pushTask(node *taskNode) {
+    reapExitedWorkers();
+    spawnWorker := false;
+    shouldUnpark := false;
+    execMu.Lock();
+    runQueue.append(node);
+    drv := parkedDriver;
+    if (len(waiters) > 0) {
+        last := len(waiters) - 1;
+        w := waiters[last];
+        waiters = waiters[:last];
+        w.woken = true;
+        w.wg.Done();
+    } else if (activeWorkers < defaultWorkers) {
+        activeWorkers++;
+        spawnWorker = true;
+    } else if (hasIoDriver && driverParked) {
+        shouldUnpark = true;
+    }
+    execMu.Unlock();
+    if (spawnWorker) {
+        spawned := false;
+        defer func() {
+            if (!spawned) {
+                execMu.Lock();
+                if (activeWorkers > 0) activeWorkers--;
+                execMu.Unlock();
+            }
+        }();
+        _ = threads.Spawn(workerLoop);
+        spawned = true;
+    }
+    if (shouldUnpark) {
+        drv.Unpark();
+    }
+}
+
+func popTaskLocked() Optional<*taskNode> {
+    if (runHead >= len(runQueue)) {
+        if (len(runQueue) > 0) {
+            runQueue = []*taskNode{};
+            runHead = 0;
+        }
+        return Optional<*taskNode>.none;
+    }
+    node := runQueue[runHead];
+    runHead++;
+    if (runHead >= len(runQueue)) {
+        runQueue = []*taskNode{};
+        runHead = 0;
+    } else if (runHead >= 64 && runHead * 2 >= len(runQueue)) {
+        rem := []*taskNode{};
+        for (i := runHead; i < len(runQueue); i++) {
+            rem.append(runQueue[i]);
+        }
+        runQueue = rem;
+        runHead = 0;
+    }
+    return Optional<*taskNode>.value(node);
+}
+
+func enqueueTask(node *taskNode) {
+    taskMu.Lock();
+    if (node.done) {
+        taskMu.Unlock();
+        return;
+    }
+    if (node.running) {
+        node.scheduled = true;
+        taskMu.Unlock();
+        return;
+    }
+    if (node.scheduled) {
+        taskMu.Unlock();
+        return;
+    }
+    node.scheduled = true;
+    taskMu.Unlock();
+    pushTask(node);
+}
+
+func wakeTask(raw *void) {
+    id := raw -> int;
+    taskMu.Lock();
+    node, ok := liveTasks[id];
+    if (!ok || node.done) {
+        taskMu.Unlock();
+        return;
+    }
+    if (node.running) {
+        node.scheduled = true;
+        taskMu.Unlock();
+        return;
+    }
+    if (node.scheduled) {
+        taskMu.Unlock();
+        return;
+    }
+    node.scheduled = true;
+    taskMu.Unlock();
+    pushTask(node);
+}
+
+func workerLoop() {
+    polls := 0;
+    for (;;) {
+        execMu.Lock();
+        opt := popTaskLocked();
+        if (opt.hasValue()) {
+            execMu.Unlock();
+            node := opt.unwrap();
+            polls++;
+            if (polls >= ioPollInterval) {
+                polls = 0;
+                maybePollIoDriver();
+            }
+            taskMu.Lock();
+            if (node.done) {
+                taskMu.Unlock();
+                continue;
+            }
+            node.scheduled = false;
+            node.running = true;
+            taskMu.Unlock();
+
+            cx := Context{waker: Waker{node.id -> (*void), Optional<func(*void)>.value(wakeTask)}};
+            ready := node.pollFn(node.data, &cx);
+
+            requeue := false;
+            finishedAll := false;
+            taskMu.Lock();
+            node.running = false;
+            if (ready) {
+                node.done = true;
+                node.scheduled = false;
+                delete(liveTasks, node.id);
+            } else if (node.scheduled) {
+                requeue = true;
+            }
+            taskMu.Unlock();
+            if (ready) {
+                RunWakerCleanups(cx.waker);
+                free(node);
+                execMu.Lock();
+                activeTasks--;
+                if (activeTasks <= 0) {
+                    activeTasks = 0;
+                    finishedAll = true;
+                }
+                execMu.Unlock();
+                if (finishedAll) {
+                    wakeAllIdleWorkers();
+                }
+            } else if (requeue) {
+                pushTask(node);
+            }
+            continue;
+        }
+
+        // Exit cleanly when no spawned tasks remain so process shutdown joins immediately.
+        if (activeTasks <= 0) {
+            activeWorkers--;
+            exitedWorkers.append(threads.CurrentID());
+            bw := Optional<int>.none;
+            if (hasIoDriver && !driverParked) {
+                bw = popBlockWaiterLocked();
+            }
+            execMu.Unlock();
+            if (bw.hasValue()) {
+                wakeBlock(bw.unwrap() -> (*void));
+            }
+            return;
+        }
+
+        // No runnable task yet; park inside IoDriver if registered and unoccupied.
+        if (hasIoDriver && !driverParked) {
+            driverParked = true;
+            parkedDriver = ioDriver;
+            drv := parkedDriver;
+            execMu.Unlock();
+            drv.Park();
+            execMu.Lock();
+            driverParked = false;
+            bw := handoffIoDriverLocked();
+            execMu.Unlock();
+            if (bw.hasValue()) {
+                wakeBlock(bw.unwrap() -> (*void));
+            }
+            continue;
+        }
+
+        // Otherwise park on a per-waiter WaitGroup.
+        w: workerWaiter;
+        w.wg.Add(1);
+        waiters.append(&w);
+        execMu.Unlock();
+        w.wg.Wait();
+        // Synchronize with pushTask / wakeAllIdleWorkers before destroying WaitGroup.
+        execMu.Lock();
+        execMu.Unlock();
+        w.wg.Destroy();
+    }
+}
+
+func pollTask<T>(raw *void, cx *Context) bool {
+    box := raw -> (*taskBox<T>);
+    match (box.fut.poll(cx)) {
+        Poll<T>.ready(v) => {
+            st := box.state;
+            taskMu.Lock();
+            st.result = Poll<T>.ready(v);
+            st.done = true;
+            w := st.waker;
+            st.waker = Optional<Waker>.none;
+            taskMu.Unlock();
+            free(box);
+            if (w.hasValue()) {
+                w.unwrap().wake();
+            }
+            return true;
+        }
+        Poll<T>.pending => {
+            return false;
+        }
+    }
+}
+
+func pollDetachedTask<T>(raw *void, cx *Context) bool {
+    box := raw -> (*detachedBox<T>);
+    match (box.fut.poll(cx)) {
+        Poll<T>.ready(_) => {
+            free(box);
+            return true;
+        }
+        Poll<T>.pending => {
+            return false;
+        }
+    }
+}
+
+// Spawn schedules a future on the multi-threaded worker pool and returns a
+// JoinHandle<T> that resolves to its output.
+func Spawn<T>(f Future<T>) JoinHandle<T> {
+    st := new(joinState<T>);
+    st.result = Poll<T>.pending;
+    box := new(taskBox<T>);
+    box.fut = f;
+    box.state = st;
+    node := new(taskNode);
+    node.data = box -> (*void);
+    node.pollFn = func(raw *void, cx *Context) bool { return pollTask<T>(raw, cx); };
+    node.scheduled = true;
+    taskMu.Lock();
+    id := taskWakerTag | nextTaskId;
+    nextTaskId++;
+    node.id = id;
+    liveTasks[id] = node;
+    jid := nextJoinId;
+    nextJoinId++;
+    liveJoins[jid] = true;
+    taskMu.Unlock();
+    execMu.Lock();
+    activeTasks++;
+    execMu.Unlock();
+    pushTask(node);
+    return JoinHandle<T>{st, jid};
+}
+
+// SpawnDetached schedules a future on the multi-threaded worker pool without
+// allocating a JoinHandle, automatically reclaiming all task state on completion.
+func SpawnDetached<T>(f Future<T>) {
+    box := new(detachedBox<T>);
+    box.fut = f;
+    node := new(taskNode);
+    node.data = box -> (*void);
+    node.pollFn = func(raw *void, cx *Context) bool { return pollDetachedTask<T>(raw, cx); };
+    node.scheduled = true;
+    taskMu.Lock();
+    id := taskWakerTag | nextTaskId;
+    nextTaskId++;
+    node.id = id;
+    liveTasks[id] = node;
+    taskMu.Unlock();
+    execMu.Lock();
+    activeTasks++;
+    execMu.Unlock();
+    pushTask(node);
+}
+
+func wakeBlock(raw *void) {
+    id := raw -> int;
+    blockMu.Lock();
+    st, ok := liveBlocks[id];
+    if (!ok || st.done) {
+        blockMu.Unlock();
+        return;
+    }
+    st.woken = true;
+    if (st.parked) {
+        st.parked = false;
+        st.wg.Done();
+    }
+    blockMu.Unlock();
+    unparkIoDriverIfParked();
+}
+
+// BlockOn drives a future to completion on the current thread and returns its
+// output.
+func BlockOn<T>(f Future<T>) T {
+    st := new(blockState);
+    blockMu.Lock();
+    bid := blockWakerTag | nextBlockId;
+    nextBlockId++;
+    st.id = bid;
+    liveBlocks[bid] = st;
+    blockMu.Unlock();
+    defer func() {
+        RunWakerCleanups(Waker{bid -> (*void), Optional<func(*void)>.value(wakeBlock)});
+        removeBlockWaiter(bid);
+        blockMu.Lock();
+        delete(liveBlocks, bid);
+        st.done = true;
+        st.wg.Destroy();
+        blockMu.Unlock();
+        free(st);
+        handoffIoDriverIfFree();
+        reapExitedWorkers();
+    }();
+    cx := Context{waker: Waker{bid -> (*void), Optional<func(*void)>.value(wakeBlock)}};
+    for (;;) {
+        cx.ioCalls = 0;
+        blockMu.Lock();
+        st.woken = false;
+        blockMu.Unlock();
+
+        match (f.poll(&cx)) {
+            Poll<T>.ready(v) => {
+                return v;
+            }
+            Poll<T>.pending => {}
+        }
+
+        blockMu.Lock();
+        if (st.woken) {
+            blockMu.Unlock();
+            continue;
+        }
+        blockMu.Unlock();
+
+        if (tryClaimIoDriver()) {
+            blockMu.Lock();
+            alreadyWoken := st.woken;
+            blockMu.Unlock();
+            if (!alreadyWoken) {
+                parkInIoDriver();
+            } else {
+                releaseIoDriver();
+            }
+            continue;
+        }
+
+        // Register as a blockWaiter while IoDriver is occupied so we wake up
+        // to take over IoDriver if the current holder exits or releases it.
+        execMu.Lock();
+        if (hasIoDriver && !driverParked) {
+            driverParked = true;
+            parkedDriver = ioDriver;
+            execMu.Unlock();
+            blockMu.Lock();
+            alreadyWoken := st.woken;
+            blockMu.Unlock();
+            if (!alreadyWoken) {
+                parkInIoDriver();
+            } else {
+                releaseIoDriver();
+            }
+            continue;
+        }
+        registeredBw := false;
+        if (hasIoDriver) {
+            blockWaiters.append(bid);
+            registeredBw = true;
+        }
+        execMu.Unlock();
+
+        blockMu.Lock();
+        if (st.woken) {
+            blockMu.Unlock();
+            if (registeredBw) removeBlockWaiter(bid);
+            continue;
+        }
+        st.parked = true;
+        st.wg.Add(1);
+        blockMu.Unlock();
+        st.wg.Wait();
+        if (registeredBw) removeBlockWaiter(bid);
+        blockMu.Lock();
+        blockMu.Unlock();
+    }
+}
+
+struct wakerCleanupBucket {
+    items map[int]func();
+}
+
+wakerCleanupMu: sync.Mutex;
+wakerCleanups: map[int]*wakerCleanupBucket = map[int]*wakerCleanupBucket{};
+
+// RegisterWakerCleanup associates a cancellation cleanup callback with waker wk
+// under key so enclosing timeouts can reclaim OS resources (such as in-flight
+// dial sockets) if the future is dropped before completion.
+func RegisterWakerCleanup(wk Waker, key int, fn func()) {
+    wkey := wk.data -> int;
+    if (wkey == 0 || key == 0) return;
+    wakerCleanupMu.Lock();
+    bucket, ok := wakerCleanups[wkey];
+    if (!ok) {
+        bucket = new(wakerCleanupBucket);
+        bucket.items = map[int]func(){};
+        wakerCleanups[wkey] = bucket;
+    }
+    bucket.items[key] = fn;
+    wakerCleanupMu.Unlock();
+}
+
+// UnregisterWakerCleanup removes a previously registered waker cleanup callback.
+func UnregisterWakerCleanup(wk Waker, key int) {
+    wkey := wk.data -> int;
+    if (wkey == 0 || key == 0) return;
+    wakerCleanupMu.Lock();
+    bucket, ok := wakerCleanups[wkey];
+    freeBucket := zero(*wakerCleanupBucket);
+    if (ok) {
+        delete(bucket.items, key);
+        if (len(bucket.items) == 0) {
+            delete(wakerCleanups, wkey);
+            freeBucket = bucket;
+        }
+    }
+    wakerCleanupMu.Unlock();
+    if ((freeBucket -> int) != 0) free(freeBucket);
+}
+
+// RunWakerCleanups removes and runs all cleanup callbacks registered for wk.
+func RunWakerCleanups(wk Waker) {
+    wkey := wk.data -> int;
+    if (wkey == 0) return;
+    wakerCleanupMu.Lock();
+    bucket, ok := wakerCleanups[wkey];
+    if (!ok) {
+        wakerCleanupMu.Unlock();
+        return;
+    }
+    delete(wakerCleanups, wkey);
+    list := []func(){};
+    for (_, fn := range bucket.items) list.append(fn);
+    wakerCleanupMu.Unlock();
+    free(bucket);
+    for (i := 0; i < len(list); i++) list[i]();
+}
