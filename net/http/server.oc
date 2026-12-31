@@ -1289,7 +1289,7 @@ func parseContentLength(vals []string) Result<int> {
 func requestComplete(text string, maxHeaderBytes int, maxBodyBytes int) Result<int> {
     headEnd := index(text, "\r\n\r\n");
     if (headEnd < 0) {
-        if (maxHeaderBytes > 0 && len(text) > maxHeaderBytes + 4) return Result<int>.error("http: request headers too large");
+        if (maxHeaderBytes > 0 && len(text) - 4 > maxHeaderBytes) return Result<int>.error("http: request headers too large");
         return Result<int>.value(0);
     }
     if (maxHeaderBytes > 0 && headEnd > maxHeaderBytes) return Result<int>.error("http: request headers too large");

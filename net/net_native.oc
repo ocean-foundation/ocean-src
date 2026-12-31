@@ -617,7 +617,6 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
     }
     wk := cx.Waker();
-    f.syncDialWaker(wk);
 
     // Hold dialMu across isConnectReady + reactorRegisterWrite so a concurrent
     // cancelPendingDial cannot close and let the OS reuse fd mid-check.
@@ -625,6 +624,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     fd, ok := pendingDials[f.dialId];
     if (!ok) {
         dialMu.Unlock();
+        runtime.UnregisterWakerCleanup(f.registeredWaker, dialCleanupTag | f.dialId);
         f.dialId = 0;
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
     }
@@ -642,6 +642,7 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
         dialMu.Unlock();
+        f.syncDialWaker(wk);
         return Poll<Result<TcpStream>>.pending;
     }
     delete(pendingDials, f.dialId);

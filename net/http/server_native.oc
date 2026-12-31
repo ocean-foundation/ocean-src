@@ -581,7 +581,7 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
 
     headEnd := buf.findHeaderEnd();
     for (headEnd < 0) {
-        if (cfg.maxHeaderBytes > 0 && buf.avail() > cfg.maxHeaderBytes + 4) {
+        if (cfg.maxHeaderBytes > 0 && buf.avail() - 4 > cfg.maxHeaderBytes) {
             sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
             return false;
         }
