@@ -46,36 +46,63 @@ struct blockingState<T> {
     registeredTimeoutId int;
 }
 
+struct blockingBarrier {
+    remaining int;
+    fn func();
+}
+
+struct blockingWorkerSlot {
+    barriers []*blockingBarrier;
+}
+
 nextAsyncId: int = 1;
 liveBlocking: map[int]bool = map[int]bool{};
-inFlightBlocking: int = 0;
-onBlockingDrain: []func() = []func(){};
+activeBlockingWorkers: map[int]*blockingWorkerSlot = map[int]*blockingWorkerSlot{};
 
-// DeferUntilBlockingIdle invokes fn immediately if no SpawnBlocking workers
-// are currently running; otherwise defers fn until all active blocking workers
-// have finished. Used by net/http to keep connection cancellation tokens valid
-// while surviving blocking work may still inspect them.
+// DeferUntilBlockingIdle invokes fn immediately if no user SpawnBlocking workers
+// are currently running; otherwise attaches a barrier to only the currently
+// running workers so fn runs as soon as those exact workers finish (unaffected
+// by later overlapping traffic or internal file/process helpers).
 func DeferUntilBlockingIdle(fn func()) {
     asyncMu.Lock();
-    if (inFlightBlocking == 0) {
+    count := len(activeBlockingWorkers);
+    if (count == 0) {
         asyncMu.Unlock();
         fn();
         return;
     }
-    onBlockingDrain.append(fn);
+    b := new(blockingBarrier);
+    b.remaining = count;
+    b.fn = fn;
+    for (_, slot := range activeBlockingWorkers) {
+        slot.barriers.append(b);
+    }
     asyncMu.Unlock();
 }
 
-func finishBlockingWorker() {
+func finishBlockingWorker(workerId int) {
+    if (workerId == 0) return;
     asyncMu.Lock();
-    if (inFlightBlocking > 0) inFlightBlocking--;
-    cbs := []func(){};
-    if (inFlightBlocking == 0 && len(onBlockingDrain) > 0) {
-        cbs = onBlockingDrain;
-        onBlockingDrain = []func(){};
+    slot, ok := activeBlockingWorkers[workerId];
+    if (!ok) {
+        asyncMu.Unlock();
+        return;
+    }
+    delete(activeBlockingWorkers, workerId);
+    ready := []*blockingBarrier{};
+    for (i := 0; i < len(slot.barriers); i++) {
+        b := slot.barriers[i];
+        b.remaining--;
+        if (b.remaining == 0) ready.append(b);
     }
     asyncMu.Unlock();
-    for (i := 0; i < len(cbs); i++) cbs[i]();
+    free(slot);
+    for (i := 0; i < len(ready); i++) {
+        b := ready[i];
+        cb := b.fn;
+        free(b);
+        cb();
+    }
 }
 
 struct blockingFuture<T> {
@@ -172,20 +199,36 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     return Poll<T>.pending;
 }
 
-func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<T> {
+func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>, trackForDrain bool) Future<T> {
     reapExitedThreads();
     st := new(blockingState<T>);
     st.result = Poll<T>.pending;
     st.onCancel = onCancel;
+    workerId := 0;
     asyncMu.Lock();
     id := nextAsyncId;
     nextAsyncId++;
     st.id = id;
     liveBlocking[id] = true;
-    inFlightBlocking++;
+    if (trackForDrain) {
+        workerId = id;
+        slot := new(blockingWorkerSlot);
+        slot.barriers = []*blockingBarrier{};
+        activeBlockingWorkers[workerId] = slot;
+    }
     asyncMu.Unlock();
+    spawned := false;
+    defer func() {
+        if (!spawned) {
+            asyncMu.Lock();
+            delete(liveBlocking, id);
+            asyncMu.Unlock();
+            free(st);
+            finishBlockingWorker(workerId);
+        }
+    }();
     _ = threads.Spawn(func() {
-        defer finishBlockingWorker();
+        defer finishBlockingWorker(workerId);
         val := fn();
         asyncMu.Lock();
         canceled := st.timeoutWakerId > 0 && isTimeoutCanceledLocked(st.timeoutWakerId);
@@ -216,13 +259,14 @@ func spawnBlockingWithCancel<T>(fn func() T, onCancel Optional<func(T)>) Future<
             w.unwrap().wake();
         }
     });
+    spawned = true;
     return blockingFuture<T>{st, id};
 }
 
 // SpawnBlocking runs a blocking synchronous function on a dedicated OS thread
 // and returns a Future that resolves to its return value.
 func SpawnBlocking<T>(fn func() T) Future<T> {
-    return spawnBlockingWithCancel<T>(fn, Optional<func(T)>.none);
+    return spawnBlockingWithCancel<T>(fn, Optional<func(T)>.none, true);
 }
 
 // ---- Sleep & Timeout ----
@@ -910,16 +954,16 @@ func enqueueFileOp<T>(fileId int, closedErr T, fn func(os.File) T) Future<T> {
 
 // ReadFile reads the entire file at path asynchronously.
 func ReadFile(path string) Future<Result<string>> {
-    return SpawnBlocking<Result<string>>(func() Result<string> {
+    return spawnBlockingWithCancel<Result<string>>(func() Result<string> {
         return os.ReadFile(path);
-    });
+    }, Optional<func(Result<string>)>.none, false);
 }
 
 // WriteFile writes text to path asynchronously.
 func WriteFile(path string, text string) Future<Result<int>> {
-    return SpawnBlocking<Result<int>>(func() Result<int> {
+    return spawnBlockingWithCancel<Result<int>>(func() Result<int> {
         return os.WriteFile(path, text);
-    });
+    }, Optional<func(Result<int>)>.none, false);
 }
 
 // Open opens path in mode asynchronously. If the Open future is canceled by an
@@ -934,7 +978,8 @@ func Open(path string, mode os.FileMode) Future<Result<File>> {
         },
         Optional<func(Result<File>)>.value(func(res Result<File>) {
             if (!res.hasError()) res.unwrap().Close();
-        })
+        }),
+        false
     );
 }
 
@@ -1008,11 +1053,11 @@ func (f File) Close() {
 // Wait asynchronously waits for cmd to complete and returns its exit code.
 // If cmd has already been started, it awaits cmd.Process; otherwise it runs cmd.
 func Wait(cmd *exec.Cmd) Future<Result<int>> {
-    return SpawnBlocking<Result<int>>(func() Result<int> {
+    return spawnBlockingWithCancel<Result<int>>(func() Result<int> {
         if (cmd.Process.hasValue()) {
             proc := cmd.Process.unwrap();
             return proc.Wait();
         }
         return cmd.Run();
-    });
+    }, Optional<func(Result<int>)>.none, false);
 }

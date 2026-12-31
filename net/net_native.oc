@@ -597,17 +597,15 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
         }
         err := lastSockErr();
         if (isInProgress(err)) {
-            id := registerPendingDial(fd);
-            f.dialId = id;
             wk := cx.Waker();
-            f.registeredWaker = wk;
-            runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
             if (!reactorRegisterWrite(fd, wk)) {
-                runtime.UnregisterWakerCleanup(wk, id);
-                cancelPendingDial(id);
-                f.dialId = 0;
+                closeRawSock(fd);
                 return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
             }
+            id := registerPendingDial(fd);
+            f.dialId = id;
+            f.registeredWaker = wk;
+            runtime.RegisterWakerCleanup(wk, id, func() { cancelPendingDial(id); });
             return Poll<Result<TcpStream>>.pending;
         }
         closeRawSock(fd);
@@ -617,42 +615,46 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     if (f.dialId == 0) {
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
     }
-    dialMu.Lock();
-    fd, ok := pendingDials[f.dialId];
-    dialMu.Unlock();
-    if (!ok) {
-        f.dialId = 0;
-        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
-    }
     wk := cx.Waker();
     f.syncDialWaker(wk);
 
+    // Hold dialMu across isConnectReady + reactorRegisterWrite so a concurrent
+    // cancelPendingDial cannot close and let the OS reuse fd mid-check.
+    dialMu.Lock();
+    fd, ok := pendingDials[f.dialId];
+    if (!ok) {
+        dialMu.Unlock();
+        f.dialId = 0;
+        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
+    }
     // Second+ poll: verify the non-blocking connect has actually completed
     // (writability or error) before checking SO_ERROR so spurious polls from
     // JoinAll/Timeout do not return an unconnected TcpStream.
     if (!isConnectReady(fd)) {
         if (!reactorRegisterWrite(fd, wk)) {
+            delete(pendingDials, f.dialId);
+            dialMu.Unlock();
             runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
-            cancelPendingDial(f.dialId);
             f.dialId = 0;
+            reactorDeregister(fd);
+            closeRawSock(fd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: reactor registration failed"));
         }
+        dialMu.Unlock();
         return Poll<Result<TcpStream>>.pending;
     }
+    delete(pendingDials, f.dialId);
+    dialMu.Unlock();
     runtime.UnregisterWakerCleanup(f.registeredWaker, f.dialId);
-    fd2, stillOk := takePendingDial(f.dialId);
     f.dialId = 0;
-    if (!stillOk) {
-        return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect canceled"));
-    }
-    soErr := getSocketError(fd2);
+    soErr := getSocketError(fd);
     if (soErr != 0) {
-        reactorDeregister(fd2);
-        closeRawSock(fd2);
+        reactorDeregister(fd);
+        closeRawSock(fd);
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: connect failed"));
     }
-    reactorDeregister(fd2);
-    cid := allocSockHandle(fd2);
+    reactorDeregister(fd);
+    cid := allocSockHandle(fd);
     cx.ioCalls++;
     return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.resolvedAddr}));
 }

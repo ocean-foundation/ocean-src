@@ -415,6 +415,7 @@ func workerLoop() {
             }
             taskMu.Unlock();
             if (ready) {
+                RunWakerCleanups(cx.waker);
                 free(node);
                 execMu.Lock();
                 activeTasks--;
@@ -590,6 +591,7 @@ func BlockOn<T>(f Future<T>) T {
     liveBlocks[bid] = st;
     blockMu.Unlock();
     defer func() {
+        RunWakerCleanups(Waker{bid -> (*void), Optional<func(*void)>.value(wakeBlock)});
         removeBlockWaiter(bid);
         blockMu.Lock();
         delete(liveBlocks, bid);
@@ -673,8 +675,12 @@ func BlockOn<T>(f Future<T>) T {
     }
 }
 
+struct wakerCleanupBucket {
+    items map[int]func();
+}
+
 wakerCleanupMu: sync.Mutex;
-wakerCleanups: map[int]map[int]func() = map[int]map[int]func(){};
+wakerCleanups: map[int]*wakerCleanupBucket = map[int]*wakerCleanupBucket{};
 
 // RegisterWakerCleanup associates a cancellation cleanup callback with waker wk
 // under key so enclosing timeouts can reclaim OS resources (such as in-flight
@@ -685,10 +691,11 @@ func RegisterWakerCleanup(wk Waker, key int, fn func()) {
     wakerCleanupMu.Lock();
     bucket, ok := wakerCleanups[wkey];
     if (!ok) {
-        bucket = map[int]func(){};
+        bucket = new(wakerCleanupBucket);
+        bucket.items = map[int]func(){};
         wakerCleanups[wkey] = bucket;
     }
-    bucket[key] = fn;
+    bucket.items[key] = fn;
     wakerCleanupMu.Unlock();
 }
 
@@ -698,11 +705,16 @@ func UnregisterWakerCleanup(wk Waker, key int) {
     if (wkey == 0 || key == 0) return;
     wakerCleanupMu.Lock();
     bucket, ok := wakerCleanups[wkey];
+    freeBucket := zero(*wakerCleanupBucket);
     if (ok) {
-        delete(bucket, key);
-        if (len(bucket) == 0) delete(wakerCleanups, wkey);
+        delete(bucket.items, key);
+        if (len(bucket.items) == 0) {
+            delete(wakerCleanups, wkey);
+            freeBucket = bucket;
+        }
     }
     wakerCleanupMu.Unlock();
+    if ((freeBucket -> int) != 0) free(freeBucket);
 }
 
 // RunWakerCleanups removes and runs all cleanup callbacks registered for wk.
@@ -717,7 +729,8 @@ func RunWakerCleanups(wk Waker) {
     }
     delete(wakerCleanups, wkey);
     list := []func(){};
-    for (_, fn := range bucket) list.append(fn);
+    for (_, fn := range bucket.items) list.append(fn);
     wakerCleanupMu.Unlock();
+    free(bucket);
     for (i := 0; i < len(list); i++) list[i]();
 }

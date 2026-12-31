@@ -158,12 +158,16 @@ func drainOneWasmTask() bool {
         node.done = true;
         node.scheduled = false;
         delete(liveWasmTasks, node.id);
+        RunWakerCleanups(cx.waker);
         free(node);
     } else if (node.scheduled) {
         wasmQueue.append(node);
     }
     return true;
 }
+
+wasmTaskWakerTag: const int = 1 << 60;
+wasmBlockWakerTag: const int = 2 << 60;
 
 // Spawn schedules a future on the single-threaded Wasm cooperative queue.
 func Spawn<T>(f Future<T>) JoinHandle<T> {
@@ -173,7 +177,7 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     box.fut = f;
     box.state = st;
     node := new(taskNode);
-    node.id = nextWasmTaskId;
+    node.id = wasmTaskWakerTag | nextWasmTaskId;
     nextWasmTaskId++;
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmTask<T>(raw, cx); };
@@ -191,7 +195,7 @@ func SpawnDetached<T>(f Future<T>) {
     box := new(detachedBox<T>);
     box.fut = f;
     node := new(taskNode);
-    node.id = nextWasmTaskId;
+    node.id = wasmTaskWakerTag | nextWasmTaskId;
     nextWasmTaskId++;
     node.data = box -> (*void);
     node.pollFn = func(raw *void, cx *Context) bool { return pollWasmDetachedTask<T>(raw, cx); };
@@ -216,10 +220,11 @@ func wakeWasmBlock(raw *void) {
 // BlockOn drives a future to completion cooperatively on Wasm.
 func BlockOn<T>(f Future<T>) T {
     flag := new(wasmBlockFlag);
-    bid := nextWasmBlockId;
+    bid := wasmBlockWakerTag | nextWasmBlockId;
     nextWasmBlockId++;
     liveWasmBlocks[bid] = flag;
     defer func() {
+        RunWakerCleanups(Waker{bid -> (*void), Optional<func(*void)>.value(wakeWasmBlock)});
         flag.done = true;
         delete(liveWasmBlocks, bid);
         free(flag);
@@ -243,17 +248,22 @@ func BlockOn<T>(f Future<T>) T {
     }
 }
 
-wasmWakerCleanups: map[int]map[int]func() = map[int]map[int]func(){};
+struct wakerCleanupBucket {
+    items map[int]func();
+}
+
+wasmWakerCleanups: map[int]*wakerCleanupBucket = map[int]*wakerCleanupBucket{};
 
 func RegisterWakerCleanup(wk Waker, key int, fn func()) {
     wkey := wk.data -> int;
     if (wkey == 0 || key == 0) return;
     bucket, ok := wasmWakerCleanups[wkey];
     if (!ok) {
-        bucket = map[int]func(){};
+        bucket = new(wakerCleanupBucket);
+        bucket.items = map[int]func(){};
         wasmWakerCleanups[wkey] = bucket;
     }
-    bucket[key] = fn;
+    bucket.items[key] = fn;
 }
 
 func UnregisterWakerCleanup(wk Waker, key int) {
@@ -261,8 +271,11 @@ func UnregisterWakerCleanup(wk Waker, key int) {
     if (wkey == 0 || key == 0) return;
     bucket, ok := wasmWakerCleanups[wkey];
     if (ok) {
-        delete(bucket, key);
-        if (len(bucket) == 0) delete(wasmWakerCleanups, wkey);
+        delete(bucket.items, key);
+        if (len(bucket.items) == 0) {
+            delete(wasmWakerCleanups, wkey);
+            free(bucket);
+        }
     }
 }
 
@@ -273,6 +286,7 @@ func RunWakerCleanups(wk Waker) {
     if (!ok) return;
     delete(wasmWakerCleanups, wkey);
     list := []func(){};
-    for (_, fn := range bucket) list.append(fn);
+    for (_, fn := range bucket.items) list.append(fn);
+    free(bucket);
     for (i := 0; i < len(list); i++) list[i]();
 }
