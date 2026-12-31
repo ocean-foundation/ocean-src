@@ -54,6 +54,7 @@ struct blockingBarrier {
 }
 
 struct blockingWorkerSlot {
+    ownerWakerId int;
     barriers []*blockingBarrier;
 }
 
@@ -61,23 +62,39 @@ nextAsyncId: int = 1;
 liveBlocking: map[int]bool = map[int]bool{};
 activeBlockingWorkers: map[int]*blockingWorkerSlot = map[int]*blockingWorkerSlot{};
 
-// DeferUntilBlockingIdle invokes fn immediately if no user SpawnBlocking workers
-// are currently running; otherwise attaches a barrier to only the currently
-// running workers so fn runs as soon as those exact workers finish (unaffected
-// by later overlapping traffic or internal file/process helpers).
-func DeferUntilBlockingIdle(fn func()) {
+func resolveRootWakerIdLocked(wk Waker) int {
+    key := wk.data -> int;
+    for ((key & timeoutWakerTagMask) == timeoutWakerTag) {
+        tw, ok := liveTimeoutWakers[key];
+        if (!ok) break;
+        key = tw.parent.data -> int;
+    }
+    return key;
+}
+
+// DeferUntilTaskBlockingIdle invokes fn immediately if no user SpawnBlocking
+// workers polled by taskWaker are currently running; otherwise attaches a
+// barrier to only those workers so fn runs as soon as they finish without
+// waiting on unrelated tasks or connections.
+func DeferUntilTaskBlockingIdle(taskWaker Waker, fn func()) {
     asyncMu.Lock();
-    count := len(activeBlockingWorkers);
-    if (count == 0) {
+    ownerKey := resolveRootWakerIdLocked(taskWaker);
+    matched := []*blockingWorkerSlot{};
+    if (ownerKey != 0) {
+        for (_, slot := range activeBlockingWorkers) {
+            if (slot.ownerWakerId == ownerKey) matched.append(slot);
+        }
+    }
+    if (len(matched) == 0) {
         asyncMu.Unlock();
         fn();
         return;
     }
     b := new(blockingBarrier);
-    b.remaining = count;
+    b.remaining = len(matched);
     b.fn = fn;
-    for (_, slot := range activeBlockingWorkers) {
-        slot.barriers.append(b);
+    for (i := 0; i < len(matched); i++) {
+        matched[i].barriers.append(b);
     }
     asyncMu.Unlock();
 }
@@ -232,6 +249,10 @@ func (f *blockingFuture<T>) poll(cx *Context) Poll<T> {
     wk := cx.Waker();
     bid := st.id;
     st.waker = Optional<Waker>.value(wk);
+    slot, hasSlot := activeBlockingWorkers[bid];
+    if (hasSlot && slot.ownerWakerId == 0) {
+        slot.ownerWakerId = resolveRootWakerIdLocked(wk);
+    }
     hasTw, oldTaskWk := syncBlockingTimeoutCleanupLocked<T>(st, wk);
     asyncMu.Unlock();
     applyBlockingTaskWakerCleanup<T>(st, bid, wk, hasTw, oldTaskWk);
@@ -562,7 +583,20 @@ func spawnSharedTimerThread() {
         if (!spawned) {
             asyncMu.Lock();
             timerThreadRunning = false;
+            toWake := []Waker{};
+            for (len(timerHeap) > 0) {
+                st := timerHeap[0];
+                timerHeapRemoveLocked(st);
+                if (!st.canceled && !st.released) {
+                    st.started = false;
+                    if (st.waker.hasValue()) {
+                        toWake.append(st.waker.unwrap());
+                        st.waker = Optional<Waker>.none;
+                    }
+                }
+            }
             asyncMu.Unlock();
+            for (i := 0; i < len(toWake); i++) toWake[i].wake();
         }
     }();
     _ = threads.Spawn(timerLoop);

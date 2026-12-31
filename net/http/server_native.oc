@@ -715,6 +715,12 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
     return serveOneRequest(c, connCancel, cfg, state, req).await();
 }
 
+struct taskWakerFuture {}
+
+func (f *taskWakerFuture) poll(cx *Context) Poll<Waker> {
+    return Poll<Waker>.ready(cx.Waker());
+}
+
 async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
     conn := new(asyncConn);
     conn.tcp = stream;
@@ -766,9 +772,10 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
     free(conn);
     state.unregisterConn(connId);
     // Destroy and free connCancel immediately if no user SpawnBlocking workers
-    // are active; otherwise defer until currently-running workers finish.
+    // belonging to this connection are active; otherwise defer until they finish.
+    myWk := (taskWakerFuture{}).await();
     cancelPtr := connCancel;
-    asyncio.DeferUntilBlockingIdle(func() {
+    asyncio.DeferUntilTaskBlockingIdle(myWk, func() {
         cancelPtr.destroy();
         free(cancelPtr);
     });
