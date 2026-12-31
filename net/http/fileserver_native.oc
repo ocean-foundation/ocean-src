@@ -423,28 +423,63 @@ func serveFileSync(r *Request, filePath string) Response {
     if (filePath == "" || index(filePath, "\0") >= 0) {
         return NotFoundResponse();
     }
-    target := filePath;
-    logicalName := filePath;
-    info := os.Stat(target);
-    if (info.hasError()) {
-        return NotFoundResponse();
-    }
-    if (info.unwrap().IsDir()) {
-        redir := maybeRedirectDirectory(r);
-        if (redir.hasValue()) return redir.unwrap();
-        sep := len(target) > 0 && (target[len(target) - 1] == '/' || target[len(target) - 1] == '\\') ? "" : "/";
-        target = target + sep + "index.html";
-        logicalName = "index.html";
-        idxInfo := os.Stat(target);
-        if (idxInfo.hasError() || idxInfo.unwrap().IsDir()) {
+    @target(linux, macos) {
+        cPath := native.CString(filePath);
+        // Open non-blocking so non-regular files (such as FIFOs) never block a worker thread.
+        fd := native.openat(fsAtFdCwd, cPath.data, fsOCloexec | fsONonBlock);
+        if (fd < 0) return NotFoundResponse();
+        fdRef := fd;
+        fdPtr := &fdRef;
+        defer func() { if (*fdPtr >= 0) native.close(*fdPtr); }();
+
+        st: native.StatBuf;
+        if (native.fstat(*fdPtr, &st) != 0) return NotFoundResponse();
+        logicalName := filePath;
+        if ((st.Mode & 0xf000) == 0x4000) {
+            redir := maybeRedirectDirectory(r);
+            if (redir.hasValue()) return redir.unwrap();
+            sep := len(filePath) > 0 && filePath[len(filePath) - 1] == '/' ? "" : "/";
+            idxC := native.CString(filePath + sep + "index.html");
+            idxFd := native.openat(fsAtFdCwd, idxC.data, fsOCloexec | fsONonBlock);
+            if (idxFd < 0) return NotFoundResponse();
+            native.close(*fdPtr);
+            *fdPtr = idxFd;
+            logicalName = "index.html";
+            if (native.fstat(*fdPtr, &st) != 0 || (st.Mode & 0xf000) != 0x8000) {
+                return NotFoundResponse();
+            }
+        } else if ((st.Mode & 0xf000) != 0x8000) {
             return NotFoundResponse();
         }
+        data := readAllPosixFd(*fdPtr);
+        if (data.hasError()) return NotFoundResponse();
+        return ServeContent(r, logicalName, data.unwrap());
     }
-    data := os.ReadFile(target);
-    if (data.hasError()) {
-        return NotFoundResponse();
+    @target(windows) {
+        target := filePath;
+        logicalName := filePath;
+        info := os.Stat(target);
+        if (info.hasError()) {
+            return NotFoundResponse();
+        }
+        if (info.unwrap().IsDir()) {
+            redir := maybeRedirectDirectory(r);
+            if (redir.hasValue()) return redir.unwrap();
+            sep := len(target) > 0 && (target[len(target) - 1] == '/' || target[len(target) - 1] == '\\') ? "" : "/";
+            target = target + sep + "index.html";
+            logicalName = "index.html";
+            idxInfo := os.Stat(target);
+            if (idxInfo.hasError() || idxInfo.unwrap().IsDir()) {
+                return NotFoundResponse();
+            }
+        }
+        data := os.ReadFile(target);
+        if (data.hasError()) {
+            return NotFoundResponse();
+        }
+        return ServeContent(r, logicalName, data.unwrap());
     }
-    return ServeContent(r, logicalName, data.unwrap());
+    return NotFoundResponse();
 }
 
 // ServeFile asynchronously reads and serves the named file without blocking

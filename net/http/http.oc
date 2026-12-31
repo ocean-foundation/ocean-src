@@ -249,6 +249,8 @@ struct Response {
     Body string;
     TLS Optional<ConnectionState>;
     @private stream Optional<func(*BodyWriter) Future<void>>;
+    @private cleanupReqs []*Request;
+    @private timedOut bool;
 }
 
 // Cookies parses and returns the cookies set in Set-Cookie response headers.

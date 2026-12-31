@@ -371,6 +371,14 @@ func prepareResponseWire(res Response, method string, keepAlive bool, streamMode
     return wire, ka;
 }
 
+func freeRequestAndCleanups(req *Request, reqs []*Request, timedOut bool) {
+    if (timedOut) return;
+    for (i := 0; i < len(reqs); i++) {
+        free(reqs[i]);
+    }
+    free(req);
+}
+
 async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
     keepAlive := req.Proto == "HTTP/1.1";
     if (headerHasTokenPtr(&req.Header, "Connection", "close")) keepAlive = false;
@@ -384,6 +392,8 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
 
     shf := safeHandlerFuture{handler: cfg.handler, req: req, logFn: cfg.errorLog};
     res := shf.await();
+    timedOut := res.timedOut;
+    cleanupReqs := res.cleanupReqs;
 
     if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
 
@@ -398,8 +408,14 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, streamMode);
         keepAlive = finalKeep;
         wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
-        if (wHead.hasError()) return false;
-        if (noBody) return keepAlive;
+        if (wHead.hasError()) {
+            freeRequestAndCleanups(req, cleanupReqs, timedOut);
+            return false;
+        }
+        if (noBody) {
+            freeRequestAndCleanups(req, cleanupReqs, timedOut);
+            return keepAlive;
+        }
 
         connPtr := c;
         wt := cfg.writeTimeout;
@@ -414,6 +430,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
         wasClosed := writer.closed;
         writer.closed = true;
         free(writer);
+        freeRequestAndCleanups(req, cleanupReqs, timedOut);
         if (wasClosed) return false;
         if (useChunked) {
             term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
@@ -424,6 +441,7 @@ async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConf
 
     // Fast buffered response path: single write of status + headers + body.
     wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, 0);
+    freeRequestAndCleanups(req, cleanupReqs, timedOut);
     wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
     if (wRes.hasError()) return false;
     return finalKeep;
@@ -636,9 +654,7 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             return false;
         }
         req.Body = cBodyRes.unwrap();
-        keep := serveOneRequest(c, connCancel, cfg, state, req).await();
-        free(req);
-        return keep;
+        return serveOneRequest(c, connCancel, cfg, state, req).await();
     }
 
     if (len(clValues) > 0) {
@@ -691,15 +707,11 @@ async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCan
             req.Body = buf.sliceString(0, length);
         }
         buf.consume(length);
-        keep := serveOneRequest(c, connCancel, cfg, state, req).await();
-        free(req);
-        return keep;
+        return serveOneRequest(c, connCancel, cfg, state, req).await();
     }
 
     buf.consume(bodyStart);
-    keep := serveOneRequest(c, connCancel, cfg, state, req).await();
-    free(req);
-    return keep;
+    return serveOneRequest(c, connCancel, cfg, state, req).await();
 }
 
 async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
@@ -1022,7 +1034,11 @@ func serverShutdown(s *Server, timeout int) Future<Result<bool>> {
 async func runHandlerWithTimeoutAsync(req *Request, next Next, timeoutNs int) Response {
     if (timeoutNs <= 0) return next.Run(req).await();
     r := asyncio.Timeout<Response>(timeoutNs, next.Run(req)).await();
-    if (r.hasError()) return ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
+    if (r.hasError()) {
+        res := ErrorResponse(StatusGatewayTimeout, "504 gateway timeout");
+        res.timedOut = true;
+        return res;
+    }
     return r.unwrap();
 }
 

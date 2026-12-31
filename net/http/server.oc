@@ -98,6 +98,8 @@ func StatusText(code int) string {
 
 // BodyWriter streams HTTP/1.1 chunked (or HTTP/1.0 close-delimited) response
 // bodies (including SSE) asynchronously over the underlying connection.
+// A *BodyWriter is borrowed for the duration of the StreamResponse/SSEResponse
+// producer future and must not be retained or used after the producer returns.
 struct BodyWriter {
     @private sendFn func([]i8) Future<Result<bool>>;
     @private raw bool;
@@ -310,6 +312,9 @@ func (r Response) WithStream(producer func(*BodyWriter) Future<void>) Response {
 // ---- Async Handler & Middleware Abstractions ----
 
 // Handler handles an HTTP request asynchronously and returns a Response future.
+// The *Request pointer is borrowed for the duration of the handler (and any
+// returned StreamResponse producer); handlers offloading work to background
+// threads (such as asyncio.SpawnBlocking) should copy any needed fields first.
 interface Handler {
     func Serve(req *Request) Future<Response>;
 }
@@ -432,7 +437,12 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.RawQuery = rawQuery;
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
     res := next.Serve(r2).await();
-    free(r2);
+    if (res.stream.hasValue()) {
+        // Keep r2 alive until response streaming finishes (cleaned up by serveOneRequest).
+        res.cleanupReqs.append(r2);
+    } else if (!res.timedOut) {
+        free(r2);
+    }
     return res;
 }
 
@@ -1186,10 +1196,8 @@ func parseRequestHeaders(headerBlock string) Result<Request> {
                 name := line[:colon];
                 if (!token(name)) return Result<Request>.error("http: invalid request header name");
                 val := trim(line[colon + 1:]);
-                for (i := 0; i < len(val); i++) {
-                    if (val[i] == '\r' || val[i] == '\n' || val[i] == 0) {
-                        return Result<Request>.error("http: invalid request header value");
-                    }
+                if (!safeValue(val)) {
+                    return Result<Request>.error("http: invalid request header value");
                 }
                 req.Header.Add(name, val);
             }
