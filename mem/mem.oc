@@ -1,5 +1,12 @@
 package mem;
 
+@target(linux, macos, windows) {
+    extern *void memmove(*void dest, *const void src, uint n);
+    extern i32 memcmp(*const void a, *const void b, uint n);
+    extern *void memset(*void dest, i32 value, uint n);
+    extern *void memchr(*const void src, i32 value, uint n);
+}
+
 // Copy copies bytes from src to dest, including when the regions overlap.
 // The caller must provide readable source and writable destination storage.
 // Zero bytes accesses neither pointer; negative byte counts panic.
@@ -7,17 +14,172 @@ func Copy(src *const void, dest *void, bytes int) {
     if (bytes < 0) return panic "mem.Copy requires a nonnegative byte count";
     if (bytes == 0 || (src -> uint) == (dest -> uint)) return;
 
+    @target(linux, macos, windows) {
+        _ = extern.memmove(dest, src, bytes -> uint);
+        return;
+    }
+
     source := src -> (buffer<const u8>);
     destination := dest -> (buffer<u8>);
     // Address order avoids computing an end address that could overflow.
     if ((dest -> uint) > (src -> uint)) {
-        for (i := bytes; i > 0;) {
+        i := bytes;
+        for (i >= 8) {
+            i -= 8;
+            sp := ((src -> uint) + (i -> uint)) -> (*const u64);
+            dp := ((dest -> uint) + (i -> uint)) -> (*u64);
+            *dp = *sp;
+        }
+        for (i > 0) {
             i--;
             destination[i] = source[i];
         }
     } else {
-        for (i := 0; i < bytes; i++) {
-            destination[i] = source[i];
+        i := 0;
+        for (i + 8 <= bytes) {
+            sp := ((src -> uint) + (i -> uint)) -> (*const u64);
+            dp := ((dest -> uint) + (i -> uint)) -> (*u64);
+            *dp = *sp;
+            i += 8;
         }
+        for (i < bytes) {
+            destination[i] = source[i];
+            i++;
+        }
+    }
+}
+
+// Compare compares bytes unsigned bytes at a and b lexicographically,
+// returning a negative value if a < b, 0 if a == b, or a positive value if a > b.
+// Zero bytes accesses neither pointer; negative byte counts panic.
+func Compare(a *const void, b *const void, bytes int) int {
+    if (bytes < 0) return panic "mem.Compare requires a nonnegative byte count";
+    if (bytes == 0 || (a -> uint) == (b -> uint)) return 0;
+
+    @target(linux, macos, windows) {
+        return extern.memcmp(a, b, bytes -> uint) -> int;
+    }
+
+    pa := a -> (buffer<const u8>);
+    pb := b -> (buffer<const u8>);
+    i := 0;
+    for (i + 8 <= bytes) {
+        wa := *(((a -> uint) + (i -> uint)) -> (*const u64));
+        wb := *(((b -> uint) + (i -> uint)) -> (*const u64));
+        if (wa != wb) break;
+        i += 8;
+    }
+    for (i < bytes) {
+        ba := pa[i];
+        bb := pb[i];
+        if (ba != bb) return (ba -> int) - (bb -> int);
+        i++;
+    }
+    return 0;
+}
+
+// Equal reports whether bytes bytes at a and b are identical.
+// Zero bytes accesses neither pointer; negative byte counts panic.
+func Equal(a *const void, b *const void, bytes int) bool {
+    if (bytes < 0) return panic "mem.Equal requires a nonnegative byte count";
+    if (bytes == 0 || (a -> uint) == (b -> uint)) return true;
+
+    @target(linux, macos, windows) {
+        return extern.memcmp(a, b, bytes -> uint) == 0;
+    }
+
+    return Compare(a, b, bytes) == 0;
+}
+
+// Set fills bytes bytes starting at dest with value.
+// Zero bytes does not access dest; negative byte counts panic.
+func Set(dest *void, value u8, bytes int) {
+    if (bytes < 0) return panic "mem.Set requires a nonnegative byte count";
+    if (bytes == 0) return;
+
+    @target(linux, macos, windows) {
+        _ = extern.memset(dest, value -> i32, bytes -> uint);
+        return;
+    }
+
+    word := (value -> u64) * 0x0101010101010101;
+    i := 0;
+    for (i + 8 <= bytes) {
+        dp := ((dest -> uint) + (i -> uint)) -> (*u64);
+        *dp = word;
+        i += 8;
+    }
+    destination := dest -> (buffer<u8>);
+    for (i < bytes) {
+        destination[i] = value;
+        i++;
+    }
+}
+
+// Zero sets bytes bytes starting at dest to zero.
+// Zero bytes does not access dest; negative byte counts panic.
+func Zero(dest *void, bytes int) {
+    if (bytes < 0) return panic "mem.Zero requires a nonnegative byte count";
+    if (bytes == 0) return;
+    Set(dest, 0, bytes);
+}
+
+// IndexByte returns the offset of the first byte equal to value within bytes
+// bytes starting at src, or -1 if value is not present.
+// Zero bytes does not access src; negative byte counts panic.
+func IndexByte(src *const void, value u8, bytes int) int {
+    if (bytes < 0) return panic "mem.IndexByte requires a nonnegative byte count";
+    if (bytes == 0) return -1;
+
+    @target(linux, macos, windows) {
+        found := extern.memchr(src, value -> i32, bytes -> uint);
+        if ((found -> uint) == 0) return -1;
+        return ((found -> uint) - (src -> uint)) -> int;
+    }
+
+    source := src -> (buffer<const u8>);
+    for (i := 0; i < bytes; i++) {
+        if (source[i] == value) return i;
+    }
+    return -1;
+}
+
+// LastIndexByte returns the offset of the last byte equal to value within bytes
+// bytes starting at src, or -1 if value is not present.
+// Zero bytes does not access src; negative byte counts panic.
+func LastIndexByte(src *const void, value u8, bytes int) int {
+    if (bytes < 0) return panic "mem.LastIndexByte requires a nonnegative byte count";
+    if (bytes == 0) return -1;
+
+    source := src -> (buffer<const u8>);
+    for (i := bytes; i > 0;) {
+        i--;
+        if (source[i] == value) return i;
+    }
+    return -1;
+}
+
+// Swap exchanges bytes bytes between non-overlapping regions a and b.
+// Zero bytes or equal pointers accesses neither pointer; negative byte counts panic.
+func Swap(a *void, b *void, bytes int) {
+    if (bytes < 0) return panic "mem.Swap requires a nonnegative byte count";
+    if (bytes == 0 || (a -> uint) == (b -> uint)) return;
+
+    i := 0;
+    for (i + 8 <= bytes) {
+        pa := ((a -> uint) + (i -> uint)) -> (*u64);
+        pb := ((b -> uint) + (i -> uint)) -> (*u64);
+        tmp := *pa;
+        *pa = *pb;
+        *pb = tmp;
+        i += 8;
+    }
+    ba := a -> (buffer<u8>);
+    bb := b -> (buffer<u8>);
+    for (i < bytes) {
+        tmp := ba[i];
+        ba[i] = bb[i];
+        bb[i] = tmp;
+        i++;
     }
 }

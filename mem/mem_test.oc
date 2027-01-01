@@ -37,6 +37,22 @@ func TestCopyRegions(t *testing.T) {
 }
 
 @test
+func TestCopyLargeOverlap(t *testing.T) {
+    t.Parallel();
+    data: [64]u8;
+    for (i := 0; i < 64; i++) data[i] = i -> u8;
+    mem.Copy(&data[0], &data[7], 40);
+    for (i := 0; i < 40; i++) {
+        if (data[7 + i] != (i -> u8)) t.Fatalf("forward overlap index {}: wanted {}, got {}", i, i, data[7 + i]);
+    }
+    for (i := 0; i < 64; i++) data[i] = i -> u8;
+    mem.Copy(&data[7], &data[0], 40);
+    for (i := 0; i < 40; i++) {
+        if (data[i] != ((7 + i) -> u8)) t.Fatalf("backward overlap index {}: wanted {}, got {}", i, 7 + i, data[i]);
+    }
+}
+
+@test
 func TestCopySeparateStorage(t *testing.T) {
     t.Parallel();
     source: [4]u8 = {0, 128, 255, 42};
@@ -64,4 +80,103 @@ func TestCopyNegative(t *testing.T) {
         if (recover() == null) t.Error("negative byte count did not panic");
     }();
     mem.Copy(zero(*void), zero(*void), -1);
+}
+
+@test
+func TestCompareAndEqual(t *testing.T) {
+    t.Parallel();
+    a: [32]u8;
+    b: [32]u8;
+    for (i := 0; i < 32; i++) {
+        a[i] = (i * 3) -> u8;
+        b[i] = (i * 3) -> u8;
+    }
+    if (mem.Compare(&a[0], &b[0], 32) != 0) t.Fatal("identical buffers should compare 0");
+    if (!mem.Equal(&a[0], &b[0], 32)) t.Fatal("identical buffers should be Equal");
+    if (mem.Compare(zero(*const void), zero(*const void), 0) != 0) t.Fatal("zero-length Compare should return 0");
+    if (!mem.Equal(zero(*const void), zero(*const void), 0)) t.Fatal("zero-length Equal should return true");
+
+    // Unsigned byte ordering: 128 > 127.
+    a[25] = 127;
+    b[25] = 128;
+    if (mem.Compare(&a[0], &b[0], 32) >= 0) t.Fatal("expected a < b (127 < 128)");
+    if (mem.Compare(&b[0], &a[0], 32) <= 0) t.Fatal("expected b > a (128 > 127)");
+    if (mem.Equal(&a[0], &b[0], 32)) t.Fatal("expected Equal == false");
+    if (!mem.Equal(&a[0], &b[0], 25)) t.Fatal("prefix before diff should be Equal");
+}
+
+@test
+func TestSetAndZero(t *testing.T) {
+    t.Parallel();
+    buf: [35]u8;
+    mem.Set(&buf[0], 0xAB, 35);
+    for (i := 0; i < 35; i++) {
+        if (buf[i] != 0xAB) t.Fatalf("Set index {}: wanted 0xAB, got {}", i, buf[i]);
+    }
+    mem.Zero(&buf[3], 20);
+    for (i := 0; i < 35; i++) {
+        want: u8 = (i >= 3 && i < 23) ? 0 : 0xAB;
+        if (buf[i] != want) t.Fatalf("Zero index {}: wanted {}, got {}", i, want, buf[i]);
+    }
+    mem.Set(zero(*void), 1, 0);
+    mem.Zero(zero(*void), 0);
+}
+
+@test
+func TestIndexByteAndLastIndexByte(t *testing.T) {
+    t.Parallel();
+    buf: [20]u8;
+    mem.Set(&buf[0], 1, 20);
+    buf[4] = 42;
+    buf[17] = 42;
+    if (mem.IndexByte(&buf[0], 42, 20) != 4) t.Fatal("IndexByte should find first occurrence at 4");
+    if (mem.LastIndexByte(&buf[0], 42, 20) != 17) t.Fatal("LastIndexByte should find last occurrence at 17");
+    if (mem.IndexByte(&buf[0], 99, 20) != -1) t.Fatal("IndexByte missing byte should return -1");
+    if (mem.LastIndexByte(&buf[0], 99, 20) != -1) t.Fatal("LastIndexByte missing byte should return -1");
+    if (mem.IndexByte(zero(*const void), 0, 0) != -1) t.Fatal("IndexByte zero length should return -1");
+    if (mem.LastIndexByte(zero(*const void), 0, 0) != -1) t.Fatal("LastIndexByte zero length should return -1");
+}
+
+@test
+func TestSwap(t *testing.T) {
+    t.Parallel();
+    a: [19]u8;
+    b: [19]u8;
+    for (i := 0; i < 19; i++) {
+        a[i] = i -> u8;
+        b[i] = (100 + i) -> u8;
+    }
+    mem.Swap(&a[0], &b[0], 19);
+    for (i := 0; i < 19; i++) {
+        if (a[i] != ((100 + i) -> u8) || b[i] != (i -> u8)) t.Fatalf("Swap mismatch at {}", i);
+    }
+    mem.Swap(zero(*void), zero(*void), 0);
+}
+
+@test
+func TestCompareNegativePanics(t *testing.T) {
+    t.Parallel();
+    defer func() { if (recover() == null) t.Error("negative byte count did not panic"); }();
+    _ = mem.Compare(zero(*const void), zero(*const void), -1);
+}
+
+@test
+func TestEqualNegativePanics(t *testing.T) {
+    t.Parallel();
+    defer func() { if (recover() == null) t.Error("negative byte count did not panic"); }();
+    _ = mem.Equal(zero(*const void), zero(*const void), -1);
+}
+
+@test
+func TestSetNegativePanics(t *testing.T) {
+    t.Parallel();
+    defer func() { if (recover() == null) t.Error("negative byte count did not panic"); }();
+    mem.Set(zero(*void), 0, -1);
+}
+
+@test
+func TestIndexByteNegativePanics(t *testing.T) {
+    t.Parallel();
+    defer func() { if (recover() == null) t.Error("negative byte count did not panic"); }();
+    _ = mem.IndexByte(zero(*const void), 0, -1);
 }
