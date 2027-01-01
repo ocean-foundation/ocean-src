@@ -26,6 +26,15 @@ interface IoDriver {
     Unpark();
 }
 
+// IoShardDriver is an optional per-worker OS I/O driver hook (e.g., per-worker
+// epoll instances on Linux) that eliminates cross-worker contention and keeps
+// each connection's I/O affine to its owning worker thread.
+interface IoShardDriver {
+    ParkShard(shard int);
+    PollShard(shard int);
+    UnparkShard(shard int);
+}
+
 struct yieldFuture {
     yielded bool;
 }

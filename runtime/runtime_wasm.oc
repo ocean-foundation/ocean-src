@@ -1,6 +1,11 @@
 @target(wasm)
 package runtime;
 
+struct FastMutex {}
+func (m *FastMutex) Lock() {}
+func (m *FastMutex) Unlock() {}
+func (m *FastMutex) Destroy() {}
+
 struct joinState<T> {
     done bool;
     taken bool;
@@ -74,6 +79,19 @@ wasmHead: int = 0;
 func SetIoDriver(driver IoDriver) bool {
     _ = driver;
     return false;
+}
+
+// SetShardedIoDriver is not supported on the single-threaded Wasm runtime.
+func SetShardedIoDriver(driver IoShardDriver) bool {
+    _ = driver;
+    return false;
+}
+
+// WakeBatch wakes count wakers from list.
+func WakeBatch(list buffer<Waker>, count int) {
+    for (i := 0; i < count; i++) {
+        list[i].wake();
+    }
 }
 
 func enqueueWasmTask(node *taskNode) {

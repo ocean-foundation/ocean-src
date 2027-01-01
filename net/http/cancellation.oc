@@ -1,15 +1,15 @@
 package http;
 
-@target(native) import "sync";
+@target(native) import "runtime";
 import "time";
 
 // Keep Cancellation at a stable address. Never copy it after first use.
 // It is caller-owned and can cancel several requests; cancellation is permanent.
 @target(native) {
     cancelLockStripes: const int = 64;
-    cancelLocks: [64]sync.Mutex;
+    cancelLocks: [64]runtime.FastMutex;
     liveServerCancels: [64]map[int]bool;
-    serverCancelIdMu: sync.Mutex;
+    serverCancelIdMu: runtime.FastMutex;
     nextServerCancelId: int = 1;
     // Bit 60 is never set in canonical 64-bit user-space pointers, so tagged
     // server cancellation handles never collide with user-allocated *Cancellation
