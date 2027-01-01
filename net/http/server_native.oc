@@ -213,7 +213,7 @@ async func idleReaperLoop(st *serverState, interval int) bool {
         if (st.isClosed() || st.isShuttingDown()) return true;
         expired := st.reapExpiredIdle(time.Monotonic());
         for (i := 0; i < len(expired); i++) {
-            expired[i].Close();
+            expired[i].Shutdown();
         }
     }
 }
@@ -1421,7 +1421,7 @@ func serverClose(s *Server) Result<bool> {
 
     if (hasL) listener.Close();
     for (i := 0; i < len(toClose); i++) {
-        toClose[i].Close();
+        toClose[i].Shutdown();
     }
     return Result<bool>.value(true);
 }
@@ -1444,7 +1444,7 @@ async func serverShutdownAsync(s *Server, timeout int) Result<bool> {
 
     if (hasL) listener.Close();
     for (i := 0; i < len(idleToClose); i++) {
-        idleToClose[i].Close();
+        idleToClose[i].Shutdown();
     }
 
     df := drainFuture{state: st};

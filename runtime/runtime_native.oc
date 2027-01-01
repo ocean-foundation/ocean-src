@@ -170,7 +170,6 @@ func deleteTaskLocked(s int, id int) {
 }
 
 func ensureTaskStripes() {
-    if (taskStripesInited) return;
     taskStripesInitMu.Lock();
     if (!taskStripesInited) {
         for (i := 0; i < taskStripeCount; i++) {
@@ -450,41 +449,35 @@ func shardedWorkerLoop(shard int) {
         ws.mu.Unlock();
 
         // No tasks currently owned by this shard; check global activeTasks before exiting or parking.
+        // Hold execMu while setting ws.parked = true so wakeAllShardedWorkers() cannot miss this shard.
         execMu.Lock();
-        noTasks := activeTasks <= 0;
-        if (noTasks) {
-            ws.mu.Lock();
-            if (shardQueueLenLocked(ws) == 0) {
-                ws.active = false;
-                ws.parked = false;
-                ws.threadId = -1;
-                ws.mu.Unlock();
-                exitedWorkers.append(myTid);
-                bw := Optional<int>.none;
-                if (hasIoDriver && !driverParked) {
-                    bw = popBlockWaiterLocked();
-                }
-                execMu.Unlock();
-                if (bw.hasValue()) {
-                    wakeBlock(bw.unwrap() -> (*void));
-                }
-                return;
-            }
+        ws.mu.Lock();
+        if (shardQueueLenLocked(ws) > 0) {
             ws.mu.Unlock();
             execMu.Unlock();
             continue;
         }
-        execMu.Unlock();
-
-        // Park directly in this worker's dedicated epoll instance.
-        ws.mu.Lock();
-        if (shardQueueLenLocked(ws) > 0) {
+        if (activeTasks <= 0) {
+            ws.active = false;
+            ws.parked = false;
+            ws.threadId = -1;
             ws.mu.Unlock();
-            continue;
+            exitedWorkers.append(myTid);
+            bw := Optional<int>.none;
+            if (hasIoDriver && !driverParked) {
+                bw = popBlockWaiterLocked();
+            }
+            execMu.Unlock();
+            if (bw.hasValue()) {
+                wakeBlock(bw.unwrap() -> (*void));
+            }
+            return;
         }
         ws.parked = true;
         ws.mu.Unlock();
+        execMu.Unlock();
 
+        // Park directly in this worker's dedicated epoll instance.
         drv.ParkShard(shard);
 
         ws.mu.Lock();
@@ -914,17 +907,21 @@ func WakeBatch(list buffer<Waker>, count int) {
         }
     }
     execMu.Unlock();
-    for (i := 0; i < spawnCount; i++) {
-        spawned := false;
+    if (spawnCount > 0) {
+        spawnedCount := 0;
         defer func() {
-            if (!spawned) {
+            if (spawnedCount < spawnCount) {
+                rem := spawnCount - spawnedCount;
                 execMu.Lock();
-                if (activeWorkers > 0) activeWorkers--;
+                activeWorkers -= rem;
+                if (activeWorkers < 0) activeWorkers = 0;
                 execMu.Unlock();
             }
         }();
-        _ = threads.Spawn(workerLoop);
-        spawned = true;
+        for (i := 0; i < spawnCount; i++) {
+            _ = threads.Spawn(workerLoop);
+            spawnedCount++;
+        }
     }
     if (shouldUnpark) {
         drv.Unpark();
@@ -1071,43 +1068,22 @@ func workerLoop() {
                     continue;
                 }
 
-                // Brief adaptive yield before kernel WaitGroup sleep (like Go/Tokio spinning
-                // workers) so bursts from epoll_wait are picked up without futex wake latency.
-                if (hasIoDriver && activeTasks > 0) {
-                    execMu.Unlock();
-                    foundWork := false;
-                    for (spin := 0; spin < 16; spin++) {
-                        @target(linux, macos) {
-                            _ = extern.sched_yield();
-                        }
-                        if (runRingCount > 0 || len(runQueue) > runHead) {
-                            foundWork = true;
-                            break;
-                        }
-                    }
-                    if (foundWork) continue;
-                    execMu.Lock();
-                    if (runQueueLenLocked() > 0) {
-                        execMu.Unlock();
-                        continue;
-                    }
-                    if (activeTasks <= 0) {
-                        activeWorkers--;
-                        exitedWorkers.append(threads.CurrentID());
-                        bw := Optional<int>.none;
-                        if (hasIoDriver && !driverParked) {
-                            bw = popBlockWaiterLocked();
-                        }
-                        execMu.Unlock();
-                        if (bw.hasValue()) {
-                            wakeBlock(bw.unwrap() -> (*void));
-                        }
-                        return;
-                    }
+                if (activeTasks <= 0) {
+                    activeWorkers--;
+                    exitedWorkers.append(threads.CurrentID());
+                    bw := Optional<int>.none;
                     if (hasIoDriver && !driverParked) {
-                        execMu.Unlock();
-                        continue;
+                        bw = popBlockWaiterLocked();
                     }
+                    execMu.Unlock();
+                    if (bw.hasValue()) {
+                        wakeBlock(bw.unwrap() -> (*void));
+                    }
+                    return;
+                }
+                if (hasIoDriver && !driverParked) {
+                    execMu.Unlock();
+                    continue;
                 }
 
                 // Otherwise park on a per-waiter WaitGroup.

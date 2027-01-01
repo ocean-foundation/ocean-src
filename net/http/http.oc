@@ -10,6 +10,8 @@ struct headerPair {
 struct Header {
     @private ct string;
     @private host string;
+    @private hasCt bool;
+    @private hasHost bool;
     @private k1 string;
     @private v1 string;
     @private items []headerPair;
@@ -89,8 +91,8 @@ func lowerHeaderKey(key string) string {
 // headerGet reads the first value of key without copying the Header.
 func headerGet(h *Header, key string) string {
     k := lowerHeaderKey(key);
-    if (k == "content-type" && h.ct != "") return h.ct;
-    if (k == "host" && h.host != "") return h.host;
+    if (k == "content-type" && (h.hasCt || h.ct != "")) return h.ct;
+    if (k == "host" && (h.hasHost || h.host != "")) return h.host;
     if (h.k1 != "" && h.k1 == k) return h.v1;
     for (i := 0; i < len(h.items); i++) {
         if (h.items[i].key == k) return h.items[i].value;
@@ -101,8 +103,8 @@ func headerGet(h *Header, key string) string {
 func headerValues(h *Header, key string) []string {
     k := lowerHeaderKey(key);
     out := []string{};
-    if (k == "content-type" && h.ct != "") out.append(h.ct);
-    if (k == "host" && h.host != "") out.append(h.host);
+    if (k == "content-type" && (h.hasCt || h.ct != "")) out.append(h.ct);
+    if (k == "host" && (h.hasHost || h.host != "")) out.append(h.host);
     if (h.k1 != "" && h.k1 == k) out.append(h.v1);
     for (i := 0; i < len(h.items); i++) {
         if (h.items[i].key == k) out.append(h.items[i].value);
@@ -113,8 +115,8 @@ func headerValues(h *Header, key string) []string {
 func (h *Header) Set(key string, value string) {
     k := lowerHeaderKey(key);
     if (k == "content-type" || k == "host") {
-        if (k == "content-type") h.ct = value;
-        else h.host = value;
+        if (k == "content-type") { h.ct = value; h.hasCt = true; }
+        else { h.host = value; h.hasHost = true; }
         if (h.k1 == k) { h.k1 = ""; h.v1 = ""; }
         if (len(h.items) > 0) {
             out := 0;
@@ -164,12 +166,14 @@ func (h *Header) Set(key string, value string) {
 // Add appends value to the values of key.
 func (h *Header) Add(key string, value string) {
     k := lowerHeaderKey(key);
-    if (k == "content-type" && h.ct == "" && h.k1 == "" && len(h.items) == 0) {
+    if (k == "content-type" && !h.hasCt && h.ct == "" && h.k1 == "" && len(h.items) == 0) {
         h.ct = value;
+        h.hasCt = true;
         return;
     }
-    if (k == "host" && h.host == "" && h.k1 == "" && len(h.items) == 0) {
+    if (k == "host" && !h.hasHost && h.host == "" && h.k1 == "" && len(h.items) == 0) {
         h.host = value;
+        h.hasHost = true;
         return;
     }
     if (h.k1 == "" && len(h.items) == 0) {
@@ -186,8 +190,8 @@ func (h Header) Get(key string) string {
 // Lookup returns the first value of key if present.
 func (h Header) Lookup(key string) Optional<string> {
     k := lowerHeaderKey(key);
-    if (k == "content-type" && h.ct != "") return .value(h.ct);
-    if (k == "host" && h.host != "") return .value(h.host);
+    if (k == "content-type" && (h.hasCt || h.ct != "")) return .value(h.ct);
+    if (k == "host" && (h.hasHost || h.host != "")) return .value(h.host);
     if (h.k1 != "" && h.k1 == k) return .value(h.v1);
     for (i := 0; i < len(h.items); i++) {
         if (h.items[i].key == k) return .value(h.items[i].value);
@@ -201,8 +205,8 @@ func (h Header) Values(key string) []string {
 // Del removes every value of key.
 func (h *Header) Del(key string) {
     k := lowerHeaderKey(key);
-    if (k == "content-type") h.ct = "";
-    if (k == "host") h.host = "";
+    if (k == "content-type") { h.ct = ""; h.hasCt = false; }
+    if (k == "host") { h.host = ""; h.hasHost = false; }
     if (h.k1 == k) { h.k1 = ""; h.v1 = ""; }
     out := 0;
     for (i := 0; i < len(h.items); i++) {

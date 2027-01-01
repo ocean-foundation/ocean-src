@@ -1053,49 +1053,6 @@ func tlsFeedAndDecrypt(c *tlsConn, nRead int, dst buffer<i8>, maxBytes int) (int
     return 0, false, needFlush, false, "http: TLS read failed";
 }
 
-// tlsTryReadIntoFast attempts a synchronous non-blocking TLS read without
-// creating any coroutine. Returns (nRead, wouldBlock, err).
-func tlsTryReadIntoFast(c *tlsConn, dst buffer<i8>, maxBytes int) (int, bool, string) {
-    capN := maxBytes > 0 ? maxBytes : 16384;
-    if (capN > 65536) capN = 65536;
-    hasPending := (sslProcs.bioCtrlPending(c.rbio) -> int) > 0;
-    if (!hasPending && (sslProcs.sslPending -> int) != 0) {
-        hasPending = (sslProcs.sslPending(c.ssl) -> int) > 0;
-    }
-    if (!hasPending) {
-        nRead, wb, rErr := c.stream.TryReadInto((&c.rawBuf[0]) -> (buffer<i8>), 16384);
-        if (rErr != "") return 0, false, rErr;
-        if (wb) return 0, true, "";
-        if (nRead == 0) return 0, false, "";
-        written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
-        if (written <= 0) return 0, false, "http: TLS BIO_write failed";
-    }
-    rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
-    if (rc > 0) {
-        if ((sslProcs.bioCtrlPending(c.wbio) -> int) > 0) {
-            pending := sslProcs.bioCtrlPending(c.wbio) -> int;
-            if (pending > 0 && pending <= 16384) {
-                n := sslProcs.bioRead(c.wbio, (&c.rawBuf[0]) -> (buffer<i8>), pending -> i32) -> int;
-                if (n > 0) {
-                    nw, wb, wErr := c.stream.TryWriteBuf((&c.rawBuf[0]) -> (buffer<const i8>), n);
-                    if (wErr != "") return 0, false, wErr;
-                    if (wb && nw < n) {
-                        // Put remaining ciphertext back? Can't unread wbio; rare renegotiation case.
-                        // Handled cleanly on next flush; shouldn't happen on small control frames.
-                    }
-                }
-            }
-        }
-        return rc -> int, false, "";
-    }
-    err := sslProcs.sslGetError(c.ssl, rc);
-    if (err == sslErrorWantRead) return 0, true, "";
-    if (err == sslErrorWantWrite) return 0, true, "";
-    clearSSLErrors();
-    if (rc == 0) return 0, false, "";
-    return 0, false, "http: TLS read failed";
-}
-
 // tlsTryWriteBufFast encrypts and flushes ciphertext synchronously when the
 // socket accepts writes without blocking. Returns (sent, remRawOff, remRawLen, done, err).
 func tlsTryWriteBufFast(c *tlsConn, ptr buffer<const i8>, total int) (int, int, int, bool, string) {

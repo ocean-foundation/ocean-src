@@ -334,6 +334,7 @@ func (r Response) WithCookie(c Cookie) Response {
 
 // WithBody returns a copy of r with its body replaced.
 func (r Response) WithBody(body string) Response {
+    r.staticBody = zero(*string);
     r.Body = body;
     return r;
 }
@@ -1334,34 +1335,37 @@ func matchSingleWildcardInto(e *routeEntry, path *const string, req *Request) bo
 func (rt *Router) Serve(req *Request) Future<Response> {
     // Ultra-fast path: exact static route with HandleFunc & no router middleware
     // avoids copying/destroying a boxed Handler interface on every request.
-    if (!rt.hasHostRules && req.Path != "") {
+    if (req.Path != "") {
         stripe := rt.lock.rlock();
-        mwsPtr := rt.middlewaresPtr;
-        hasMw := mwsPtr != zero(*[]Middleware) && len(*mwsPtr) > 0;
-        if (!hasMw) {
-            idx := -1;
-            ok := false;
-            if (req.Method == "" || req.Method == MethodGet) {
-                idx, ok = rt.exactGet[req.Path];
-            } else if (req.Method == MethodPost) {
-                idx, ok = rt.exactPost[req.Path];
-            }
-            if (ok && rt.entries[idx].hasFn) {
-                fn := rt.entries[idx].fn;
-                rt.lock.runlock(stripe);
-                return fn(req);
-            }
-            if (!ok && len(rt.wildEntries) == 1) {
-                wIdx := rt.wildEntries[0];
-                e := &rt.entries[wIdx];
-                if (e.hasWildcard && e.hasFn && (e.method == "" || e.method == req.Method || (req.Method == MethodHead && e.method == MethodGet))) {
-                    if (matchSingleWildcardInto(e, &req.Path, req)) {
-                        fn := e.fn;
-                        rt.lock.runlock(stripe);
-                        return fn(req);
+        if (!rt.hasHostRules) {
+            mwsPtr := rt.middlewaresPtr;
+            hasMw := mwsPtr != zero(*[]Middleware) && len(*mwsPtr) > 0;
+            if (!hasMw) {
+                idx := -1;
+                ok := false;
+                isGetOrPost := req.Method == "" || req.Method == MethodGet || req.Method == MethodPost;
+                if (req.Method == "" || req.Method == MethodGet) {
+                    idx, ok = rt.exactGet[req.Path];
+                } else if (req.Method == MethodPost) {
+                    idx, ok = rt.exactPost[req.Path];
+                }
+                if (ok && rt.entries[idx].hasFn) {
+                    fn := rt.entries[idx].fn;
+                    rt.lock.runlock(stripe);
+                    return fn(req);
+                }
+                if (!ok && isGetOrPost && len(rt.exactAny) == 0 && len(rt.wildEntries) == 1) {
+                    wIdx := rt.wildEntries[0];
+                    e := &rt.entries[wIdx];
+                    if (e.hasWildcard && e.hasFn && (e.method == "" || e.method == req.Method)) {
+                        if (matchSingleWildcardInto(e, &req.Path, req)) {
+                            fn := e.fn;
+                            rt.lock.runlock(stripe);
+                            return fn(req);
+                        }
+                        if (req.p0k != "") { req.p0k = ""; req.p0v = ""; }
+                        if (len(req.pathValues) > 0) req.pathValues = []headerPair{};
                     }
-                    if (req.p0k != "") { req.p0k = ""; req.p0v = ""; }
-                    if (len(req.pathValues) > 0) req.pathValues = []headerPair{};
                 }
             }
         }
@@ -1812,7 +1816,7 @@ struct parsedHeaderMeta {
 }
 
 func resetRequestReuse(dst *Request) {
-    if (dst.Header.ct != "") dst.Header.ct = "";
+    if (dst.Header.hasCt || dst.Header.ct != "") { dst.Header.ct = ""; dst.Header.hasCt = false; }
     if (dst.Header.k1 != "") { dst.Header.k1 = ""; dst.Header.v1 = ""; }
     if (dst.Body != "") dst.Body = "";
     dst.Deadline = 0;
@@ -2022,6 +2026,26 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                 colon := bufIndexByte(raw, pos, end, ':');
                 if (colon <= pos) return empty, false;
                 kind, _ := classifyHeaderKeyBuf(raw, pos, colon);
+                customKey := "";
+                if (kind == hdrKindCustom) {
+                    name := raw[pos:colon] -> string;
+                    if (!tokenPtr(&name)) return empty, false;
+                    customKey = lowerHeaderKey(name);
+                    // Re-classify non-canonical ASCII casing (e.g. HOST, CONTENT-LENGTH,
+                    // TRANSFER-ENCODING, CONNECTION) so framing & Host rules always apply.
+                    switch (len(customKey)) {
+                    case 4:
+                        if (customKey == "host") kind = hdrKindHost;
+                    case 10:
+                        if (customKey == "connection") kind = hdrKindConnection;
+                    case 12:
+                        if (customKey == "content-type") kind = hdrKindContentType;
+                    case 14:
+                        if (customKey == "content-length") kind = hdrKindContentLength;
+                    case 17:
+                        if (customKey == "transfer-encoding") kind = hdrKindTransferEncoding;
+                    }
+                }
                 vStart := colon + 1;
                 vEnd := end;
                 for (vStart < vEnd && (raw[vStart] == ' ' || raw[vStart] == '\t')) vStart++;
@@ -2030,7 +2054,10 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                     hostCount++;
                     if (hostCount == 1 && dst.Host != "" && bufEqPtr(raw, vStart, vEnd, &dst.Host)) {
                         hostReused = true;
-                        if (dst.Header.host != dst.Host) dst.Header.host = dst.Host;
+                        if (!dst.Header.hasHost || dst.Header.host != dst.Host) {
+                            dst.Header.host = dst.Host;
+                            dst.Header.hasHost = true;
+                        }
                         if (lineEnd < 0) break;
                         pos = lineEnd + 2;
                         continue;
@@ -2047,6 +2074,7 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                     hostVal = val;
                     if (hostCount == 1) {
                         dst.Header.host = val;
+                        dst.Header.hasHost = true;
                     } else {
                         if (itemIdx < len(dst.Header.items)) {
                             dst.Header.items[itemIdx].key = litKeyHost;
@@ -2056,8 +2084,9 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                         }
                         itemIdx++;
                     }
-                } else if (kind == hdrKindContentType && dst.Header.ct == "" && itemIdx == 0) {
+                } else if (kind == hdrKindContentType && !dst.Header.hasCt && dst.Header.ct == "" && itemIdx == 0) {
                     dst.Header.ct = raw[vStart:vEnd] -> string;
+                    dst.Header.hasCt = true;
                 } else {
                     if (kind == hdrKindTransferEncoding) {
                         meta.hasTE = true;
@@ -2104,16 +2133,13 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                             dst.Header.items.append(headerPair{*kp, raw[vStart:vEnd] -> string});
                         }
                     } else {
-                        name := raw[pos:colon] -> string;
-                        if (!tokenPtr(&name)) return empty, false;
-                        k := lowerHeaderKey(name);
                         if (itemIdx < len(dst.Header.items)) {
-                            if (dst.Header.items[itemIdx].key != k) dst.Header.items[itemIdx].key = k;
+                            if (dst.Header.items[itemIdx].key != customKey) dst.Header.items[itemIdx].key = customKey;
                             if (!bufEqPtr(raw, vStart, vEnd, &dst.Header.items[itemIdx].value)) {
                                 dst.Header.items[itemIdx].value = raw[vStart:vEnd] -> string;
                             }
                         } else {
-                            dst.Header.items.append(headerPair{k, raw[vStart:vEnd] -> string});
+                            dst.Header.items.append(headerPair{customKey, raw[vStart:vEnd] -> string});
                         }
                     }
                     itemIdx++;

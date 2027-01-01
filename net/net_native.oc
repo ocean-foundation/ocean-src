@@ -23,6 +23,7 @@ func ioBudgetExhausted(cx *Context) bool {
     extern int recv(i32 fd, buffer<i8> buf, uint len, i32 flags);
     extern int send(i32 fd, buffer<const i8> buf, uint len, i32 flags);
     extern i32 fcntl(i32 fd, i32 cmd, ...);
+    extern i32 shutdown(i32 fd, i32 how);
     extern i32 close(i32 fd);
 }
 
@@ -877,6 +878,27 @@ func (s TcpStream) TryReadInto(dst buffer<i8>, maxBytes int) (int, bool, string)
     if (n >= 0) return n, false, "";
     if (isWouldBlock(lastSockErr())) return 0, true, "";
     return 0, false, "net: read failed";
+}
+
+// Shutdown interrupts any blocked or in-flight I/O on the socket without
+// closing/recycling the underlying OS file descriptor until Close() is called.
+func (s TcpStream) Shutdown() {
+    @target(linux, macos) {
+        if (s.id <= 0) return;
+        stripe := lockStripe(s.id);
+        h, ok := lookupSockLocked(stripe, s.id);
+        if (!ok || h.fd < 0) {
+            unlockStripe(stripe);
+            return;
+        }
+        fd := h.fd;
+        _ = extern.shutdown(fd -> i32, 2); // SHUT_RDWR
+        unlockStripe(stripe);
+        reactorWakeAll(fd);
+    }
+    @target(windows) {
+        s.Close();
+    }
 }
 
 // RawFd returns the underlying OS file descriptor on POSIX platforms, or -1 if

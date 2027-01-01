@@ -497,35 +497,48 @@ func delEntryLocked(fd int) {
         n := extern.kevent(kqfd, zero(*keventRec), 0, &events[0], 64, tsPtr);
         if (n <= 0) return;
         toWake := []Waker{};
-        reactorMu.Lock();
         for (i := 0; i < (n -> int); i++) {
             fd := events[i].ident -> int;
             if (fd == (wakeReadFd -> int)) {
                 osReactorDrainWake();
                 continue;
             }
-            ent, ok := reactorEntries[fd];
-            if (!ok) continue;
-            if (events[i].filter == evfiltRead && len(ent.readWakers) > 0) {
+            s := lockFdStripe(fd);
+            ent, ok := getEntryLocked(fd);
+            if (!ok) {
+                unlockFdStripe(s);
+                continue;
+            }
+            if (events[i].filter == evfiltRead && hasReadWakersLocked(ent)) {
                 ck := reactorCleanupKey(fd, false);
+                if (ent.hasReadWaker) {
+                    if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, ck);
+                    toWake.append(ent.readWaker);
+                    ent.hasReadWaker = false;
+                }
                 for (j := 0; j < len(ent.readWakers); j++) {
-                    runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
+                    if (wakerNeedsCleanup(ent.readWakers[j])) runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
                     toWake.append(ent.readWakers[j]);
                 }
-                ent.readWakers = []Waker{};
+                if (len(ent.readWakers) > 0) ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
-            if (events[i].filter == evfiltWrite && len(ent.writeWakers) > 0) {
+            if (events[i].filter == evfiltWrite && hasWriteWakersLocked(ent)) {
                 ck := reactorCleanupKey(fd, true);
+                if (ent.hasWriteWaker) {
+                    if (wakerNeedsCleanup(ent.writeWaker)) runtime.UnregisterWakerCleanup(ent.writeWaker, ck);
+                    toWake.append(ent.writeWaker);
+                    ent.hasWriteWaker = false;
+                }
                 for (j := 0; j < len(ent.writeWakers); j++) {
-                    runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
+                    if (wakerNeedsCleanup(ent.writeWakers[j])) runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
                     toWake.append(ent.writeWakers[j]);
                 }
-                ent.writeWakers = []Waker{};
+                if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
+            unlockFdStripe(s);
         }
-        reactorMu.Unlock();
         for (i := 0; i < len(toWake); i++) {
             toWake[i].wake();
         }
@@ -535,6 +548,7 @@ func delEntryLocked(fd int) {
 @target(windows) {
     winParkWg: sync.WaitGroup;
     winParked: bool = false;
+    winUnparked: bool = false;
 
     func osReactorInit() {
         _ = loadWinsock();
@@ -542,17 +556,21 @@ func delEntryLocked(fd int) {
 
     func osReactorSyncFd(fd int, oldInterest i32, newInterest i32) bool {
         _ = fd; _ = oldInterest;
-        if (newInterest != 0 && winParked) {
-            winParked = false;
-            reactorUnparked = true;
-            winParkWg.Done();
+        if (newInterest != 0) {
+            reactorMu.Lock();
+            if (winParked) {
+                winParked = false;
+                winUnparked = true;
+                winParkWg.Done();
+            }
+            reactorMu.Unlock();
         }
         return true;
     }
 
     func osReactorUnpark() {
         reactorMu.Lock();
-        reactorUnparked = true;
+        winUnparked = true;
         if (winParked) {
             winParked = false;
             winParkWg.Done();
@@ -564,65 +582,87 @@ func delEntryLocked(fd int) {
         if (!loadWinsock()) return;
         fds := []pollFd{};
         reactorMu.Lock();
-        if (reactorUnparked) {
-            reactorUnparked = false;
+        if (winUnparked) {
+            winUnparked = false;
             reactorMu.Unlock();
             return;
         }
-        for (fd, ent := range reactorEntries) {
-            if (ent.interest == 0) continue;
-            ev: i16 = 0;
-            if ((ent.interest & interestRead) != 0) ev |= pollIn;
-            if ((ent.interest & interestWrite) != 0) ev |= pollOut;
-            fds.append(pollFd{fd -> u64, ev, 0});
+        reactorMu.Unlock();
+        for (si := 0; si < fdStripeCount; si++) {
+            fdStripes[si].mu.Lock();
+            for (fd, ent := range fdStripes[si].entries) {
+                if (ent.interest == 0) continue;
+                ev: i16 = 0;
+                if ((ent.interest & interestRead) != 0) ev |= pollIn;
+                if ((ent.interest & interestWrite) != 0) ev |= pollOut;
+                fds.append(pollFd{fd -> u64, ev, 0});
+            }
+            fdStripes[si].mu.Unlock();
         }
         if (len(fds) == 0) {
             if (timeoutMs < 0) {
+                reactorMu.Lock();
+                if (winUnparked) {
+                    winUnparked = false;
+                    reactorMu.Unlock();
+                    return;
+                }
                 winParked = true;
                 winParkWg.Add(1);
                 reactorMu.Unlock();
                 winParkWg.Wait();
                 reactorMu.Lock();
-                reactorUnparked = false;
+                winUnparked = false;
                 reactorMu.Unlock();
                 return;
             }
-            reactorMu.Unlock();
             return;
         }
-        reactorMu.Unlock();
         waitMs: i32 = timeoutMs < 0 ? 5 : timeoutMs;
         n := ws2.wsaPoll(&fds[0], len(fds) -> u32, waitMs);
         if (n <= 0) return;
         toWake := []Waker{};
-        reactorMu.Lock();
         for (i := 0; i < len(fds); i++) {
             rev := fds[i].revents;
             if (rev == 0) continue;
             key := fds[i].fd -> int;
+            s := lockFdStripe(key);
             ent, ok := getEntryLocked(key);
-            if (!ok) continue;
+            if (!ok) {
+                unlockFdStripe(s);
+                continue;
+            }
             isErr := (rev & (1 | 2 | 4)) != 0; // POLLERR | POLLHUP | POLLNVAL
-            if (((rev & pollIn) != 0 || isErr) && len(ent.readWakers) > 0) {
+            if (((rev & pollIn) != 0 || isErr) && hasReadWakersLocked(ent)) {
                 ck := reactorCleanupKey(key, false);
+                if (ent.hasReadWaker) {
+                    if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, ck);
+                    toWake.append(ent.readWaker);
+                    ent.hasReadWaker = false;
+                }
                 for (j := 0; j < len(ent.readWakers); j++) {
-                    runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
+                    if (wakerNeedsCleanup(ent.readWakers[j])) runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
                     toWake.append(ent.readWakers[j]);
                 }
-                ent.readWakers = []Waker{};
+                if (len(ent.readWakers) > 0) ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
-            if (((rev & pollOut) != 0 || isErr) && len(ent.writeWakers) > 0) {
+            if (((rev & pollOut) != 0 || isErr) && hasWriteWakersLocked(ent)) {
                 ck := reactorCleanupKey(key, true);
+                if (ent.hasWriteWaker) {
+                    if (wakerNeedsCleanup(ent.writeWaker)) runtime.UnregisterWakerCleanup(ent.writeWaker, ck);
+                    toWake.append(ent.writeWaker);
+                    ent.hasWriteWaker = false;
+                }
                 for (j := 0; j < len(ent.writeWakers); j++) {
-                    runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
+                    if (wakerNeedsCleanup(ent.writeWakers[j])) runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
                     toWake.append(ent.writeWakers[j]);
                 }
-                ent.writeWakers = []Waker{};
+                if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
+            unlockFdStripe(s);
         }
-        reactorMu.Unlock();
         for (i := 0; i < len(toWake); i++) {
             toWake[i].wake();
         }
@@ -1008,6 +1048,47 @@ func reactorDeregisterCollect(fd int) []Waker {
 
 func reactorDeregister(fd int) {
     toWake := reactorDeregisterCollect(fd);
+    for (i := 0; i < len(toWake); i++) {
+        toWake[i].wake();
+    }
+}
+
+func reactorWakeAll(fd int) {
+    if (!reactorInited) return;
+    toWake := []Waker{};
+    s := lockFdStripe(fd);
+    ent, ok := getEntryLocked(fd);
+    if (ok) {
+        ent.readReady = true;
+        ent.writeReady = true;
+        rck := reactorCleanupKey(fd, false);
+        if (ent.hasReadWaker) {
+            if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, rck);
+            toWake.append(ent.readWaker);
+            ent.hasReadWaker = false;
+        }
+        for (i := 0; i < len(ent.readWakers); i++) {
+            if (wakerNeedsCleanup(ent.readWakers[i])) {
+                runtime.UnregisterWakerCleanup(ent.readWakers[i], rck);
+            }
+            toWake.append(ent.readWakers[i]);
+        }
+        if (len(ent.readWakers) > 0) ent.readWakers = []Waker{};
+        wck := reactorCleanupKey(fd, true);
+        if (ent.hasWriteWaker) {
+            if (wakerNeedsCleanup(ent.writeWaker)) runtime.UnregisterWakerCleanup(ent.writeWaker, wck);
+            toWake.append(ent.writeWaker);
+            ent.hasWriteWaker = false;
+        }
+        for (i := 0; i < len(ent.writeWakers); i++) {
+            if (wakerNeedsCleanup(ent.writeWakers[i])) {
+                runtime.UnregisterWakerCleanup(ent.writeWakers[i], wck);
+            }
+            toWake.append(ent.writeWakers[i]);
+        }
+        if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
+    }
+    unlockFdStripe(s);
     for (i := 0; i < len(toWake); i++) {
         toWake[i].wake();
     }
