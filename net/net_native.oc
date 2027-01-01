@@ -944,10 +944,23 @@ func (f *WaitReadyFuture) poll(cx *Context) Poll<bool> {
         return Poll<bool>.ready(true);
     }
     fd := h.fd;
-    regOk := f.write ? reactorRegisterWrite(fd, cx.Waker()) : reactorRegisterRead(fd, cx.Waker());
+    w := cx.Waker();
+    regOk := f.write ? reactorRegisterWrite(fd, w) : reactorRegisterRead(fd, w);
+    if (!regOk) {
+        unlockStripe(stripe);
+        return Poll<bool>.ready(false);
+    }
+    @target(linux) {
+        pfd := posixPollFd{fd: fd -> i32, events: f.write ? (4 -> i16) : (1 -> i16), revents: 0};
+        if (extern.poll(&pfd, 1, 0) > 0 && pfd.revents != 0) {
+            reactorRemoveWaker(fd, w, f.write);
+            unlockStripe(stripe);
+            cx.ioCalls++;
+            return Poll<bool>.ready(true);
+        }
+    }
     f.armed = true;
     unlockStripe(stripe);
-    if (!regOk) return Poll<bool>.ready(false);
     return Poll<bool>.pending;
 }
 

@@ -368,15 +368,15 @@ type Middleware func(*Request, Next) Future<Response>;
 
 // Next represents the remaining middleware chain and final Handler.
 struct Next {
-    @private middlewares *[]Middleware;
+    @private middlewares []Middleware;
     @private index int;
     @private handler Handler;
 }
 
 // Run invokes the next middleware in the chain or the final Handler.
 func (n Next) Run(req *Request) Future<Response> {
-    if (n.middlewares != zero(*[]Middleware) && n.index < len(*n.middlewares)) {
-        mw := (*n.middlewares)[n.index];
+    if (n.index < len(n.middlewares)) {
+        mw := n.middlewares[n.index];
         rest := Next{middlewares: n.middlewares, index: n.index + 1, handler: n.handler};
         return mw(req, rest);
     }
@@ -391,7 +391,7 @@ struct middlewareHandler {
 }
 
 func (m *middlewareHandler) Serve(req *Request) Future<Response> {
-    n := Next{middlewares: &m.middlewares, index: 0, handler: m.handler};
+    n := Next{middlewares: m.middlewares, index: 0, handler: m.handler};
     return n.Run(req);
 }
 
@@ -559,7 +559,6 @@ struct Router {
     @private exactAny map[string]int;
     @private hasHostRules bool;
     @private middlewares []Middleware;
-    @private middlewaresPtr *[]Middleware;
     @private fallback Optional<Handler>;
 }
 
@@ -733,15 +732,9 @@ func (rt *Router) Any(path string, fn func(*Request) Future<Response>) *Router {
 }
 
 // Use attaches a Middleware to this Router (executed in registration order).
-// Copy-on-write replacement ensures concurrent readers never race with mutations.
 func (rt *Router) Use(mw Middleware) *Router {
     rt.lock.wlock(); defer rt.lock.wunlock();
-    next := new([]Middleware);
-    *next = []Middleware{};
-    for (i := 0; i < len(rt.middlewares); i++) (*next).append(rt.middlewares[i]);
-    (*next).append(mw);
-    rt.middlewares = *next;
-    rt.middlewaresPtr = next;
+    rt.middlewares.append(mw);
     return rt;
 }
 
@@ -988,12 +981,15 @@ func appendUnique(list *[]string, item string) {
     (*list).append(item);
 }
 
-func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
+func (rt *Router) matchRequest(r *Request) (Handler, []Middleware) {
     hasPath := r.Path != "";
     hasMethod := r.Method != "";
 
     stripe := rt.lock.rlock();
-    mwsPtr := rt.middlewaresPtr;
+    mws := []Middleware{};
+    if (len(rt.middlewares) > 0) {
+        for (i := 0; i < len(rt.middlewares); i++) mws.append(rt.middlewares[i]);
+    }
 
     // Fast path: O(1) lookup for static exact routes when no host rules exist.
     if (!rt.hasHostRules && hasPath) {
@@ -1001,37 +997,37 @@ func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
             if (idx, ok := rt.exactGet[r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else if (r.Method == MethodPost) {
             if (idx, ok := rt.exactPost[r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else if (r.Method == MethodHead) {
             if (idx, ok := rt.exactMethod[r.Method + " " + r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
             if (idx, ok := rt.exactGet[r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else {
             if (idx, ok := rt.exactMethod[r.Method + " " + r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         }
         if (len(rt.exactAny) > 0) {
             if (idx, ok := rt.exactAny[r.Path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         }
     }
@@ -1044,37 +1040,37 @@ func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
             if (idx, ok := rt.exactGet[path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else if (method == MethodPost) {
             if (idx, ok := rt.exactPost[path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else if (method == MethodHead) {
             if (idx, ok := rt.exactMethod[method + " " + path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
             if (idx, ok := rt.exactGet[path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         } else {
             if (idx, ok := rt.exactMethod[method + " " + path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         }
         if (len(rt.exactAny) > 0) {
             if (idx, ok := rt.exactAny[path]; ok) {
                 h := rt.entries[idx].handler;
                 rt.lock.runlock(stripe);
-                return h, mwsPtr;
+                return h, mws;
             }
         }
     }
@@ -1158,12 +1154,11 @@ func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
         if (bestIdx >= 0) {
             h := rt.entries[bestIdx].handler;
             rt.lock.runlock(stripe);
-            if (bestP0k != "") {
-                r.p0k = bestP0k;
-                r.p0v = bestP0v;
-            }
+            r.p0k = bestP0k;
+            r.p0v = bestP0v;
             if (len(bestParams) > 0) r.pathValues = bestParams;
-            return h, mwsPtr;
+            else if (len(r.pathValues) > 0) r.pathValues = []headerPair{};
+            return h, mws;
         }
     }
 
@@ -1249,12 +1244,11 @@ func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
     if (bestIdx >= 0) {
         h := rt.entries[bestIdx].handler;
         rt.lock.runlock(stripe);
-        if (bestP0k != "") {
-            r.p0k = bestP0k;
-            r.p0v = bestP0v;
-        }
+        r.p0k = bestP0k;
+        r.p0v = bestP0v;
         if (len(bestParams) > 0) r.pathValues = bestParams;
-        return h, mwsPtr;
+        else if (len(r.pathValues) > 0) r.pathValues = []headerPair{};
+        return h, mws;
     }
     rt.lock.runlock(stripe);
 
@@ -1269,12 +1263,12 @@ func (rt *Router) matchRequest(r *Request) (Handler, *[]Middleware) {
             _ = req;
             return readyResponse(ErrorResponse(StatusMethodNotAllowed, "405 method not allowed").WithHeader("Allow", allowHeader));
         };
-        return fn -> HandlerFunc, mwsPtr;
+        return fn -> HandlerFunc, mws;
     }
     if (fb.hasValue()) {
-        return fb.unwrap(), mwsPtr;
+        return fb.unwrap(), mws;
     }
-    return NotFoundHandler(), mwsPtr;
+    return NotFoundHandler(), mws;
 }
 
 // matchSingleWildcardInto matches a single-wildcard route directly into req.p0k/req.p0v
@@ -1288,6 +1282,7 @@ func matchSingleWildcardInto(e *routeEntry, path *const string, req *Request) bo
     if (nSegs == 0) return n == 1;
     pos := 1;
     set0 := false;
+    extraN := 0;
     for (i := 0; i < nSegs; i++) {
         segSpec := &pSegs[i];
         if (segSpec.isWild) {
@@ -1298,8 +1293,15 @@ func matchSingleWildcardInto(e *routeEntry, path *const string, req *Request) bo
                     if (!sliceEq(*path, pos, n, req.p0v)) req.p0v = (*path)[pos:];
                     set0 = true;
                 } else {
-                    req.pathValues.append(headerPair{segSpec.paramName, (*path)[pos:]});
+                    if (extraN < len(req.pathValues)) {
+                        req.pathValues[extraN].key = segSpec.paramName;
+                        req.pathValues[extraN].value = (*path)[pos:];
+                    } else {
+                        req.pathValues.append(headerPair{segSpec.paramName, (*path)[pos:]});
+                    }
+                    extraN++;
                 }
+                for (len(req.pathValues) > extraN) _ = req.pathValues.pop();
                 return true;
             }
             if (pos >= n) return false;
@@ -1312,7 +1314,13 @@ func matchSingleWildcardInto(e *routeEntry, path *const string, req *Request) bo
                 if (!sliceEq(*path, pos, segEnd, req.p0v)) req.p0v = (*path)[pos:segEnd];
                 set0 = true;
             } else {
-                req.pathValues.append(headerPair{segSpec.paramName, (*path)[pos:segEnd]});
+                if (extraN < len(req.pathValues)) {
+                    req.pathValues[extraN].key = segSpec.paramName;
+                    req.pathValues[extraN].value = (*path)[pos:segEnd];
+                } else {
+                    req.pathValues.append(headerPair{segSpec.paramName, (*path)[pos:segEnd]});
+                }
+                extraN++;
             }
             pos = slash >= 0 ? slash + 1 : n + 1;
             continue;
@@ -1325,10 +1333,11 @@ func matchSingleWildcardInto(e *routeEntry, path *const string, req *Request) bo
         pos = slash >= 0 ? slash + 1 : n + 1;
     }
     if (e.patTrailing != pathTrailing) return false;
-    if (e.patTrailing) {
-        return pos == n;
+    matched := e.patTrailing ? (pos == n) : (pos == n + 1);
+    if (matched) {
+        for (len(req.pathValues) > extraN) _ = req.pathValues.pop();
     }
-    return pos == n + 1;
+    return matched;
 }
 
 // Serve dispatches req to the matching route and runs any router middleware.
@@ -1338,9 +1347,7 @@ func (rt *Router) Serve(req *Request) Future<Response> {
     if (req.Path != "") {
         stripe := rt.lock.rlock();
         if (!rt.hasHostRules) {
-            mwsPtr := rt.middlewaresPtr;
-            hasMw := mwsPtr != zero(*[]Middleware) && len(*mwsPtr) > 0;
-            if (!hasMw) {
+            if (len(rt.middlewares) == 0) {
                 idx := -1;
                 ok := false;
                 isGetOrPost := req.Method == "" || req.Method == MethodGet || req.Method == MethodPost;
@@ -1371,9 +1378,9 @@ func (rt *Router) Serve(req *Request) Future<Response> {
         }
         rt.lock.runlock(stripe);
     }
-    h, mwsPtr := rt.matchRequest(req);
-    if (mwsPtr != zero(*[]Middleware) && len(*mwsPtr) > 0) {
-        n := Next{middlewares: mwsPtr, index: 0, handler: h};
+    h, mws := rt.matchRequest(req);
+    if (len(mws) > 0) {
+        n := Next{middlewares: mws, index: 0, handler: h};
         return n.Run(req);
     }
     return h.Serve(req);

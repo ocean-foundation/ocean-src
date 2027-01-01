@@ -195,9 +195,7 @@ func (st *serverState) markIdleSlotTimeout(id int, slot *connSlot, idleTimeout i
     }
     slot.idle = true;
     if (idleTimeout > 0) {
-        now := st.stripes[s].nowNs;
-        if (now == 0) now = time.Monotonic();
-        slot.deadline = now + idleTimeout;
+        slot.deadline = time.Monotonic() + idleTimeout;
     } else {
         slot.deadline = 0;
     }

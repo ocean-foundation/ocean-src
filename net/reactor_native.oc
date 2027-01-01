@@ -78,10 +78,7 @@ func hasWriteWakersLocked(ent *fdEntry) bool {
 }
 
 func wakerNeedsCleanup(w Waker) bool {
-    wkey := w.data -> int;
-    if (wkey == 0) return false;
-    tag := (wkey -> uint) >> 60;
-    return tag != 1 && tag != 2;
+    return (w.data -> int) != 0;
 }
 
 func appendUniqueWaker(list []Waker, w Waker) []Waker {
@@ -583,9 +580,9 @@ func delEntryLocked(fd int) {
 
     func osReactorWakeWinParked() {
         reactorMu.Lock();
+        winUnparked = true;
         if (winParked) {
             winParked = false;
-            winUnparked = true;
             winParkWg.Done();
         }
         reactorMu.Unlock();

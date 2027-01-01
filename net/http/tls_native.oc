@@ -1199,6 +1199,39 @@ async func tlsReadIntoAsync(c *tlsConn, dst buffer<i8>, maxBytes int, timeoutNs 
     }
 }
 
+// tlsWriteDirectFuture performs non-blocking SSL_write inside poll(cx) with
+// cooperative I/O budget accounting.
+struct tlsWriteDirectFuture {
+    c *tlsConn;
+    ptr buffer<const i8>;
+    capN i32;
+}
+
+func (f *tlsWriteDirectFuture) poll(cx *Context) Poll<int> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<int>.pending;
+    }
+    clearSSLErrors();
+    rc := sslProcs.sslWrite(f.c.ssl, f.ptr, f.capN);
+    if (rc > 0) {
+        cx.ioCalls++;
+        return Poll<int>.ready(rc -> int);
+    }
+    err := sslProcs.sslGetError(f.c.ssl, rc);
+    if (err == sslErrorWantWrite) {
+        if (!f.c.stream.RegisterWrite(cx.Waker())) return Poll<int>.ready(-1);
+        return Poll<int>.pending;
+    }
+    if (err == sslErrorWantRead) {
+        if (!f.c.stream.RegisterRead(cx.Waker())) return Poll<int>.ready(-1);
+        return Poll<int>.pending;
+    }
+    clearSSLErrors();
+    return Poll<int>.ready(-1);
+}
+
 async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeoutNs int, state *serverState, connId int) Result<bool> {
     if (total <= 0) return Result<bool>.value(true);
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
@@ -1206,29 +1239,25 @@ async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeout
     if (c.directFd) {
         for (sent < total) {
             if (state.isClosedById(connId)) return Result<bool>.error(ErrServerClosed);
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
             p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
-            clearSSLErrors();
-            rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
-            if (rc > 0) {
-                sent += rc -> int;
-                continue;
+            twf := tlsWriteDirectFuture{c: c, ptr: p, capN: chunk -> i32};
+            if (rem <= 0) {
+                got := twf.await();
+                if (got <= 0) return Result<bool>.error("http: TLS write failed");
+                sent += got;
+            } else {
+                res := asyncio.Timeout<int>(rem, twf).await();
+                if (res.hasError()) return Result<bool>.error("http: timeout exceeded");
+                got := res.unwrap();
+                if (got <= 0) return Result<bool>.error("http: TLS write failed");
+                sent += got;
             }
-            err := sslProcs.sslGetError(c.ssl, rc);
-            if (err == sslErrorWantWrite) {
-                w := tlsWaitIO(c.stream, true, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
-                continue;
-            }
-            if (err == sslErrorWantRead) {
-                w := tlsWaitIO(c.stream, false, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
-                continue;
-            }
-            clearSSLErrors();
-            return Result<bool>.error("http: TLS write failed");
         }
+        if (remainingTimeoutNs(deadline) < 0) return Result<bool>.error("http: timeout exceeded");
         return Result<bool>.value(true);
     }
     for (sent < total) {
@@ -1343,25 +1372,24 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
     if (c.directFd) {
         for (sent < total) {
             if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
-            rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
-            if (rc > 0) {
-                sent += rc -> int;
-                continue;
+            twf := tlsWriteDirectFuture{c: c, ptr: (&data[sent]) -> (buffer<const i8>), capN: chunk -> i32};
+            if (rem <= 0) {
+                got := twf.await();
+                if (got <= 0) return Result<bool>.error("http: TLS write failed");
+                sent += got;
+            } else {
+                res := asyncio.Timeout<int>(rem, twf).await();
+                if (res.hasError()) return Result<bool>.error("http: timeout exceeded");
+                got := res.unwrap();
+                if (got <= 0) return Result<bool>.error("http: TLS write failed");
+                sent += got;
             }
-            if (err == sslErrorWantWrite) {
-                w := tlsWaitIO(c.stream, true, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
-                continue;
-            }
-            if (err == sslErrorWantRead) {
-                w := tlsWaitIO(c.stream, false, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
-                continue;
-            }
-            return Result<bool>.error("http: TLS write failed");
         }
+        if (remainingTimeoutNs(deadline) < 0) return Result<bool>.error("http: timeout exceeded");
         return Result<bool>.value(true);
     }
     for (sent < total) {
@@ -1413,10 +1441,35 @@ func (c *tlsConn) freeOnly() {
 async func tlsCloseAsync(c *tlsConn) {
     if (c == zero(*tlsConn)) return;
     if ((c.ssl -> int) != 0) {
-        clearSSLErrors();
-        _ = sslProcs.sslShutdown(c.ssl);
-        clearSSLErrors();
-        if (!c.directFd) {
+        if (c.directFd) {
+            // Retry blocked SSL_shutdown within the 50 ms budget so close_notify is
+            // sent under socket backpressure; do not wait for the peer's reply once sent.
+            deadline := deadlineFor(50 * time.Millisecond);
+            for (;;) {
+                clearSSLErrors();
+                rc := sslProcs.sslShutdown(c.ssl);
+                if (rc >= 0) {
+                    clearSSLErrors();
+                    break;
+                }
+                err := sslProcs.sslGetError(c.ssl, rc);
+                clearSSLErrors();
+                if (err == sslErrorWantWrite) {
+                    w := tlsWaitIO(c.stream, true, deadline).await();
+                    if (w.hasError()) break;
+                    continue;
+                }
+                if (err == sslErrorWantRead) {
+                    w := tlsWaitIO(c.stream, false, deadline).await();
+                    if (w.hasError()) break;
+                    continue;
+                }
+                break;
+            }
+        } else {
+            clearSSLErrors();
+            _ = sslProcs.sslShutdown(c.ssl);
+            clearSSLErrors();
             // Best-effort flush of TLS close_notify alert.
             _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();
         }

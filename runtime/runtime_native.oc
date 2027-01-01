@@ -361,6 +361,7 @@ func shardedWorkerLoop(shard int) {
     localBuf: buffer<*taskNode, 64>;
     localHead := 0;
     localTail := 0;
+    localRequeues := 0;
     cx := Context{waker: Waker{zero(*void), Optional<func(*void)>.value(wakeTask)}};
 
     for (;;) {
@@ -421,10 +422,12 @@ func shardedWorkerLoop(shard int) {
                     wakeAllShardedWorkers();
                 }
             } else if (requeue) {
-                if (localTail < 64) {
+                if (localTail < 64 && localRequeues < 16) {
                     localBuf[localTail] = node;
                     localTail++;
+                    localRequeues++;
                 } else {
+                    localRequeues = 0;
                     pushTask(node);
                 }
             }
@@ -437,6 +440,7 @@ func shardedWorkerLoop(shard int) {
             ws.mu.Unlock();
             localHead = 0;
             localTail = got;
+            localRequeues = 0;
             continue;
         }
         hasOwnTasks := ws.shardTasks > 0;
@@ -1019,6 +1023,7 @@ func workerLoop() {
     localBuf: buffer<*taskNode, 64>;
     localHead := 0;
     localTail := 0;
+    localRequeues := 0;
     cx := Context{waker: Waker{zero(*void), Optional<func(*void)>.value(wakeTask)}};
     for (;;) {
         hasNode := false;
@@ -1041,6 +1046,7 @@ func workerLoop() {
                 localBuf[0] = zero(*taskNode);
                 localHead = 1;
                 localTail = got;
+                localRequeues = 0;
                 if (localHead >= localTail) {
                     localHead = 0;
                     localTail = 0;
@@ -1182,10 +1188,12 @@ func workerLoop() {
                     wakeAllShardedWorkers();
                 }
             } else if (requeue) {
-                if (localTail < 64) {
+                if (localTail < 64 && localRequeues < 16) {
                     localBuf[localTail] = node;
                     localTail++;
+                    localRequeues++;
                 } else {
+                    localRequeues = 0;
                     pushTask(node);
                 }
             }
@@ -1420,8 +1428,15 @@ struct wakerCleanupBucket {
     items map[int]func();
 }
 
-wakerCleanupMu: FastMutex;
-wakerCleanups: map[int]*wakerCleanupBucket = map[int]*wakerCleanupBucket{};
+struct wakerCleanupStripe {
+    mu FastMutex;
+    inited bool;
+    cleanups map[int]*wakerCleanupBucket;
+    pad buffer<u8, 64>;
+}
+
+wakerCleanupStripeCount: const int = 64;
+wakerCleanupStripes: [64]wakerCleanupStripe;
 
 // RegisterWakerCleanup associates a cancellation cleanup callback with waker wk
 // under key so enclosing timeouts can reclaim OS resources (such as in-flight
@@ -1429,32 +1444,44 @@ wakerCleanups: map[int]*wakerCleanupBucket = map[int]*wakerCleanupBucket{};
 func RegisterWakerCleanup(wk Waker, key int, fn func()) {
     wkey := wk.data -> int;
     if (wkey == 0 || key == 0) return;
-    wakerCleanupMu.Lock();
-    bucket, ok := wakerCleanups[wkey];
+    s := wkey & (wakerCleanupStripeCount - 1);
+    st := &wakerCleanupStripes[s];
+    st.mu.Lock();
+    if (!st.inited) {
+        st.cleanups = map[int]*wakerCleanupBucket{};
+        st.inited = true;
+    }
+    bucket, ok := st.cleanups[wkey];
     if (!ok) {
         bucket = new(wakerCleanupBucket);
         bucket.items = map[int]func(){};
-        wakerCleanups[wkey] = bucket;
+        st.cleanups[wkey] = bucket;
     }
     bucket.items[key] = fn;
-    wakerCleanupMu.Unlock();
+    st.mu.Unlock();
 }
 
 // UnregisterWakerCleanup removes a previously registered waker cleanup callback.
 func UnregisterWakerCleanup(wk Waker, key int) {
     wkey := wk.data -> int;
     if (wkey == 0 || key == 0) return;
-    wakerCleanupMu.Lock();
-    bucket, ok := wakerCleanups[wkey];
+    s := wkey & (wakerCleanupStripeCount - 1);
+    st := &wakerCleanupStripes[s];
+    st.mu.Lock();
+    if (!st.inited) {
+        st.mu.Unlock();
+        return;
+    }
+    bucket, ok := st.cleanups[wkey];
     freeBucket := zero(*wakerCleanupBucket);
     if (ok) {
         delete(bucket.items, key);
         if (len(bucket.items) == 0) {
-            delete(wakerCleanups, wkey);
+            delete(st.cleanups, wkey);
             freeBucket = bucket;
         }
     }
-    wakerCleanupMu.Unlock();
+    st.mu.Unlock();
     if ((freeBucket -> int) != 0) free(freeBucket);
 }
 
@@ -1462,16 +1489,22 @@ func UnregisterWakerCleanup(wk Waker, key int) {
 func RunWakerCleanups(wk Waker) {
     wkey := wk.data -> int;
     if (wkey == 0) return;
-    wakerCleanupMu.Lock();
-    bucket, ok := wakerCleanups[wkey];
-    if (!ok) {
-        wakerCleanupMu.Unlock();
+    s := wkey & (wakerCleanupStripeCount - 1);
+    st := &wakerCleanupStripes[s];
+    st.mu.Lock();
+    if (!st.inited) {
+        st.mu.Unlock();
         return;
     }
-    delete(wakerCleanups, wkey);
+    bucket, ok := st.cleanups[wkey];
+    if (!ok) {
+        st.mu.Unlock();
+        return;
+    }
+    delete(st.cleanups, wkey);
     list := []func(){};
     for (_, fn := range bucket.items) list.append(fn);
-    wakerCleanupMu.Unlock();
+    st.mu.Unlock();
     free(bucket);
     for (i := 0; i < len(list); i++) list[i]();
 }

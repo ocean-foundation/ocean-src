@@ -293,19 +293,19 @@ struct Request {
 
 // PathValue returns the value for a named wildcard segment matched by Router.
 func (r *Request) PathValue(name string) Optional<string> {
-    if (r.p0k != "" && r.p0k == name) return .value(r.p0v);
-    for (i := 0; i < len(r.pathValues); i++) {
+    for (i := len(r.pathValues) - 1; i >= 0; i--) {
         if (r.pathValues[i].key == name) return .value(r.pathValues[i].value);
     }
+    if (r.p0k != "" && r.p0k == name) return .value(r.p0v);
     return .none;
 }
 
 // PathParam returns the value for a named path segment, or an error if missing.
 func (r *Request) PathParam(name string) Result<string> {
-    if (r.p0k != "" && r.p0k == name) return Result<string>.value(r.p0v);
-    for (i := 0; i < len(r.pathValues); i++) {
+    for (i := len(r.pathValues) - 1; i >= 0; i--) {
         if (r.pathValues[i].key == name) return Result<string>.value(r.pathValues[i].value);
     }
+    if (r.p0k != "" && r.p0k == name) return Result<string>.value(r.p0v);
     return Result<string>.error("http: missing path parameter " + name);
 }
 
