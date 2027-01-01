@@ -121,7 +121,6 @@ func (st *serverState) isClosed() bool {
 
 func (st *serverState) isClosedOrShuttingDownById(id int) bool {
     s := id & 63;
-    if (!st.stripes[s].closing && !st.stripes[s].shuttingDown) return false;
     st.stripes[s].mu.Lock();
     v := st.stripes[s].closing || st.stripes[s].shuttingDown;
     st.stripes[s].mu.Unlock();
@@ -130,7 +129,6 @@ func (st *serverState) isClosedOrShuttingDownById(id int) bool {
 
 func (st *serverState) isClosedById(id int) bool {
     s := id & 63;
-    if (!st.stripes[s].closing) return false;
     st.stripes[s].mu.Lock();
     v := st.stripes[s].closing;
     st.stripes[s].mu.Unlock();

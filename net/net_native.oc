@@ -874,9 +874,11 @@ func (s TcpStream) TryReadInto(dst buffer<i8>, maxBytes int) (int, bool, string)
     @target(windows) {
         n = ws2.recv(fd -> u64, dst, maxBytes -> i32, 0) -> int;
     }
+    err: i32 = 0;
+    if (n < 0) err = lastSockErr();
     unlockStripe(stripe);
     if (n >= 0) return n, false, "";
-    if (isWouldBlock(lastSockErr())) return 0, true, "";
+    if (isWouldBlock(err)) return 0, true, "";
     return 0, false, "net: read failed";
 }
 
@@ -893,8 +895,11 @@ func (s TcpStream) Shutdown() {
         }
         fd := h.fd;
         _ = extern.shutdown(fd -> i32, 2); // SHUT_RDWR
+        toWake := reactorWakeAllCollect(fd);
         unlockStripe(stripe);
-        reactorWakeAll(fd);
+        for (i := 0; i < len(toWake); i++) {
+            toWake[i].wake();
+        }
     }
     @target(windows) {
         s.Close();
@@ -1075,8 +1080,9 @@ func (s TcpStream) TryWriteBuf(ptr buffer<const i8>, length int) (int, bool, str
             unlockStripe(stripe);
             return written, false, "net: short write";
         }
+        err := lastSockErr();
         unlockStripe(stripe);
-        if (isWouldBlock(lastSockErr())) return written, true, "";
+        if (isWouldBlock(err)) return written, true, "";
         return written, false, "net: write failed";
     }
     unlockStripe(stripe);

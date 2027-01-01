@@ -101,6 +101,7 @@ struct opensslAPI {
     sslFree extern func(*void) void;
     sslSetBio extern func(*void, *void, *void) void;
     sslSetFd extern func(*void, i32) i32;
+    sslSetReadAhead extern func(*void, i32) void;
     sslAccept extern func(*void) i32;
     sslRead extern func(*void, buffer<i8>, i32) i32;
     sslPending extern func(*void) i32;
@@ -386,6 +387,8 @@ func loadOpenSSL() bool {
         sslProcs.sslSetBio = pSetBio -> (extern func(*void, *void, *void) void);
         pSetFd := lookupSym(handle, "SSL_set_fd");
         if ((pSetFd -> int) != 0) sslProcs.sslSetFd = pSetFd -> (extern func(*void, i32) i32);
+        pSetReadAhead := lookupSym(handle, "SSL_set_read_ahead");
+        if ((pSetReadAhead -> int) != 0) sslProcs.sslSetReadAhead = pSetReadAhead -> (extern func(*void, i32) void);
         sslProcs.sslAccept = pAccept -> (extern func(*void) i32);
         sslProcs.sslRead = pRead -> (extern func(*void, buffer<i8>, i32) i32);
         pPending := lookupSym(handle, "SSL_pending");
@@ -586,10 +589,9 @@ func newTLSServerContext(cfg TLSConfig, certFile string, keyFile string) Result<
         sslProcs.ctxFree(ctx);
         return Result<*tlsServerContext>.error("http: failed to set TLS maximum version");
     }
-    // Enable SSL_CTX_set_read_ahead (SSL_CTRL_SET_READ_AHEAD = 41) so OpenSSL
-    // reads the entire TLS record in a single read() syscall instead of two, and
-    // enable partial/moving write buffer mode (SSL_CTRL_MODE = 33, flags = 3).
-    _ = sslCtxCtrl(ctx, 41, 1, zero(*void));
+    // Enable partial/moving write buffer mode (SSL_CTRL_MODE = 33, flags = 3).
+    // Note: read_ahead is enabled per-connection only on directFd sockets so
+    // memory-BIO connections cannot buffer unprocessed records past BIO_ctrl_pending.
     _ = sslCtxCtrl(ctx, 33, 3, zero(*void));
     if (useMemCert) {
         if (!loadCertChainPEM(ctx, cfg.CertPEM)) {
@@ -861,6 +863,9 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
         ignoreSigPipeOnce();
         if (sslProcs.sslSetFd(ssl, rawFd -> i32) == 1) {
             conn.directFd = true;
+            if ((sslProcs.sslSetReadAhead -> int) != 0) {
+                sslProcs.sslSetReadAhead(ssl, 1);
+            }
         }
     }
     if (!conn.directFd) {

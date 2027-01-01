@@ -106,6 +106,7 @@ struct taskNode {
     id int;
     data *void;
     pollFn func(*void, *Context) bool;
+    sharded bool;
     scheduled bool;
     running bool;
     done bool;
@@ -239,6 +240,8 @@ struct workerShard {
     shardTasks int;
     parked bool;
     active bool;
+    hasDriver bool;
+    driver IoShardDriver;
     threadId int;
     pad buffer<u8, 64>;
 }
@@ -248,11 +251,11 @@ shardDriver: IoShardDriver;
 workerShards: [4]workerShard;
 
 func ensureShardInternal(shard int) {
-    if (!hasShardDriver || shard < 0 || shard >= 4) return;
+    if (shard < 0 || shard >= 4) return;
     ws := &workerShards[shard];
     spawnWorker := false;
     ws.mu.Lock();
-    if (!ws.active) {
+    if (ws.hasDriver && !ws.active) {
         ws.active = true;
         spawnWorker = true;
     }
@@ -271,6 +274,12 @@ func ensureAllShardsInternal() {
 
 func SetShardedIoDriver(driver IoShardDriver) bool {
     if (driver == null) return false;
+    for (s := 0; s < 4; s++) {
+        workerShards[s].mu.Lock();
+        workerShards[s].driver = driver;
+        workerShards[s].hasDriver = true;
+        workerShards[s].mu.Unlock();
+    }
     execMu.Lock();
     shardDriver = driver;
     hasShardDriver = true;
@@ -330,12 +339,11 @@ func popShardBatchLocked(ws *workerShard, dst *buffer<*taskNode, 64>) int {
 }
 
 func wakeAllShardedWorkers() {
-    if (!hasShardDriver) return;
-    drv := shardDriver;
     for (s := 0; s < 4; s++) {
         ws := &workerShards[s];
         ws.mu.Lock();
-        shouldUnpark := ws.active && ws.parked;
+        shouldUnpark := ws.hasDriver && ws.active && ws.parked;
+        drv := ws.driver;
         ws.mu.Unlock();
         if (shouldUnpark) drv.UnparkShard(s);
     }
@@ -343,9 +351,9 @@ func wakeAllShardedWorkers() {
 
 func shardedWorkerLoop(shard int) {
     ws := &workerShards[shard];
-    drv := shardDriver;
     myTid := threads.CurrentID();
     ws.mu.Lock();
+    drv := ws.driver;
     ws.threadId = myTid;
     ws.mu.Unlock();
 
@@ -499,6 +507,7 @@ func pushTaskShardedNew(node *taskNode) {
     ws.mu.Lock();
     ws.shardTasks++;
     pushShardLocked(ws, node);
+    drv := ws.driver;
     if (!ws.active) {
         ws.active = true;
         spawnWorker = true;
@@ -510,7 +519,7 @@ func pushTaskShardedNew(node *taskNode) {
         sCopy := shard;
         _ = threads.Spawn(func() { shardedWorkerLoop(sCopy); });
     } else if (shouldUnpark) {
-        shardDriver.UnparkShard(shard);
+        drv.UnparkShard(shard);
     }
 }
 
@@ -521,6 +530,7 @@ func pushTaskSharded(node *taskNode) {
     shouldUnpark := false;
     ws.mu.Lock();
     pushShardLocked(ws, node);
+    drv := ws.driver;
     if (!ws.active) {
         ws.active = true;
         spawnWorker = true;
@@ -532,7 +542,7 @@ func pushTaskSharded(node *taskNode) {
         sCopy := shard;
         _ = threads.Spawn(func() { shardedWorkerLoop(sCopy); });
     } else if (shouldUnpark) {
-        shardDriver.UnparkShard(shard);
+        drv.UnparkShard(shard);
     }
 }
 
@@ -691,7 +701,7 @@ func reapExitedWorkers() {
 }
 
 func pushTask(node *taskNode) {
-    if (hasShardDriver) {
+    if (node.sharded) {
         pushTaskSharded(node);
         return;
     }
@@ -812,44 +822,53 @@ func WakeBatch(list buffer<Waker>, count int) {
         }
     }
     if (batchN == 0) return;
-    if (hasShardDriver) {
-        // Fast path: check if all woken tasks belong to the same shard (common case in osReactorWaitShard).
-        firstShard := batch[0].id & 3;
-        allSame := true;
-        for (i := 1; i < batchN; i++) {
-            if ((batch[i].id & 3) != firstShard) {
-                allSame = false;
-                break;
+    anySharded := false;
+    allSharded := true;
+    for (i := 0; i < batchN; i++) {
+        if (batch[i].sharded) anySharded = true;
+        else allSharded = false;
+    }
+    if (anySharded) {
+        // Fast path: all woken tasks are sharded and belong to the same shard.
+        if (allSharded) {
+            firstShard := batch[0].id & 3;
+            allSame := true;
+            for (i := 1; i < batchN; i++) {
+                if ((batch[i].id & 3) != firstShard) {
+                    allSame = false;
+                    break;
+                }
             }
-        }
-        if (allSame) {
-            ws := &workerShards[firstShard];
-            spawnWorker := false;
-            shouldUnpark := false;
-            ws.mu.Lock();
-            for (i := 0; i < batchN; i++) {
-                pushShardLocked(ws, batch[i]);
+            if (allSame) {
+                ws := &workerShards[firstShard];
+                spawnWorker := false;
+                shouldUnpark := false;
+                ws.mu.Lock();
+                for (i := 0; i < batchN; i++) {
+                    pushShardLocked(ws, batch[i]);
+                }
+                drv := ws.driver;
+                if (!ws.active) {
+                    ws.active = true;
+                    spawnWorker = true;
+                } else if (ws.parked && threads.CurrentID() != ws.threadId) {
+                    shouldUnpark = true;
+                }
+                ws.mu.Unlock();
+                if (spawnWorker) {
+                    sCopy := firstShard;
+                    _ = threads.Spawn(func() { shardedWorkerLoop(sCopy); });
+                } else if (shouldUnpark) {
+                    drv.UnparkShard(firstShard);
+                }
+                return;
             }
-            if (!ws.active) {
-                ws.active = true;
-                spawnWorker = true;
-            } else if (ws.parked && threads.CurrentID() != ws.threadId) {
-                shouldUnpark = true;
-            }
-            ws.mu.Unlock();
-            if (spawnWorker) {
-                sCopy := firstShard;
-                _ = threads.Spawn(func() { shardedWorkerLoop(sCopy); });
-            } else if (shouldUnpark) {
-                shardDriver.UnparkShard(firstShard);
-            }
-            return;
         }
         for (shard := 0; shard < 4; shard++) {
             ws := &workerShards[shard];
             anyForShard := false;
             for (i := 0; i < batchN; i++) {
-                if ((batch[i].id & 3) == shard) {
+                if (batch[i].sharded && (batch[i].id & 3) == shard) {
                     anyForShard = true;
                     break;
                 }
@@ -859,10 +878,11 @@ func WakeBatch(list buffer<Waker>, count int) {
             shouldUnpark := false;
             ws.mu.Lock();
             for (i := 0; i < batchN; i++) {
-                if ((batch[i].id & 3) == shard) {
+                if (batch[i].sharded && (batch[i].id & 3) == shard) {
                     pushShardLocked(ws, batch[i]);
                 }
             }
+            drv := ws.driver;
             if (!ws.active) {
                 ws.active = true;
                 spawnWorker = true;
@@ -874,10 +894,18 @@ func WakeBatch(list buffer<Waker>, count int) {
                 sCopy := shard;
                 _ = threads.Spawn(func() { shardedWorkerLoop(sCopy); });
             } else if (shouldUnpark) {
-                shardDriver.UnparkShard(shard);
+                drv.UnparkShard(shard);
             }
         }
-        return;
+        if (allSharded) return;
+        nonShardedN := 0;
+        for (i := 0; i < batchN; i++) {
+            if (!batch[i].sharded) {
+                batch[nonShardedN] = batch[i];
+                nonShardedN++;
+            }
+        }
+        batchN = nonShardedN;
     }
     spawnCount := 0;
     shouldUnpark := false;
@@ -1151,6 +1179,7 @@ func workerLoop() {
                 execMu.Unlock();
                 if (finishedAll) {
                     wakeAllIdleWorkers();
+                    wakeAllShardedWorkers();
                 }
             } else if (requeue) {
                 if (localTail < 64) {
@@ -1222,15 +1251,16 @@ func Spawn<T>(f Future<T>) JoinHandle<T> {
     liveJoins[jid] = true;
     taskMu.Unlock();
     node.id = id;
-    s := id & (taskStripeCount - 1);
-    taskStripes[s].mu.Lock();
-    insertTaskLocked(s, id, node);
-    taskStripes[s].mu.Unlock();
     execMu.Lock();
     wasIdle := activeTasks == 0;
     activeTasks++;
     sharded := hasShardDriver;
     execMu.Unlock();
+    node.sharded = sharded;
+    s := id & (taskStripeCount - 1);
+    taskStripes[s].mu.Lock();
+    insertTaskLocked(s, id, node);
+    taskStripes[s].mu.Unlock();
     if (sharded) {
         if (wasIdle) ensureAllShardsInternal();
         pushTaskShardedNew(node);
@@ -1256,15 +1286,16 @@ func SpawnDetached<T>(f Future<T>) {
     nextTaskId++;
     taskMu.Unlock();
     node.id = id;
-    s := id & (taskStripeCount - 1);
-    taskStripes[s].mu.Lock();
-    insertTaskLocked(s, id, node);
-    taskStripes[s].mu.Unlock();
     execMu.Lock();
     wasIdle := activeTasks == 0;
     activeTasks++;
     sharded := hasShardDriver;
     execMu.Unlock();
+    node.sharded = sharded;
+    s := id & (taskStripeCount - 1);
+    taskStripes[s].mu.Lock();
+    insertTaskLocked(s, id, node);
+    taskStripes[s].mu.Unlock();
     if (sharded) {
         if (wasIdle) ensureAllShardsInternal();
         pushTaskShardedNew(node);

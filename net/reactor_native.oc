@@ -106,6 +106,7 @@ struct fdStripe {
     mu runtime.FastMutex;
     overflow map[int]*fdEntry;
     count int;
+    reactorReady bool;
     pad buffer<u8, 64>;
 }
 
@@ -572,17 +573,18 @@ func delEntryLocked(fd int) {
     }
 
     func osReactorSyncFd(fd int, oldInterest i32, newInterest i32) bool {
-        _ = fd; _ = oldInterest;
-        if (newInterest != 0) {
-            reactorMu.Lock();
-            if (winParked) {
-                winParked = false;
-                winUnparked = true;
-                winParkWg.Done();
-            }
-            reactorMu.Unlock();
-        }
+        _ = fd; _ = oldInterest; _ = newInterest;
         return true;
+    }
+
+    func osReactorWakeWinParked() {
+        reactorMu.Lock();
+        if (winParked) {
+            winParked = false;
+            winUnparked = true;
+            winParkWg.Done();
+        }
+        reactorMu.Unlock();
     }
 
     func osReactorUnpark() {
@@ -757,7 +759,6 @@ func fallbackReactorLoop() {
 }
 
 func ensureReactor() {
-    if (reactorInited) return;
     reactorMu.Lock();
     if (reactorInited) {
         reactorMu.Unlock();
@@ -878,9 +879,14 @@ func reactorRemoveWaker(fd int, w Waker, isWrite bool) {
 }
 
 func reactorRegisterRead(fd int, w Waker) bool {
-    ensureReactor();
     spawnFallback := false;
     s := lockFdStripe(fd);
+    if (!fdStripes[s].reactorReady) {
+        unlockFdStripe(s);
+        ensureReactor();
+        s = lockFdStripe(fd);
+        fdStripes[s].reactorReady = true;
+    }
     ent, ok := getEntryLocked(fd);
     if (!ok) {
         ent = new(fdEntry);
@@ -935,6 +941,9 @@ func reactorRegisterRead(fd int, w Waker) bool {
         runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, false), func() { reactorRemoveWaker(fdCopy, wCopy, false); });
     }
     unlockFdStripe(s);
+    @target(windows) {
+        osReactorWakeWinParked();
+    }
     if (!reactorDrivenByRuntime) {
         reactorMu.Lock();
         spawnFallback = ensureFallbackThreadLocked();
@@ -947,9 +956,14 @@ func reactorRegisterRead(fd int, w Waker) bool {
 }
 
 func reactorRegisterWrite(fd int, w Waker) bool {
-    ensureReactor();
     spawnFallback := false;
     s := lockFdStripe(fd);
+    if (!fdStripes[s].reactorReady) {
+        unlockFdStripe(s);
+        ensureReactor();
+        s = lockFdStripe(fd);
+        fdStripes[s].reactorReady = true;
+    }
     ent, ok := getEntryLocked(fd);
     if (!ok) {
         ent = new(fdEntry);
@@ -1004,6 +1018,9 @@ func reactorRegisterWrite(fd int, w Waker) bool {
         runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, true), func() { reactorRemoveWaker(fdCopy, wCopy, true); });
     }
     unlockFdStripe(s);
+    @target(windows) {
+        osReactorWakeWinParked();
+    }
     if (!reactorDrivenByRuntime) {
         reactorMu.Lock();
         spawnFallback = ensureFallbackThreadLocked();
@@ -1018,10 +1035,11 @@ func reactorRegisterWrite(fd int, w Waker) bool {
 func reactorDeregisterCollect(fd int) []Waker {
     toWake := []Waker{};
     shouldUnpark := false;
-    if (!reactorInited) {
+    s := lockFdStripe(fd);
+    if (!fdStripes[s].reactorReady) {
+        unlockFdStripe(s);
         return toWake;
     }
-    s := lockFdStripe(fd);
     ent, ok := getEntryLocked(fd);
     if (ok) {
         if (ent.interest != 0) {
@@ -1080,10 +1098,13 @@ func reactorDeregister(fd int) {
     }
 }
 
-func reactorWakeAll(fd int) {
-    if (!reactorInited) return;
+func reactorWakeAllCollect(fd int) []Waker {
     toWake := []Waker{};
     s := lockFdStripe(fd);
+    if (!fdStripes[s].reactorReady) {
+        unlockFdStripe(s);
+        return toWake;
+    }
     ent, ok := getEntryLocked(fd);
     if (ok) {
         ent.readReady = true;
@@ -1116,7 +1137,5 @@ func reactorWakeAll(fd int) {
         if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
     }
     unlockFdStripe(s);
-    for (i := 0; i < len(toWake); i++) {
-        toWake[i].wake();
-    }
+    return toWake;
 }
