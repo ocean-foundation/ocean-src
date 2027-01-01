@@ -2,6 +2,7 @@
 package http;
 
 import "asyncio";
+import "mem";
 import "net";
 import "runtime";
 import "sync";
@@ -10,14 +11,14 @@ import "time";
 
 // ---- Locks ----
 
-struct muxLock { m sync.Mutex; }
+struct muxLock { m runtime.FastMutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
 
 // ---- Striped RW Lock for Low-Contention Router Lookups ----
 
 struct paddedMutex {
-    m sync.Mutex;
+    m runtime.FastMutex;
     pad buffer<u8, 64>;
 }
 
@@ -50,8 +51,23 @@ func (l *stripedRWLock) wunlock() {
 
 // ---- Server State & Waker-Based Drain Future ----
 
+struct connSlot {
+    stream net.TcpStream;
+    idle bool;
+    deadline int;
+}
+
+struct connStripe {
+    mu runtime.FastMutex;
+    closing bool;
+    shuttingDown bool;
+    nowNs int;
+    slots map[int]*connSlot;
+    pad buffer<u8, 64>;
+}
+
 struct serverState {
-    mu sync.Mutex;
+    mu runtime.FastMutex;
     hasListener bool;
     listener net.TcpListener;
     boundAddr string;
@@ -61,18 +77,20 @@ struct serverState {
     activeConns int;
     nextConnId int;
     activeStreams map[int]net.TcpStream;
-    idleStreams map[int]net.TcpStream;
     activeCancels map[int]*Cancellation;
     drainWakers []Waker;
     tlsCtx *tlsServerContext;
+    stripes [64]connStripe;
 }
 
 func newServerState() *serverState {
     st := new(serverState);
     st.activeStreams = make(map[int]net.TcpStream);
-    st.idleStreams = make(map[int]net.TcpStream);
     st.activeCancels = make(map[int]*Cancellation);
     st.drainWakers = []Waker{};
+    for (i := 0; i < 64; i++) {
+        st.stripes[i].slots = make(map[int]*connSlot);
+    }
     return st;
 }
 
@@ -88,14 +106,112 @@ func ensureServerState(s *Server) *serverState {
     return st;
 }
 
+func (st *serverState) stripeForThread() int {
+    id := threads.CurrentID();
+    return (id >= 0 ? id : -id) & 63;
+}
+
 func (st *serverState) isClosed() bool {
-    st.mu.Lock(); defer st.mu.Unlock();
-    return st.closing;
+    s := st.stripeForThread();
+    st.stripes[s].mu.Lock();
+    v := st.stripes[s].closing;
+    st.stripes[s].mu.Unlock();
+    return v;
+}
+
+func (st *serverState) isClosedOrShuttingDownById(id int) bool {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    v := st.stripes[s].closing || st.stripes[s].shuttingDown;
+    st.stripes[s].mu.Unlock();
+    return v;
+}
+
+func (st *serverState) isClosedById(id int) bool {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    v := st.stripes[s].closing;
+    st.stripes[s].mu.Unlock();
+    return v;
 }
 
 func (st *serverState) isShuttingDown() bool {
-    st.mu.Lock(); defer st.mu.Unlock();
-    return st.shuttingDown;
+    s := st.stripeForThread();
+    st.stripes[s].mu.Lock();
+    v := st.stripes[s].shuttingDown;
+    st.stripes[s].mu.Unlock();
+    return v;
+}
+
+func (st *serverState) setFlagsAllStripes(closing bool, shuttingDown bool) {
+    for (i := 0; i < 64; i++) {
+        st.stripes[i].mu.Lock();
+        if (closing) st.stripes[i].closing = true;
+        if (shuttingDown) st.stripes[i].shuttingDown = true;
+        st.stripes[i].mu.Unlock();
+    }
+}
+
+func (st *serverState) drainIdleStreamsAllStripes() []net.TcpStream {
+    idleToClose := []net.TcpStream{};
+    for (i := 0; i < 64; i++) {
+        st.stripes[i].mu.Lock();
+        st.stripes[i].shuttingDown = true;
+        for (_, slot := range st.stripes[i].slots) {
+            if (slot.idle) {
+                slot.idle = false;
+                idleToClose.append(slot.stream);
+            }
+        }
+        st.stripes[i].mu.Unlock();
+    }
+    return idleToClose;
+}
+
+func (st *serverState) reapExpiredIdle(now int) []net.TcpStream {
+    expired := []net.TcpStream{};
+    for (i := 0; i < 64; i++) {
+        st.stripes[i].mu.Lock();
+        st.stripes[i].nowNs = now;
+        if (len(st.stripes[i].slots) > 0) {
+            for (_, slot := range st.stripes[i].slots) {
+                if (slot.idle && slot.deadline > 0 && now >= slot.deadline) {
+                    slot.idle = false;
+                    expired.append(slot.stream);
+                }
+            }
+        }
+        st.stripes[i].mu.Unlock();
+    }
+    return expired;
+}
+
+func (st *serverState) markIdleSlotTimeout(id int, slot *connSlot, idleTimeout int) bool {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    if (st.stripes[s].closing || st.stripes[s].shuttingDown) {
+        st.stripes[s].mu.Unlock();
+        return false;
+    }
+    slot.idle = true;
+    if (idleTimeout > 0) {
+        slot.deadline = time.Monotonic() + idleTimeout;
+    } else {
+        slot.deadline = 0;
+    }
+    st.stripes[s].mu.Unlock();
+    return true;
+}
+
+async func idleReaperLoop(st *serverState, interval int) bool {
+    for (;;) {
+        asyncio.Sleep(interval).await();
+        if (st.isClosed() || st.isShuttingDown()) return true;
+        expired := st.reapExpiredIdle(time.Monotonic());
+        for (i := 0; i < len(expired); i++) {
+            expired[i].Shutdown();
+        }
+    }
 }
 
 func (st *serverState) registerConn(stream net.TcpStream, cancel *Cancellation, maxConns int) (int, bool) {
@@ -113,29 +229,43 @@ func (st *serverState) registerConn(stream net.TcpStream, cancel *Cancellation, 
     return id, true;
 }
 
-func (st *serverState) markIdle(id int, stream net.TcpStream) bool {
-    st.mu.Lock();
-    if (st.closing || st.shuttingDown) {
-        st.mu.Unlock();
+func (st *serverState) attachSlot(id int, slot *connSlot) {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    st.stripes[s].slots[id] = slot;
+    st.stripes[s].mu.Unlock();
+}
+
+func (st *serverState) markIdleSlot(id int, slot *connSlot, deadline int) bool {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    if (st.stripes[s].closing || st.stripes[s].shuttingDown) {
+        st.stripes[s].mu.Unlock();
         return false;
     }
-    st.idleStreams[id] = stream;
-    st.mu.Unlock();
+    slot.idle = true;
+    slot.deadline = deadline;
+    st.stripes[s].mu.Unlock();
     return true;
 }
 
-func (st *serverState) clearIdle(id int) bool {
-    st.mu.Lock();
-    _, ok := st.idleStreams[id];
-    if (ok) delete(st.idleStreams, id);
-    st.mu.Unlock();
-    return ok;
+func (st *serverState) clearIdleSlot(id int, slot *connSlot) bool {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    wasIdle := slot.idle;
+    slot.idle = false;
+    slot.deadline = 0;
+    st.stripes[s].mu.Unlock();
+    return wasIdle;
 }
 
 func (st *serverState) unregisterConn(id int) {
+    s := id & 63;
+    st.stripes[s].mu.Lock();
+    delete(st.stripes[s].slots, id);
+    st.stripes[s].mu.Unlock();
     toWake := []Waker{};
     st.mu.Lock();
-    delete(st.idleStreams, id);
     delete(st.activeStreams, id);
     delete(st.activeCancels, id);
     if (st.activeConns > 0) st.activeConns--;
@@ -186,40 +316,56 @@ func startHandlerSafely(dst *Future<Response>, h Handler, req *Request, panicked
     *panickedOut = false;
 }
 
-func pollResponseSafely(f *Future<Response>, cx *Context, panickedOut *bool) Poll<Response> {
+func startAndPollSafely(fut *Future<Response>, h *Handler, req *Request, out *Poll<Response>, cx *Context, panickedOut *bool) {
     *panickedOut = true;
     defer func() {
         if (*panickedOut) _ = recover();
     }();
-    res := (*f).poll(cx);
+    *fut = (*h).Serve(req);
+    *out = (*fut).poll(cx);
     *panickedOut = false;
-    return res;
+}
+
+func pollResponseSafely(f *Future<Response>, out *Poll<Response>, cx *Context, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *out = (*f).poll(cx);
+    *panickedOut = false;
 }
 
 struct safeHandlerFuture {
-    handler Handler;
+    cfg *connConfig;
     req *Request;
+    dst *Response;
     started bool;
     fut Future<Response>;
-    logFn Optional<func(string)>;
 }
 
-func (f *safeHandlerFuture) poll(cx *Context) Poll<Response> {
+func (f *safeHandlerFuture) poll(cx *Context) Poll<bool> {
     panicked := false;
+    out := Poll<Response>.pending;
     if (!f.started) {
         f.started = true;
-        startHandlerSafely(&f.fut, f.handler, f.req, &panicked);
-        if (panicked) {
-            if (f.logFn.hasValue()) f.logFn.unwrap()("http: handler panicked");
-            return Poll<Response>.ready(ErrorResponse(StatusInternalServerError, "500 internal server error"));
+        startAndPollSafely(&f.fut, &f.cfg.handler, f.req, &out, cx, &panicked);
+    } else {
+        pollResponseSafely(&f.fut, &out, cx, &panicked);
+    }
+    if (panicked) {
+        if (f.cfg.errorLog.hasValue()) f.cfg.errorLog.unwrap()("http: handler panicked");
+        *f.dst = ErrorResponse(StatusInternalServerError, "500 internal server error");
+        return Poll<bool>.ready(true);
+    }
+    match (out) {
+        Poll<Response>.ready(v) => {
+            *f.dst = v;
+            return Poll<bool>.ready(true);
+        }
+        Poll<Response>.pending => {
+            return Poll<bool>.pending;
         }
     }
-    res := pollResponseSafely(&f.fut, cx, &panicked);
-    if (panicked) {
-        if (f.logFn.hasValue()) f.logFn.unwrap()("http: handler panicked");
-        return Poll<Response>.ready(ErrorResponse(StatusInternalServerError, "500 internal server error"));
-    }
-    return res;
 }
 
 func startStreamSafely(dst *Future<void>, producer func(*BodyWriter) Future<void>, w *BodyWriter, panickedOut *bool) {
@@ -272,51 +418,154 @@ func (f *safeStreamFuture) poll(cx *Context) Poll<void> {
 // ---- Connection Buffer & Transport Helpers ----
 
 struct connBuf {
-    data []i8;
+    raw buffer<i8, 16384>;
     head int;
+    tail int;
+    useDyn bool;
+    data []i8;
 }
 
 func (b *connBuf) avail() int {
-    return len(b.data) - b.head;
+    if (b.useDyn) return len(b.data) - b.head;
+    return b.tail - b.head;
+}
+
+func (b *connBuf) spillToDyn() {
+    if (b.useDyn) return;
+    n := b.tail - b.head;
+    if (n > 0) {
+        b.data = b.raw[b.head:b.tail];
+    } else {
+        b.data = []i8{};
+    }
+    b.head = 0;
+    b.tail = 0;
+    b.useDyn = true;
+}
+
+func (b *connBuf) canReadIntoRaw() bool {
+    if (b.useDyn) return false;
+    if (b.head == b.tail) {
+        b.head = 0;
+        b.tail = 0;
+    } else if (b.tail >= 16384 && b.head > 0) {
+        rem := b.tail - b.head;
+        mem.Copy((&b.raw[b.head]) -> (*const void), (&b.raw[0]) -> (*void), rem);
+        b.head = 0;
+        b.tail = rem;
+    }
+    return b.tail < 16384;
+}
+
+func (b *connBuf) rawWritePtr() buffer<i8> {
+    return (&b.raw[b.tail]) -> (buffer<i8>);
+}
+
+func (b *connBuf) rawWriteSpace() int {
+    return 16384 - b.tail;
+}
+
+func (b *connBuf) advanceTail(n int) {
+    b.tail += n;
+}
+
+func (b *connBuf) byteAt(rel int) i8 {
+    if (b.useDyn) return b.data[b.head + rel];
+    return b.raw[b.head + rel];
 }
 
 func (b *connBuf) appendBytes(src []i8) {
-    for (i := 0; i < len(src); i++) {
-        b.data.append(src[i]);
+    n := len(src);
+    if (n == 0) return;
+    if (!b.useDyn) {
+        if (b.head == b.tail) {
+            b.head = 0;
+            b.tail = 0;
+        }
+        if (b.tail + n <= 16384) {
+            mem.Copy(src.data -> (*const void), (&b.raw[b.tail]) -> (*void), n);
+            b.tail += n;
+            return;
+        }
+        if (b.head > 0 && (b.tail - b.head) + n <= 16384) {
+            rem := b.tail - b.head;
+            mem.Copy((&b.raw[b.head]) -> (*const void), (&b.raw[0]) -> (*void), rem);
+            b.head = 0;
+            b.tail = rem;
+            mem.Copy(src.data -> (*const void), (&b.raw[b.tail]) -> (*void), n);
+            b.tail += n;
+            return;
+        }
+        b.spillToDyn();
     }
+    if (b.head == len(b.data)) {
+        b.data = src;
+        b.head = 0;
+        return;
+    }
+    b.data += src;
 }
 
 func (b *connBuf) consume(n int) {
     b.head += n;
+    if (!b.useDyn) {
+        if (b.head >= b.tail) {
+            b.head = 0;
+            b.tail = 0;
+        }
+        return;
+    }
     if (b.head >= len(b.data)) {
         b.data = []i8{};
         b.head = 0;
+        b.tail = 0;
+        b.useDyn = false;
         return;
     }
     if (b.head >= 4096 && b.head * 2 >= len(b.data)) {
-        rem := []i8{};
-        for (i := b.head; i < len(b.data); i++) rem.append(b.data[i]);
-        b.data = rem;
+        b.data = b.data[b.head:];
         b.head = 0;
     }
 }
 
 func (b *connBuf) sliceString(relStart int, relEnd int) string {
-    s := b.head + relStart;
-    e := b.head + relEnd;
-    if (s >= e) return "";
-    return b.data[s:e] -> string;
+    if (relStart >= relEnd) return "";
+    if (!b.useDyn) {
+        return b.raw[b.head + relStart:b.head + relEnd] -> string;
+    }
+    return b.data[b.head + relStart:b.head + relEnd] -> string;
 }
 
-// findHeaderEnd searches b.data[b.head:] for "\r\n\r\n" and returns its
-// offset relative to b.head, or -1 if not yet present.
+// findHeaderEnd searches buffered bytes for "\r\n\r\n" and returns its
+// offset relative to head, or -1 if not yet present.
 func (b *connBuf) findHeaderEnd() int {
+    if (!b.useDyn) {
+        limit := b.tail - 3;
+        rawPtr := (&b.raw[0]) -> uint;
+        pos := b.head;
+        for (pos < limit) {
+            off := mem.IndexByte((rawPtr + (pos -> uint)) -> (*const void), 13, limit - pos);
+            if (off < 0) return -1;
+            i := pos + off;
+            if (b.raw[i + 1] == '\n' && b.raw[i + 2] == '\r' && b.raw[i + 3] == '\n') {
+                return i - b.head;
+            }
+            pos = i + 1;
+        }
+        return -1;
+    }
     n := len(b.data);
     limit := n - 3;
-    for (i := b.head; i < limit; i++) {
-        if (b.data[i] == '\r' && b.data[i + 1] == '\n' && b.data[i + 2] == '\r' && b.data[i + 3] == '\n') {
+    dataPtr := b.data.data -> uint;
+    pos := b.head;
+    for (pos < limit) {
+        off := mem.IndexByte((dataPtr + (pos -> uint)) -> (*const void), 13, limit - pos);
+        if (off < 0) return -1;
+        i := pos + off;
+        if (b.data[i + 1] == '\n' && b.data[i + 2] == '\r' && b.data[i + 3] == '\n') {
             return i - b.head;
         }
+        pos = i + 1;
     }
     return -1;
 }
@@ -344,6 +593,17 @@ async func connWriteAll(c *asyncConn, data []i8, timeoutNs int, state *serverSta
     }
     if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
     w := tcpWriteWithTimeout(c.tcp, data, timeoutNs).await();
+    if (w.hasError()) return Result<bool>.error(w.error());
+    return Result<bool>.value(true);
+}
+
+async func connWriteString(c *asyncConn, text string, timeoutNs int, state *serverState) Result<bool> {
+    if (len(text) == 0) return Result<bool>.value(true);
+    if (c.tls != zero(*tlsConn)) {
+        return tlsWriteAllAsync(c.tls, text -> []i8, timeoutNs, state).await();
+    }
+    if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
+    w := tcpWriteStringWithTimeout(c.tcp, text, timeoutNs).await();
     if (w.hasError()) return Result<bool>.error(w.error());
     return Result<bool>.value(true);
 }
@@ -376,81 +636,65 @@ async func sendQuickError(c *asyncConn, code int, msg string, writeTimeout int, 
     _ = connWriteAll(c, makeErrorBytes(code, msg), writeTimeout, state).await();
 }
 
-func prepareResponseWire(res Response, method string, keepAlive bool, streamMode int) ([]i8, bool) {
+func prepareResponseWirePtr(res *Response, method string, keepAlive bool, streamMode int, inlineBodyLimit int) ([]i8, bool, bool) {
     ka := keepAlive && !headerHasTokenPtr(&res.Header, "Connection", "close");
-    wire := serializeResponseHead(&res, method, ka, streamMode);
-    return wire, ka;
+    wire, bodyIncluded := serializeResponseWire(res, method, ka, streamMode, inlineBodyLimit);
+    return wire, ka, bodyIncluded;
 }
 
-async func serveOneRequest(c *asyncConn, connCancel *Cancellation, cfg *connConfig, state *serverState, req *Request) bool {
-    keepAlive := req.Proto == "HTTP/1.1";
-    if (headerHasTokenPtr(&req.Header, "Connection", "close")) keepAlive = false;
-    else if (req.Proto == "HTTP/1.0" && headerHasTokenPtr(&req.Header, "Connection", "keep-alive")) keepAlive = true;
-    if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
-
-    req.Cancel = connCancel;
-    if (c.tls != zero(*tlsConn)) {
-        req.TLS = Optional<ConnectionState>.value(c.tls.state);
+async func serveStreamingResponse(c *asyncConn, cfg *connConfig, state *serverState, req *Request, resPtr *Response, keepAlive bool) bool {
+    noBody := statusDisallowsBody(resPtr.StatusCode > 0 ? resPtr.StatusCode : StatusOK) || req.Method == MethodHead;
+    useChunked := !noBody && req.Proto == "HTTP/1.1";
+    rawStream := !noBody && !useChunked;
+    if (rawStream) keepAlive = false;
+    streamMode := noBody ? 3 : (useChunked ? 1 : 2);
+    producer := resPtr.stream.unwrap();
+    headBytes, finalKeep, _ := prepareResponseWirePtr(resPtr, req.Method, keepAlive, streamMode, -1);
+    keepAlive = finalKeep;
+    wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
+    if (wHead.hasError()) {
+        freeRequestChildren(req);
+        return false;
     }
-
-    shf := safeHandlerFuture{handler: cfg.handler, req: req, logFn: cfg.errorLog};
-    res := shf.await();
-
-    if (state.isShuttingDown() || state.isClosed()) keepAlive = false;
-
-    // Streaming / SSE response path.
-    if (res.stream.hasValue()) {
-        noBody := statusDisallowsBody(res.StatusCode > 0 ? res.StatusCode : StatusOK) || req.Method == MethodHead;
-        useChunked := !noBody && req.Proto == "HTTP/1.1";
-        rawStream := !noBody && !useChunked;
-        if (rawStream) keepAlive = false;
-        streamMode := noBody ? 3 : (useChunked ? 1 : 2);
-        producer := res.stream.unwrap();
-        headBytes, finalKeep := prepareResponseWire(res, req.Method, keepAlive, streamMode);
-        keepAlive = finalKeep;
-        wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
-        if (wHead.hasError()) {
-            freeRequestTree(req);
-            return false;
-        }
-        if (noBody) {
-            freeRequestTree(req);
-            return keepAlive;
-        }
-
-        connPtr := c;
-        wt := cfg.writeTimeout;
-        stPtr := state;
-        writer := new(BodyWriter);
-        writer.raw = rawStream;
-        writer.sendFn = func(chunk []i8) Future<Result<bool>> {
-            return connWriteAll(connPtr, chunk, wt, stPtr);
-        };
-        ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
-        ssf.await();
-        wasClosed := writer.closed || writer.writing;
-        writer.closed = true;
-        free(writer);
-        freeRequestTree(req);
-        if (wasClosed) return false;
-        if (useChunked) {
-            term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-            if (term.hasError()) return false;
-        }
+    if (noBody) {
+        freeRequestChildren(req);
         return keepAlive;
     }
 
-    // Fast buffered response path: single write of status + headers + body.
-    wire, finalKeep := prepareResponseWire(res, req.Method, keepAlive, 0);
-    freeRequestTree(req);
-    wRes := connWriteAll(c, wire, cfg.writeTimeout, state).await();
-    if (wRes.hasError()) return false;
-    return finalKeep;
+    connPtr := c;
+    wt := cfg.writeTimeout;
+    stPtr := state;
+    writer := new(BodyWriter);
+    writer.raw = rawStream;
+    writer.sendFn = func(chunk []i8) Future<Result<bool>> {
+        return connWriteAll(connPtr, chunk, wt, stPtr);
+    };
+    ssf := safeStreamFuture{producer: producer, writer: writer, logFn: cfg.errorLog};
+    ssf.await();
+    wasClosed := writer.closed || writer.writing;
+    writer.closed = true;
+    free(writer);
+    freeRequestChildren(req);
+    if (wasClosed) return false;
+    if (useChunked) {
+        term := connWriteAll(c, "0\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+        if (term.hasError()) return false;
+    }
+    return keepAlive;
 }
 
-// findCRLF searches b.data[b.head:] for "\r\n" and returns its offset
-// relative to b.head, or -1 if not yet present.
+// findCRLF searches buffered bytes for "\r\n" and returns its offset
+// relative to head, or -1 if not yet present.
 func (b *connBuf) findCRLF() int {
+    if (!b.useDyn) {
+        limit := b.tail - 1;
+        for (i := b.head; i < limit; i++) {
+            if (b.raw[i] == '\r' && b.raw[i + 1] == '\n') {
+                return i - b.head;
+            }
+        }
+        return -1;
+    }
     n := len(b.data);
     limit := n - 1;
     for (i := b.head; i < limit; i++) {
@@ -550,187 +794,36 @@ async func readChunkedBodyAsync(c *asyncConn, buf *connBuf, readDeadline int, ma
             if (len(chunk) == 0) return Result<string>.error("http: unexpected EOF");
             buf.appendBytes(chunk);
         }
-        if (buf.data[buf.head + size] != '\r' || buf.data[buf.head + size + 1] != '\n') {
+        if (buf.byteAt(size) != '\r' || buf.byteAt(size + 1) != '\n') {
             return Result<string>.error("http: missing chunk terminator");
         }
         for (i := 0; i < size; i++) {
-            decoded.append(buf.data[buf.head + i]);
+            decoded.append(buf.byteAt(i));
         }
         buf.consume(need);
     }
-}
-
-async func handleOneRequest(connId int, c *asyncConn, remoteAddr string, connCancel *Cancellation, cfg *connConfig, state *serverState, buf *connBuf, firstReq bool) bool {
-    // 1. Read request headers. Mark connection idle while waiting for the first
-    // byte of a request so Shutdown() can close idle connections immediately.
-    readDeadline := 0;
-    if (buf.avail() == 0) {
-        waitTimeout := cfg.readTimeout;
-        if (!firstReq && cfg.idleTimeout > 0) waitTimeout = cfg.idleTimeout;
-        if (!state.markIdle(connId, c.tcp)) return false;
-        chunkRes := connRead(c, 16384, waitTimeout, state, true).await();
-        if (!state.clearIdle(connId)) return false;
-        if (chunkRes.hasError()) return false;
-        chunk := chunkRes.unwrap();
-        if (len(chunk) == 0) return false;
-        buf.appendBytes(chunk);
-        if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
-    } else {
-        if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
-    }
-
-    headEnd := buf.findHeaderEnd();
-    for (headEnd < 0) {
-        if (cfg.maxHeaderBytes > 0 && buf.avail() - 4 > cfg.maxHeaderBytes) {
-            sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
-            return false;
-        }
-        rem := remainingTimeoutNs(readDeadline);
-        if (rem < 0) {
-            sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-            return false;
-        }
-        chunkRes := connRead(c, 16384, rem, state, false).await();
-        if (chunkRes.hasError()) {
-            if (chunkRes.error() == "http: timeout exceeded") {
-                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-            }
-            return false;
-        }
-        chunk := chunkRes.unwrap();
-        if (len(chunk) == 0) return false;
-        buf.appendBytes(chunk);
-        headEnd = buf.findHeaderEnd();
-    }
-
-    if (cfg.maxHeaderBytes > 0 && headEnd > cfg.maxHeaderBytes) {
-        sendQuickError(c, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
-        return false;
-    }
-
-    headerStr := buf.sliceString(0, headEnd);
-    reqRes := parseRequestHeaders(headerStr);
-    if (reqRes.hasError()) {
-        sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-        return false;
-    }
-    req := new(Request);
-    *req = reqRes.unwrap();
-    req.RemoteAddr = remoteAddr;
-
-    bodyStart := headEnd + 4;
-    teValues := headerValues(&req.Header, "Transfer-Encoding");
-    clValues := headerValues(&req.Header, "Content-Length");
-    if (len(teValues) > 0 && len(clValues) > 0) {
-        free(req);
-        sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-        return false;
-    }
-
-    if (len(teValues) > 0) {
-        if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
-            free(req);
-            sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-            return false;
-        }
-        buf.consume(bodyStart);
-        if (headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() == 0) {
-            wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-            if (wCont.hasError()) {
-                free(req);
-                return false;
-            }
-        }
-        cBodyRes := readChunkedBodyAsync(c, buf, readDeadline, cfg.maxBodyBytes, state).await();
-        if (cBodyRes.hasError()) {
-            free(req);
-            errMsg := cBodyRes.error();
-            if (errMsg == "http: request body too large") {
-                sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
-            } else if (errMsg == "http: timeout exceeded") {
-                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-            } else if (errMsg != "http: unexpected EOF" && errMsg != ErrServerClosed) {
-                sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-            }
-            return false;
-        }
-        req.Body = cBodyRes.unwrap();
-        return serveOneRequest(c, connCancel, cfg, state, req).await();
-    }
-
-    if (len(clValues) > 0) {
-        clRes := parseContentLength(clValues);
-        if (clRes.hasError()) {
-            free(req);
-            sendQuickError(c, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
-            return false;
-        }
-        length := clRes.unwrap();
-        if (cfg.maxBodyBytes > 0 && length > cfg.maxBodyBytes) {
-            free(req);
-            sendQuickError(c, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
-            return false;
-        }
-        buf.consume(bodyStart);
-        if (req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() < length) {
-            wCont := connWriteAll(c, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
-            if (wCont.hasError()) {
-                free(req);
-                return false;
-            }
-        }
-        for (buf.avail() < length) {
-            rem := remainingTimeoutNs(readDeadline);
-            if (rem < 0) {
-                free(req);
-                sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-                return false;
-            }
-            want := length - buf.avail();
-            if (want > 65536) want = 65536;
-            if (want < 4096) want = 4096;
-            chunkRes := connRead(c, want, rem, state, false).await();
-            if (chunkRes.hasError()) {
-                free(req);
-                if (chunkRes.error() == "http: timeout exceeded") {
-                    sendQuickError(c, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
-                }
-                return false;
-            }
-            chunk := chunkRes.unwrap();
-            if (len(chunk) == 0) {
-                free(req);
-                return false;
-            }
-            buf.appendBytes(chunk);
-        }
-        if (length > 0) {
-            req.Body = buf.sliceString(0, length);
-        }
-        buf.consume(length);
-        return serveOneRequest(c, connCancel, cfg, state, req).await();
-    }
-
-    buf.consume(bodyStart);
-    return serveOneRequest(c, connCancel, cfg, state, req).await();
 }
 
 async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancellation, cfg *connConfig, state *serverState) bool {
     conn := new(asyncConn);
     conn.tcp = stream;
     remoteAddr := stream.RemoteAddr();
+    slot := new(connSlot);
+    slot.stream = stream;
+    state.attachSlot(connId, slot);
 
     if (cfg.tlsCtx != zero(*tlsServerContext)) {
         hsTimeout := cfg.readTimeout > 0 ? cfg.readTimeout : 15 * time.Second;
-        if (!state.markIdle(connId, stream)) {
+        if (!state.markIdleSlot(connId, slot, 0)) {
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
+            free(slot);
             connCancel.Cancel();
             return false;
         }
         tRes := tlsAcceptConn(cfg.tlsCtx, stream, hsTimeout, state).await();
-        stillActive := state.clearIdle(connId);
+        stillActive := state.clearIdleSlot(connId, slot);
         if (!stillActive || tRes.hasError()) {
             if (cfg.errorLog.hasValue() && tRes.hasError() && tRes.error() != ErrServerClosed) {
                 cfg.errorLog.unwrap()("http: TLS handshake: " + tRes.error());
@@ -741,6 +834,7 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             stream.Close();
             free(conn);
             state.unregisterConn(connId);
+            free(slot);
             connCancel.Cancel();
             return false;
         }
@@ -749,20 +843,371 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
 
     buf := new(connBuf);
     buf.data = []i8{};
+    req := new(Request);
+    req.RemoteAddr = remoteAddr;
+    req.Cancel = connCancel;
+    if (conn.tls != zero(*tlsConn)) {
+        req.TLS = Optional<ConnectionState>.value(conn.tls.state);
+    }
+    resPtr := new(Response);
+    ww := new(wireWriter);
     firstReq := true;
     for (;;) {
-        if (state.isClosed()) break;
-        if (state.isShuttingDown() && buf.avail() == 0) break;
-        keep := handleOneRequest(connId, conn, remoteAddr, connCancel, cfg, state, buf, firstReq).await();
-        if (!keep) break;
+        readDeadline := 0;
+        if (buf.avail() == 0) {
+            waitTimeout := cfg.readTimeout;
+            idleBudget := 0;
+            if (!firstReq && cfg.idleTimeout > 0) {
+                idleBudget = cfg.idleTimeout;
+                waitTimeout = 0;
+            }
+            if (!state.markIdleSlotTimeout(connId, slot, idleBudget)) break;
+            if (conn.tls == zero(*tlsConn) && waitTimeout <= 0 && buf.canReadIntoRaw()) {
+                rf := conn.tcp.ReadIntoDirect(buf.rawWritePtr(), buf.rawWriteSpace());
+                rRes := rf.await();
+                if (!state.clearIdleSlot(connId, slot)) break;
+                if (rRes.hasError()) break;
+                nRead := rRes.unwrap();
+                if (nRead == 0) break;
+                buf.advanceTail(nRead);
+            } else if (conn.tls != zero(*tlsConn) && waitTimeout <= 0 && buf.canReadIntoRaw()) {
+                tlsGot := 0;
+                tlsErr := false;
+                if (conn.tls.directFd) {
+                    // Direct non-blocking SSL_read inside poll(cx) (zero BIO copies, zero bounce).
+                    trf := tlsReadDirectFuture{c: conn.tls, dst: buf.rawWritePtr(), capN: buf.rawWriteSpace() -> i32};
+                    got := trf.await();
+                    if (got < 0) tlsErr = true;
+                    else tlsGot = got;
+                } else {
+                    // Zero-alloc inline TLS read using SBO ReadIntoDirect.
+                    forceRead := false;
+                    for (;;) {
+                        nRaw := 0;
+                        if (forceRead || !tlsHasBufferedInput(conn.tls)) {
+                            forceRead = false;
+                            rf := conn.tcp.ReadIntoDirect((&conn.tls.rawBuf[0]) -> (buffer<i8>), 16384);
+                            rRes := rf.await();
+                            if (rRes.hasError()) { tlsErr = true; break; }
+                            nRaw = rRes.unwrap();
+                            if (nRaw == 0) { tlsGot = 0; break; }
+                        }
+                        nPlain, wantRead, needFlush, isEof, dErr := tlsFeedAndDecrypt(conn.tls, nRaw, buf.rawWritePtr(), buf.rawWriteSpace());
+                        if (needFlush) {
+                            fRes := tlsFlushBioFast(conn.tls, 0).await();
+                            if (fRes.hasError()) { tlsErr = true; break; }
+                        }
+                        if (dErr != "") { tlsErr = true; break; }
+                        if (nPlain > 0) { tlsGot = nPlain; break; }
+                        if (isEof) { tlsGot = 0; break; }
+                        if (wantRead) { forceRead = true; continue; }
+                        if (needFlush) continue;
+                        tlsErr = true;
+                        break;
+                    }
+                }
+                if (!state.clearIdleSlot(connId, slot)) break;
+                if (tlsErr || tlsGot == 0) break;
+                buf.advanceTail(tlsGot);
+            } else if (conn.tls != zero(*tlsConn) && buf.canReadIntoRaw()) {
+                rRes := tlsReadIntoAsync(conn.tls, buf.rawWritePtr(), buf.rawWriteSpace(), waitTimeout, state, connId, true).await();
+                if (!state.clearIdleSlot(connId, slot)) break;
+                if (rRes.hasError()) break;
+                nRead := rRes.unwrap();
+                if (nRead == 0) break;
+                buf.advanceTail(nRead);
+            } else {
+                chunkRes := connRead(conn, 16384, waitTimeout, state, true).await();
+                if (!state.clearIdleSlot(connId, slot)) break;
+                if (chunkRes.hasError()) break;
+                chunk := chunkRes.unwrap();
+                if (len(chunk) == 0) break;
+                buf.appendBytes(chunk);
+            }
+            if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
+        } else {
+            if (state.isClosedById(connId)) break;
+            if (cfg.readTimeout > 0) readDeadline = deadlineFor(cfg.readTimeout);
+        }
+
+        headEnd := buf.findHeaderEnd();
+        readFailed := false;
+        for (headEnd < 0) {
+            if (cfg.maxHeaderBytes > 0 && buf.avail() - 4 > cfg.maxHeaderBytes) {
+                sendQuickError(conn, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
+                readFailed = true;
+                break;
+            }
+            rem := remainingTimeoutNs(readDeadline);
+            if (rem < 0) {
+                sendQuickError(conn, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                readFailed = true;
+                break;
+            }
+            chunkRes := connRead(conn, 16384, rem, state, false).await();
+            if (chunkRes.hasError()) {
+                if (chunkRes.error() == "http: timeout exceeded") {
+                    sendQuickError(conn, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                }
+                readFailed = true;
+                break;
+            }
+            chunk := chunkRes.unwrap();
+            if (len(chunk) == 0) {
+                readFailed = true;
+                break;
+            }
+            buf.appendBytes(chunk);
+            headEnd = buf.findHeaderEnd();
+        }
+        if (readFailed) break;
+
+        if (cfg.maxHeaderBytes > 0 && headEnd > cfg.maxHeaderBytes) {
+            sendQuickError(conn, StatusRequestHeaderFieldsTooLarge, "431 request header fields too large", cfg.writeTimeout, state).await();
+            break;
+        }
+
+        meta: parsedHeaderMeta;
+        if (!buf.useDyn) {
+            m, mOk := parseRequestFromBuf((&buf.raw[0]) -> (buffer<i8>), buf.head, headEnd, req);
+            if (!mOk) {
+                sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                break;
+            }
+            meta = m;
+            if (!firstReq) {
+                req.RemoteAddr = remoteAddr;
+                req.Cancel = connCancel;
+                if (conn.tls != zero(*tlsConn)) {
+                    req.TLS = Optional<ConnectionState>.value(conn.tls.state);
+                } else {
+                    req.TLS = Optional<ConnectionState>.none;
+                }
+            }
+        } else {
+            metaRes := parseRequestHeadersInto(buf.sliceString(0, headEnd), req);
+            if (metaRes.hasError()) {
+                sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                break;
+            }
+            meta = metaRes.unwrap();
+            req.RemoteAddr = remoteAddr;
+            req.Cancel = connCancel;
+            if (conn.tls != zero(*tlsConn)) {
+                req.TLS = Optional<ConnectionState>.value(conn.tls.state);
+            }
+        }
+
+        bodyStart := headEnd + 4;
+        if (meta.hasTE && meta.hasCL) {
+            sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+            break;
+        }
+
+        if (meta.hasTE) {
+            teValues := headerValues(&req.Header, "Transfer-Encoding");
+            if (req.Proto != "HTTP/1.1" || len(teValues) != 1 || lower(trim(teValues[0])) != "chunked") {
+                sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                break;
+            }
+            buf.consume(bodyStart);
+            if (headerHasTokenPtr(&req.Header, "Expect", "100-continue") && buf.avail() == 0) {
+                wCont := connWriteAll(conn, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+                if (wCont.hasError()) break;
+            }
+            cBodyRes := readChunkedBodyAsync(conn, buf, readDeadline, cfg.maxBodyBytes, state).await();
+            if (cBodyRes.hasError()) {
+                errMsg := cBodyRes.error();
+                if (errMsg == "http: request body too large") {
+                    sendQuickError(conn, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
+                } else if (errMsg == "http: timeout exceeded") {
+                    sendQuickError(conn, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                } else if (errMsg != "http: unexpected EOF" && errMsg != ErrServerClosed) {
+                    sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                }
+                break;
+            }
+            req.Body = cBodyRes.unwrap();
+        } else if (meta.hasCL) {
+            length := meta.contentLength;
+            if (!meta.hasParsedCL) {
+                clValues := headerValues(&req.Header, "Content-Length");
+                clRes := parseContentLength(clValues);
+                if (clRes.hasError()) {
+                    sendQuickError(conn, StatusBadRequest, "400 bad request", cfg.writeTimeout, state).await();
+                    break;
+                }
+                length = clRes.unwrap();
+            }
+            if (cfg.maxBodyBytes > 0 && length > cfg.maxBodyBytes) {
+                sendQuickError(conn, StatusRequestEntityTooLarge, "413 payload too large", cfg.writeTimeout, state).await();
+                break;
+            }
+            buf.consume(bodyStart);
+            if (buf.avail() < length && req.Proto == "HTTP/1.1" && headerHasTokenPtr(&req.Header, "Expect", "100-continue")) {
+                wCont := connWriteAll(conn, "HTTP/1.1 100 Continue\r\n\r\n" -> []i8, cfg.writeTimeout, state).await();
+                if (wCont.hasError()) break;
+            }
+            bodyFailed := false;
+            for (buf.avail() < length) {
+                rem := remainingTimeoutNs(readDeadline);
+                if (rem < 0) {
+                    sendQuickError(conn, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                    bodyFailed = true;
+                    break;
+                }
+                want := length - buf.avail();
+                if (want > 65536) want = 65536;
+                if (want < 4096) want = 4096;
+                chunkRes := connRead(conn, want, rem, state, false).await();
+                if (chunkRes.hasError()) {
+                    if (chunkRes.error() == "http: timeout exceeded") {
+                        sendQuickError(conn, StatusRequestTimeout, "408 request timeout", cfg.writeTimeout, state).await();
+                    }
+                    bodyFailed = true;
+                    break;
+                }
+                chunk := chunkRes.unwrap();
+                if (len(chunk) == 0) {
+                    bodyFailed = true;
+                    break;
+                }
+                buf.appendBytes(chunk);
+            }
+            if (bodyFailed) break;
+            if (length > 0) {
+                req.Body = buf.sliceString(0, length);
+            }
+            buf.consume(length);
+        } else {
+            buf.consume(bodyStart);
+        }
+
+        keepAlive := req.Proto == "HTTP/1.1";
+        if (meta.connClose) keepAlive = false;
+        else if (req.Proto == "HTTP/1.0" && meta.connKeepAlive) keepAlive = true;
+
+        shf := safeHandlerFuture{cfg: cfg, req: req, dst: resPtr};
+        _ = shf.await();
+
+        if (state.isClosedOrShuttingDownById(connId)) keepAlive = false;
+
+        if (resPtr.stream.hasValue()) {
+            keep := serveStreamingResponse(conn, cfg, state, req, resPtr, keepAlive).await();
+            if (!keep) break;
+            if (req.Body != "") req.Body = "";
+            *resPtr = Response{};
+            firstReq = false;
+            continue;
+        }
+
+        finalKeep := keepAlive;
+        if (finalKeep && (resPtr.Header.k1 != "" || len(resPtr.Header.items) > 0) && headerHasTokenPtr(&resPtr.Header, "Connection", "close")) {
+            finalKeep = false;
+        }
+        bodyIncluded := serializeResponseInto(ww, resPtr, &req.Method, finalKeep, 0, 4608);
+        freeRequestChildren(req);
+        bodyLen := resPtr.staticBody != zero(*string) ? len(*resPtr.staticBody) : len(resPtr.Body);
+        if (conn.tls == zero(*tlsConn) && cfg.writeTimeout <= 0) {
+            wPtr := ww.bufPtr();
+            wLen := ww.bufLen();
+            if (!bodyIncluded && bodyLen > 0) {
+                bPtr := resPtr.staticBody != zero(*string) ? (*resPtr.staticBody).data : resPtr.Body.data;
+                nw, wb, wErr := conn.tcp.TryWrite2Buf(wPtr, wLen, bPtr, bodyLen);
+                if (wErr != "") break;
+                if (wb && nw < wLen + bodyLen) {
+                    if (nw < wLen) {
+                        remPtr := ((wPtr -> uint) + (nw -> uint)) -> (buffer<const i8>);
+                        wRes := conn.tcp.WriteBuf(remPtr, wLen - nw).await();
+                        if (wRes.hasError()) break;
+                        bRes := conn.tcp.WriteBuf(bPtr, bodyLen).await();
+                        if (bRes.hasError()) break;
+                    } else {
+                        bOff := nw - wLen;
+                        bRemPtr := ((bPtr -> uint) + (bOff -> uint)) -> (buffer<const i8>);
+                        bRes := conn.tcp.WriteBuf(bRemPtr, bodyLen - bOff).await();
+                        if (bRes.hasError()) break;
+                    }
+                }
+            } else {
+                nw, wb, wErr := conn.tcp.TryWriteBuf(wPtr, wLen);
+                if (wErr != "") break;
+                if (wb && nw < wLen) {
+                    remPtr := ((wPtr -> uint) + (nw -> uint)) -> (buffer<const i8>);
+                    wRes := conn.tcp.WriteBuf(remPtr, wLen - nw).await();
+                    if (wRes.hasError()) break;
+                }
+            }
+        } else if (conn.tls != zero(*tlsConn)) {
+            if (conn.tls.directFd && cfg.writeTimeout <= 0 && bodyIncluded && ww.bufLen() <= 16384) {
+                wPtr := ww.bufPtr();
+                wLen := ww.bufLen();
+                clearSSLErrors();
+                rc := sslProcs.sslWrite(conn.tls.ssl, wPtr, wLen -> i32);
+                if (rc != (wLen -> i32)) {
+                    if (rc <= 0) {
+                        err := sslProcs.sslGetError(conn.tls.ssl, rc);
+                        if (err != sslErrorWantRead && err != sslErrorWantWrite) {
+                            clearSSLErrors();
+                            break;
+                        }
+                    }
+                    wSent := rc > 0 ? (rc -> int) : 0;
+                    remPtr := ((wPtr -> uint) + (wSent -> uint)) -> (buffer<const i8>);
+                    wRes := tlsWriteBufAsync(conn.tls, remPtr, wLen - wSent, cfg.writeTimeout, state, connId).await();
+                    if (wRes.hasError()) break;
+                }
+            } else if (!conn.tls.directFd && cfg.writeTimeout <= 0 && bodyIncluded && ww.bufLen() <= 16384) {
+                wSent, remOff, remLen, wDone, wErr := tlsTryWriteBufFast(conn.tls, ww.bufPtr(), ww.bufLen());
+                if (wErr != "") break;
+                if (!wDone) {
+                    if (remLen > 0) {
+                        cRemPtr := (((&conn.tls.rawBuf[0]) -> uint) + (remOff -> uint)) -> (buffer<const i8>);
+                        cRes := conn.tcp.WriteBuf(cRemPtr, remLen).await();
+                        if (cRes.hasError()) break;
+                    }
+                    if (wSent < ww.bufLen()) {
+                        remPtr := ((ww.bufPtr() -> uint) + (wSent -> uint)) -> (buffer<const i8>);
+                        wRes := tlsWriteBufAsync(conn.tls, remPtr, ww.bufLen() - wSent, cfg.writeTimeout, state, connId).await();
+                        if (wRes.hasError()) break;
+                    } else if ((sslProcs.bioCtrlPending(conn.tls.wbio) -> int) > 0) {
+                        fRes := tlsFlushBioFast(conn.tls, 0).await();
+                        if (fRes.hasError()) break;
+                    }
+                }
+            } else {
+                wRes := tlsWriteBufAsync(conn.tls, ww.bufPtr(), ww.bufLen(), cfg.writeTimeout, state, connId).await();
+                if (wRes.hasError()) break;
+                if (!bodyIncluded && bodyLen > 0) {
+                    bPtr := resPtr.staticBody != zero(*string) ? (*resPtr.staticBody).data : resPtr.Body.data;
+                    bRes := tlsWriteBufAsync(conn.tls, bPtr, bodyLen, cfg.writeTimeout, state, connId).await();
+                    if (bRes.hasError()) break;
+                }
+            }
+        } else {
+            wire := ww.finish();
+            wRes := connWriteAll(conn, wire, cfg.writeTimeout, state).await();
+            if (wRes.hasError()) break;
+            if (!bodyIncluded && bodyLen > 0) {
+                bRes := connWriteString(conn, resPtr.staticBody != zero(*string) ? *resPtr.staticBody : resPtr.Body, cfg.writeTimeout, state).await();
+                if (bRes.hasError()) break;
+            }
+        }
+        if (!finalKeep) break;
+        if (req.Body != "") req.Body = "";
+        *resPtr = Response{};
         firstReq = false;
     }
 
+    free(ww);
+    free(resPtr);
+    free(req);
     free(buf);
     connCancel.Cancel();
     connClose(conn).await();
     free(conn);
     state.unregisterConn(connId);
+    free(slot);
     return true;
 }
 
@@ -871,6 +1316,16 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
     cfg.errorLog = s.ErrorLog;
     cfg.tlsCtx = tlsCtx;
 
+    hasReaper := false;
+    reaperHandle: runtime.JoinHandle<bool>;
+    if (cfg.idleTimeout > 0) {
+        interval := cfg.idleTimeout / 4;
+        if (interval > 100 * time.Millisecond) interval = 100 * time.Millisecond;
+        if (interval < 5 * time.Millisecond) interval = 5 * time.Millisecond;
+        reaperHandle = runtime.Spawn<bool>(idleReaperLoop(st, interval));
+        hasReaper = true;
+    }
+
     for (;;) {
         if (st.isClosed() || st.isShuttingDown()) break;
         accRes := listener.Accept().await();
@@ -893,21 +1348,20 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
 
     // Signal shutdown and close idle connections so Serve exits cleanly even
     // when triggered by an external listener.Close().
-    idleToClose := []net.TcpStream{};
     st.mu.Lock();
     st.shuttingDown = true;
-    for (_, stream := range st.idleStreams) {
-        idleToClose.append(stream);
-    }
-    st.idleStreams = make(map[int]net.TcpStream);
     st.mu.Unlock();
+    idleToClose := st.drainIdleStreamsAllStripes();
     for (i := 0; i < len(idleToClose); i++) {
-        idleToClose[i].Close();
+        idleToClose[i].Shutdown();
     }
 
-    // Wait for all connection coroutines to finish before freeing cfg and tlsCtx.
+    // Wait for all connection coroutines and idle reaper to finish before freeing cfg and tlsCtx.
     df := drainFuture{state: st};
     _ = df.await();
+    if (hasReaper) {
+        _ = reaperHandle.await();
+    }
     free(cfg);
 
     st.mu.Lock();
@@ -931,6 +1385,9 @@ func serverDestroyState(s *Server) {
     s.state = zero(*serverState);
     serverInitMu.Unlock();
     if (st != zero(*serverState)) {
+        for (i := 0; i < 64; i++) {
+            st.stripes[i].mu.Destroy();
+        }
         st.mu.Destroy();
         free(st);
     }
@@ -980,10 +1437,11 @@ func serverClose(s *Server) Result<bool> {
         cancels[i].Cancel();
     }
     st.mu.Unlock();
+    st.setFlagsAllStripes(true, true);
 
     if (hasL) listener.Close();
     for (i := 0; i < len(toClose); i++) {
-        toClose[i].Close();
+        toClose[i].Shutdown();
     }
     return Result<bool>.value(true);
 }
@@ -1001,15 +1459,12 @@ async func serverShutdownAsync(s *Server, timeout int) Result<bool> {
         listener = st.listener;
         st.hasListener = false;
     }
-    for (_, stream := range st.idleStreams) {
-        idleToClose.append(stream);
-    }
-    st.idleStreams = make(map[int]net.TcpStream);
     st.mu.Unlock();
+    idleToClose = st.drainIdleStreamsAllStripes();
 
     if (hasL) listener.Close();
     for (i := 0; i < len(idleToClose); i++) {
-        idleToClose[i].Close();
+        idleToClose[i].Shutdown();
     }
 
     df := drainFuture{state: st};
