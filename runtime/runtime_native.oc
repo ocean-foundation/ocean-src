@@ -1046,8 +1046,15 @@ func workerLoop() {
                     execMu.Lock();
                     driverParked = false;
                     driverThreadId = -1;
-                    if (runQueueLenLocked() > 0) {
+                    if (runQueueLenLocked() > 0 || activeTasks <= 0 || !hasIoDriver) {
+                        bw := Optional<int>.none;
+                        if (activeTasks <= 0) {
+                            bw = handoffIoDriverLocked();
+                        }
                         execMu.Unlock();
+                        if (bw.hasValue()) {
+                            wakeBlock(bw.unwrap() -> (*void));
+                        }
                         continue;
                     }
                     // Still empty: park inside IoDriver directly.

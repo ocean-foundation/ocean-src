@@ -40,7 +40,7 @@ func desiredShardForWaker(fd int, w Waker) i32 {
     tag := (wkey -> uint) >> 60;
     if (tag == 1) return (wkey & 3) -> i32;
     if (tag == 2) return -1;
-    return (fd & 3) -> i32;
+    return -2;
 }
 
 func addReadWakerLocked(ent *fdEntry, w Waker) {
@@ -215,18 +215,19 @@ func delEntryLocked(fd int) {
     }
 
     epfd: i32 = -1;
+    sharedEpFd: i32 = -1;
     wakeReadFd: i32 = -1;
     wakeWriteFd: i32 = -1;
     shardEpFds: [4]i32;
     shardWakeReadFds: [4]i32;
     shardWakeWriteFds: [4]i32;
-    shardEvents: [5][64]epollEvent;
-    shardWakers: [5][64]Waker;
     shardedReactorInited: bool = false;
 
     func osReactorInit() {
         epfd = extern.epoll_create1(epollCloexec);
         if (epfd < 0) panic "net: epoll_create1 failed";
+        sharedEpFd = extern.epoll_create1(epollCloexec);
+        if (sharedEpFd < 0) panic "net: shared epoll_create1 failed";
         fds: buffer<i32, 2>;
         if (extern.pipe(&fds[0]) != 0) panic "net: pipe failed";
         wakeReadFd = fds[0];
@@ -236,6 +237,10 @@ func delEntryLocked(fd int) {
         ev := makeEpollEvent(epollIn, wakeReadFd);
         if (extern.epoll_ctl(epfd, epollCtlAdd, wakeReadFd, (&ev) -> (*void)) != 0) {
             panic "net: epoll_ctl wake pipe failed";
+        }
+        shEv := makeEpollEvent(epollIn, sharedEpFd);
+        if (extern.epoll_ctl(epfd, epollCtlAdd, sharedEpFd, (&shEv) -> (*void)) != 0) {
+            panic "net: epoll_ctl shared epfd failed";
         }
         for (s := 0; s < 4; s++) {
             se := extern.epoll_create1(epollCloexec);
@@ -248,6 +253,11 @@ func delEntryLocked(fd int) {
             if (extern.epoll_ctl(se, epollCtlAdd, sfds[0], (&sev) -> (*void)) != 0) {
                 panic "net: shard epoll_ctl wake pipe failed";
             }
+            if (s == 0) {
+                if (extern.epoll_ctl(se, epollCtlAdd, sharedEpFd, (&shEv) -> (*void)) != 0) {
+                    panic "net: shard epoll_ctl shared epfd failed";
+                }
+            }
             shardEpFds[s] = se;
             shardWakeReadFds[s] = sfds[0];
             shardWakeWriteFds[s] = sfds[1];
@@ -256,6 +266,7 @@ func delEntryLocked(fd int) {
     }
 
     func epollFdForShard(shard i32) i32 {
+        if (shard == -2 && reactorShardedByRuntime && shardedReactorInited) return sharedEpFd;
         if (shard >= 0 && shard < 4 && reactorShardedByRuntime && shardedReactorInited) return shardEpFds[shard];
         return epfd;
     }
@@ -314,18 +325,24 @@ func delEntryLocked(fd int) {
         }
     }
 
-    func osReactorWaitOn(bufIdx int, targetEp i32, wReadFd i32, timeoutMs i32) {
-        n := extern.epoll_wait(targetEp, (&shardEvents[bufIdx][0]) -> (*void), 64, timeoutMs);
+    func osReactorWaitOn(targetEp i32, wReadFd i32, timeoutMs i32) {
+        evs: buffer<epollEvent, 64>;
+        wakers: buffer<Waker, 64>;
+        n := extern.epoll_wait(targetEp, (&evs[0]) -> (*void), 64, timeoutMs);
         if (n <= 0) return;
         toWakeN := 0;
         toWakeExtra := []Waker{};
         for (i := 0; i < (n -> int); i++) {
-            fd := epollEventFd(shardEvents[bufIdx][i]);
-            if (fd == wReadFd) {
+            fd := epollEventFd(evs[i]);
+            if (wReadFd >= 0 && fd == wReadFd) {
                 osReactorDrainWakeFd(wReadFd);
                 continue;
             }
-            evMask := epollEventEvents(shardEvents[bufIdx][i]);
+            if (fd == sharedEpFd && targetEp != sharedEpFd) {
+                osReactorWaitOn(sharedEpFd, -1, 0);
+                continue;
+            }
+            evMask := epollEventEvents(evs[i]);
             key := fd -> int;
             s := lockFdStripe(key);
             ent, ok := getEntryLocked(key);
@@ -341,7 +358,7 @@ func delEntryLocked(fd int) {
                         rw := ent.readWaker;
                         ent.hasReadWaker = false;
                         if (wakerNeedsCleanup(rw)) runtime.UnregisterWakerCleanup(rw, ck);
-                        if (toWakeN < 64) { shardWakers[bufIdx][toWakeN] = rw; toWakeN++; }
+                        if (toWakeN < 64) { wakers[toWakeN] = rw; toWakeN++; }
                         else toWakeExtra.append(rw);
                     }
                     if (len(ent.readWakers) > 0) {
@@ -349,7 +366,7 @@ func delEntryLocked(fd int) {
                         for (j := 0; j < len(ent.readWakers); j++) {
                             rw := ent.readWakers[j];
                             if (wakerNeedsCleanup(rw)) runtime.UnregisterWakerCleanup(rw, ck);
-                            if (toWakeN < 64) { shardWakers[bufIdx][toWakeN] = rw; toWakeN++; }
+                            if (toWakeN < 64) { wakers[toWakeN] = rw; toWakeN++; }
                             else toWakeExtra.append(rw);
                         }
                         ent.readWakers = []Waker{};
@@ -365,7 +382,7 @@ func delEntryLocked(fd int) {
                         ww := ent.writeWaker;
                         ent.hasWriteWaker = false;
                         if (wakerNeedsCleanup(ww)) runtime.UnregisterWakerCleanup(ww, ck);
-                        if (toWakeN < 64) { shardWakers[bufIdx][toWakeN] = ww; toWakeN++; }
+                        if (toWakeN < 64) { wakers[toWakeN] = ww; toWakeN++; }
                         else toWakeExtra.append(ww);
                     }
                     if (len(ent.writeWakers) > 0) {
@@ -373,7 +390,7 @@ func delEntryLocked(fd int) {
                         for (j := 0; j < len(ent.writeWakers); j++) {
                             ww := ent.writeWakers[j];
                             if (wakerNeedsCleanup(ww)) runtime.UnregisterWakerCleanup(ww, ck);
-                            if (toWakeN < 64) { shardWakers[bufIdx][toWakeN] = ww; toWakeN++; }
+                            if (toWakeN < 64) { wakers[toWakeN] = ww; toWakeN++; }
                             else toWakeExtra.append(ww);
                         }
                         ent.writeWakers = []Waker{};
@@ -385,7 +402,7 @@ func delEntryLocked(fd int) {
             unlockFdStripe(s);
         }
         if (toWakeN > 0) {
-            runtime.WakeBatch((&shardWakers[bufIdx][0]) -> (buffer<Waker>), toWakeN);
+            runtime.WakeBatch((&wakers[0]) -> (buffer<Waker>), toWakeN);
         }
         for (i := 0; i < len(toWakeExtra); i++) {
             toWakeExtra[i].wake();
@@ -393,12 +410,12 @@ func delEntryLocked(fd int) {
     }
 
     func osReactorWait(timeoutMs i32) {
-        osReactorWaitOn(4, epfd, wakeReadFd, timeoutMs);
+        osReactorWaitOn(epfd, wakeReadFd, timeoutMs);
     }
 
     func osReactorWaitShard(shard int, timeoutMs i32) {
         if (shard < 0 || shard >= 4 || !reactorShardedByRuntime || !shardedReactorInited) return;
-        osReactorWaitOn(shard, shardEpFds[shard], shardWakeReadFds[shard], timeoutMs);
+        osReactorWaitOn(shardEpFds[shard], shardWakeReadFds[shard], timeoutMs);
     }
 
     struct reactorShardDriver {}
@@ -590,12 +607,22 @@ func delEntryLocked(fd int) {
         reactorMu.Unlock();
         for (si := 0; si < fdStripeCount; si++) {
             fdStripes[si].mu.Lock();
-            for (fd, ent := range fdStripes[si].entries) {
-                if (ent.interest == 0) continue;
-                ev: i16 = 0;
-                if ((ent.interest & interestRead) != 0) ev |= pollIn;
-                if ((ent.interest & interestWrite) != 0) ev |= pollOut;
-                fds.append(pollFd{fd -> u64, ev, 0});
+            if (fdStripes[si].count > 0) {
+                for (fd := si; fd < 8192; fd += fdStripeCount) {
+                    ent := fastEntries[fd];
+                    if (ent == zero(*fdEntry) || ent.interest == 0) continue;
+                    ev: i16 = 0;
+                    if ((ent.interest & interestRead) != 0) ev |= pollIn;
+                    if ((ent.interest & interestWrite) != 0) ev |= pollOut;
+                    fds.append(pollFd{fd -> u64, ev, 0});
+                }
+                for (fd, ent := range fdStripes[si].overflow) {
+                    if (ent.interest == 0) continue;
+                    ev: i16 = 0;
+                    if ((ent.interest & interestRead) != 0) ev |= pollIn;
+                    if ((ent.interest & interestWrite) != 0) ev |= pollOut;
+                    fds.append(pollFd{fd -> u64, ev, 0});
+                }
             }
             fdStripes[si].mu.Unlock();
         }

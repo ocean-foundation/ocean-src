@@ -1006,6 +1006,7 @@ struct tlsReadDirectFuture {
 }
 
 func (f *tlsReadDirectFuture) poll(cx *Context) Poll<int> {
+    clearSSLErrors();
     rc := sslProcs.sslRead(f.c.ssl, f.dst, f.capN);
     if (rc > 0) {
         cx.ioCalls++;
@@ -1042,6 +1043,7 @@ func tlsFeedAndDecrypt(c *tlsConn, nRead int, dst buffer<i8>, maxBytes int) (int
     }
     capN := maxBytes > 0 ? maxBytes : 16384;
     if (capN > 65536) capN = 65536;
+    clearSSLErrors();
     rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
     needFlush := (sslProcs.bioCtrlPending(c.wbio) -> int) > 0;
     if (rc > 0) return rc -> int, false, needFlush, false, "";
@@ -1062,6 +1064,7 @@ func tlsTryWriteBufFast(c *tlsConn, ptr buffer<const i8>, total int) (int, int, 
         chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
         p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+        clearSSLErrors();
         rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
         if (rc <= 0) {
             err := sslProcs.sslGetError(c.ssl, rc);
@@ -1095,6 +1098,7 @@ async func tlsReadIntoAsync(c *tlsConn, dst buffer<i8>, maxBytes int, timeoutNs 
             if (idle ? state.isClosedOrShuttingDownById(connId) : state.isClosedById(connId)) {
                 return Result<int>.error(ErrServerClosed);
             }
+            clearSSLErrors();
             rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
             if (rc > 0) return Result<int>.value(rc -> int);
             err := sslProcs.sslGetError(c.ssl, rc);
@@ -1142,6 +1146,7 @@ async func tlsReadIntoAsync(c *tlsConn, dst buffer<i8>, maxBytes int, timeoutNs 
                 if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
             }
         }
+        clearSSLErrors();
         rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
         err: i32 = 0;
         if (rc <= 0) {
@@ -1197,6 +1202,7 @@ async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeout
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
             p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+            clearSSLErrors();
             rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
             if (rc > 0) {
                 sent += rc -> int;
@@ -1225,6 +1231,7 @@ async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeout
         chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
         p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+        clearSSLErrors();
         rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
         err: i32 = 0;
         if (rc <= 0) {
@@ -1399,7 +1406,9 @@ func (c *tlsConn) freeOnly() {
 async func tlsCloseAsync(c *tlsConn) {
     if (c == zero(*tlsConn)) return;
     if ((c.ssl -> int) != 0) {
+        clearSSLErrors();
         _ = sslProcs.sslShutdown(c.ssl);
+        clearSSLErrors();
         if (!c.directFd) {
             // Best-effort flush of TLS close_notify alert.
             _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();

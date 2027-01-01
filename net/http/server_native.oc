@@ -885,9 +885,11 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
                     else tlsGot = got;
                 } else {
                     // Zero-alloc inline TLS read using SBO ReadIntoDirect.
+                    forceRead := false;
                     for (;;) {
                         nRaw := 0;
-                        if (!tlsHasBufferedInput(conn.tls)) {
+                        if (forceRead || !tlsHasBufferedInput(conn.tls)) {
+                            forceRead = false;
                             rf := conn.tcp.ReadIntoDirect((&conn.tls.rawBuf[0]) -> (buffer<i8>), 16384);
                             rRes := rf.await();
                             if (rRes.hasError()) { tlsErr = true; break; }
@@ -902,7 +904,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
                         if (dErr != "") { tlsErr = true; break; }
                         if (nPlain > 0) { tlsGot = nPlain; break; }
                         if (isEof) { tlsGot = 0; break; }
-                        if (wantRead || needFlush) continue;
+                        if (wantRead) { forceRead = true; continue; }
+                        if (needFlush) continue;
                         tlsErr = true;
                         break;
                     }
@@ -976,6 +979,15 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
                 break;
             }
             meta = m;
+            if (!firstReq) {
+                req.RemoteAddr = remoteAddr;
+                req.Cancel = connCancel;
+                if (conn.tls != zero(*tlsConn)) {
+                    req.TLS = Optional<ConnectionState>.value(conn.tls.state);
+                } else {
+                    req.TLS = Optional<ConnectionState>.none;
+                }
+            }
         } else {
             metaRes := parseRequestHeadersInto(buf.sliceString(0, headEnd), req);
             if (metaRes.hasError()) {
@@ -1132,8 +1144,16 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             if (conn.tls.directFd && cfg.writeTimeout <= 0 && bodyIncluded && ww.bufLen() <= 16384) {
                 wPtr := ww.bufPtr();
                 wLen := ww.bufLen();
+                clearSSLErrors();
                 rc := sslProcs.sslWrite(conn.tls.ssl, wPtr, wLen -> i32);
                 if (rc != (wLen -> i32)) {
+                    if (rc <= 0) {
+                        err := sslProcs.sslGetError(conn.tls.ssl, rc);
+                        if (err != sslErrorWantRead && err != sslErrorWantWrite) {
+                            clearSSLErrors();
+                            break;
+                        }
+                    }
                     wSent := rc > 0 ? (rc -> int) : 0;
                     remPtr := ((wPtr -> uint) + (wSent -> uint)) -> (buffer<const i8>);
                     wRes := tlsWriteBufAsync(conn.tls, remPtr, wLen - wSent, cfg.writeTimeout, state, connId).await();
@@ -1333,7 +1353,7 @@ async func serverServeAsync(s *Server, useTLS bool, certFile string, keyFile str
     st.mu.Unlock();
     idleToClose := st.drainIdleStreamsAllStripes();
     for (i := 0; i < len(idleToClose); i++) {
-        idleToClose[i].Close();
+        idleToClose[i].Shutdown();
     }
 
     // Wait for all connection coroutines and idle reaper to finish before freeing cfg and tlsCtx.

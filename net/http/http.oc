@@ -566,8 +566,8 @@ func (c Client) doOnce(request Request, deadline int) Result<Response> {
         }
     }
     wire := request.Method + " " + reqTarget + " HTTP/1.1\r\nHost: " + t.authority + "\r\nConnection: close\r\nContent-Length: " + io.Sprint(len(request.Body)) + "\r\n";
-    if (request.Header.host != "") return Result<Response>.error("http: reserved framing header");
-    if (request.Header.ct != "") {
+    if (request.Header.hasHost || request.Header.host != "") return Result<Response>.error("http: reserved framing header");
+    if (request.Header.hasCt || request.Header.ct != "") {
         if (!safeValue(request.Header.ct)) return Result<Response>.error("http: invalid header value");
         wire += "content-type: " + request.Header.ct + "\r\n";
     }

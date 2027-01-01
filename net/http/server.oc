@@ -1619,7 +1619,8 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
     sendBufferedBody := !isStream && !noBody && *method != MethodHead;
 
     bodyLen := res.staticBody != zero(*string) ? len(*res.staticBody) : len(res.Body);
-    if (code == StatusOK && !isStream && !noBody && res.Header.k1 == "" && len(res.Header.items) == 0 && res.Header.ct != "") {
+    noHostHdr := !res.Header.hasHost && res.Header.host == "";
+    if (code == StatusOK && !isStream && !noBody && noHostHdr && res.Header.k1 == "" && len(res.Header.items) == 0 && res.Header.ct != "") {
         ct := &res.Header.ct;
         if (*ct == "text/plain; charset=utf-8") {
             w.writePtr(&hdr200Text);
@@ -1673,7 +1674,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
             }
             return true;
         }
-    } else if (code == StatusOK && !isStream && !noBody && res.Header.k1 != "" && len(res.Header.items) == 0 && res.Header.ct != "") {
+    } else if (code == StatusOK && !isStream && !noBody && noHostHdr && res.Header.k1 != "" && len(res.Header.items) == 0 && res.Header.ct != "") {
         k1 := &res.Header.k1;
         v1 := &res.Header.v1;
         k1Len := len(*k1);
@@ -1716,12 +1717,19 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
     hasCL := false;
     hasCT := false;
     hasConn := false;
-    if (res.Header.ct != "") {
+    if (res.Header.hasCt || res.Header.ct != "") {
         ct := &res.Header.ct;
         if (*ct == "text/plain; charset=utf-8" || *ct == "application/json" || *ct == "application/json; charset=utf-8" || *ct == "application/octet-stream" || *ct == "text/html; charset=utf-8" || safeValue(*ct)) {
             hasCT = true;
             w.writePtr(&hdrCTPrefix);
             w.writePtr(ct);
+            w.writePtr(&hdrCRLF);
+        }
+    }
+    if (res.Header.hasHost || res.Header.host != "") {
+        if (safeValue(res.Header.host)) {
+            w.writeStr("host: ");
+            w.writePtr(&res.Header.host);
             w.writePtr(&hdrCRLF);
         }
     }
@@ -2050,9 +2058,15 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                 vEnd := end;
                 for (vStart < vEnd && (raw[vStart] == ' ' || raw[vStart] == '\t')) vStart++;
                 for (vEnd > vStart && (raw[vEnd - 1] == ' ' || raw[vEnd - 1] == '\t')) vEnd--;
+                for (vi := vStart; vi < vEnd; vi++) {
+                    vb := raw[vi] -> u8;
+                    if ((vb < 32 && vb != '\t') || vb == 127) {
+                        return empty, false;
+                    }
+                }
                 if (kind == hdrKindHost) {
                     hostCount++;
-                    if (hostCount == 1 && dst.Host != "" && bufEqPtr(raw, vStart, vEnd, &dst.Host)) {
+                    if (hostCount == 1 && dst.Host != "" && bufEqPtr(raw, vStart, vEnd, &dst.Host) && validHostHeader(dst.Host)) {
                         hostReused = true;
                         if (!dst.Header.hasHost || dst.Header.host != dst.Host) {
                             dst.Header.host = dst.Host;
@@ -2062,14 +2076,6 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
                         pos = lineEnd + 2;
                         continue;
                     }
-                }
-                for (vi := vStart; vi < vEnd; vi++) {
-                    vb := raw[vi] -> u8;
-                    if ((vb < 32 && vb != '\t') || vb == 127) {
-                        return empty, false;
-                    }
-                }
-                if (kind == hdrKindHost) {
                     val := raw[vStart:vEnd] -> string;
                     hostVal = val;
                     if (hostCount == 1) {
@@ -2158,6 +2164,7 @@ func parseRequestFromBuf(raw buffer<i8>, base int, headEnd int, dst *Request) (p
     if (hostCount == 0) {
         if (dst.Host != "") dst.Host = "";
         if (dst.Header.host != "") dst.Header.host = "";
+        dst.Header.hasHost = false;
     } else if (!hostReused) {
         dst.Host = hostVal;
         if (dst.Host != "" && !validHostHeader(dst.Host)) return empty, false;
