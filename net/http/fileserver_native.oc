@@ -528,10 +528,11 @@ func serveFileSync(r *Request, filePath string) Response {
 
 func snapshotFileRequest(r *Request) Request {
     h: Header;
-    for (k, vals := range r.Header.values) {
-        for (_, v := range vals) {
-            h.Add(k, v);
-        }
+    if (r.Header.ct != "") h.Set("Content-Type", r.Header.ct);
+    if (r.Header.host != "") h.Set("Host", r.Header.host);
+    if (r.Header.k1 != "") h.Add(r.Header.k1, r.Header.v1);
+    for (i := 0; i < len(r.Header.items); i++) {
+        h.Add(r.Header.items[i].key, r.Header.items[i].value);
     }
     return Request{
         Method: r.Method,

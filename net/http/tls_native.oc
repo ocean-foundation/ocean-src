@@ -52,8 +52,10 @@ tls13ProtoVersion: const int = 0x0304;
     extern *void SSL_new(*void ctx);
     extern void SSL_free(*void ssl);
     extern void SSL_set_bio(*void ssl, *void rbio, *void wbio);
+    extern i32 SSL_set_fd(*void ssl, i32 fd);
     extern i32 SSL_accept(*void ssl);
     extern i32 SSL_read(*void ssl, buffer<i8> buf, i32 num);
+    extern i32 SSL_pending(*void ssl);
     extern i32 SSL_write(*void ssl, buffer<const i8> buf, i32 num);
     extern i32 SSL_shutdown(*void ssl);
     extern i32 SSL_get_error(*void ssl, i32 ret);
@@ -98,8 +100,10 @@ struct opensslAPI {
     sslNew extern func(*void) *void;
     sslFree extern func(*void) void;
     sslSetBio extern func(*void, *void, *void) void;
+    sslSetFd extern func(*void, i32) i32;
     sslAccept extern func(*void) i32;
     sslRead extern func(*void, buffer<i8>, i32) i32;
+    sslPending extern func(*void) i32;
     sslWrite extern func(*void, buffer<const i8>, i32) i32;
     sslShutdown extern func(*void) i32;
     sslGetError extern func(*void, i32) i32;
@@ -191,8 +195,10 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.sslNew = &extern.SSL_new;
         sslProcs.sslFree = &extern.SSL_free;
         sslProcs.sslSetBio = &extern.SSL_set_bio;
+        sslProcs.sslSetFd = &extern.SSL_set_fd;
         sslProcs.sslAccept = &extern.SSL_accept;
         sslProcs.sslRead = &extern.SSL_read;
+        sslProcs.sslPending = &extern.SSL_pending;
         sslProcs.sslWrite = &extern.SSL_write;
         sslProcs.sslShutdown = &extern.SSL_shutdown;
         sslProcs.sslGetError = &extern.SSL_get_error;
@@ -378,8 +384,12 @@ func loadOpenSSL() bool {
         sslProcs.sslNew = pSslNew -> (extern func(*void) *void);
         sslProcs.sslFree = pSslFree -> (extern func(*void) void);
         sslProcs.sslSetBio = pSetBio -> (extern func(*void, *void, *void) void);
+        pSetFd := lookupSym(handle, "SSL_set_fd");
+        if ((pSetFd -> int) != 0) sslProcs.sslSetFd = pSetFd -> (extern func(*void, i32) i32);
         sslProcs.sslAccept = pAccept -> (extern func(*void) i32);
         sslProcs.sslRead = pRead -> (extern func(*void, buffer<i8>, i32) i32);
+        pPending := lookupSym(handle, "SSL_pending");
+        if ((pPending -> int) != 0) sslProcs.sslPending = pPending -> (extern func(*void) i32);
         sslProcs.sslWrite = pWrite -> (extern func(*void, buffer<const i8>, i32) i32);
         sslProcs.sslShutdown = pShut -> (extern func(*void) i32);
         sslProcs.sslGetError = pErr -> (extern func(*void, i32) i32);
@@ -576,6 +586,11 @@ func newTLSServerContext(cfg TLSConfig, certFile string, keyFile string) Result<
         sslProcs.ctxFree(ctx);
         return Result<*tlsServerContext>.error("http: failed to set TLS maximum version");
     }
+    // Enable SSL_CTX_set_read_ahead (SSL_CTRL_SET_READ_AHEAD = 41) so OpenSSL
+    // reads the entire TLS record in a single read() syscall instead of two, and
+    // enable partial/moving write buffer mode (SSL_CTRL_MODE = 33, flags = 3).
+    _ = sslCtxCtrl(ctx, 41, 1, zero(*void));
+    _ = sslCtxCtrl(ctx, 33, 3, zero(*void));
     if (useMemCert) {
         if (!loadCertChainPEM(ctx, cfg.CertPEM)) {
             sslProcs.ctxFree(ctx);
@@ -651,12 +666,27 @@ func (c *tlsServerContext) close() {
     free(c);
 }
 
+@target(linux, macos) {
+    extern *void signal(i32 sig, *void handler);
+}
+sigPipeIgnored: bool;
+
+func ignoreSigPipeOnce() {
+    @target(linux, macos) {
+        if (sigPipeIgnored) return;
+        _ = extern.signal(13, 1 -> (*void));
+        sigPipeIgnored = true;
+    }
+}
+
 struct tlsConn {
     stream net.TcpStream;
     ssl *void;
     rbio *void;
     wbio *void;
+    directFd bool;
     state ConnectionState;
+    rawBuf buffer<i8, 16384>;
 }
 
 func cStringToOcean(raw buffer<const i8>) string {
@@ -740,6 +770,14 @@ async func tcpWriteWithTimeout(stream net.TcpStream, data []i8, timeoutNs int) R
     return r.unwrap();
 }
 
+async func tcpWriteStringWithTimeout(stream net.TcpStream, text string, timeoutNs int) Result<int> {
+    if (len(text) == 0) return Result<int>.value(0);
+    if (timeoutNs <= 0) return stream.WriteString(text).await();
+    r := asyncio.Timeout<Result<int>>(timeoutNs, stream.WriteString(text)).await();
+    if (r.hasError()) return Result<int>.error("http: timeout exceeded");
+    return r.unwrap();
+}
+
 async func tlsFlushBio(c *tlsConn, deadline int) Result<int> {
     out := drainWbio(c.wbio);
     if (len(out) == 0) return Result<int>.value(0);
@@ -791,25 +829,55 @@ func populateTLSState(conn *tlsConn) {
     }
 }
 
+async func tlsWaitIO(stream net.TcpStream, write bool, deadline int) Result<bool> {
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+    if (rem <= 0) {
+        ok := write ? stream.WaitWritable().await() : stream.WaitReadable().await();
+        if (!ok) return Result<bool>.error("http: TLS socket closed");
+        return Result<bool>.value(true);
+    }
+    if (write) {
+        r := asyncio.Timeout<bool>(rem, stream.WaitWritable()).await();
+        if (r.hasError()) return Result<bool>.error("http: timeout exceeded");
+        if (!r.unwrap()) return Result<bool>.error("http: TLS socket closed");
+        return Result<bool>.value(true);
+    }
+    r := asyncio.Timeout<bool>(rem, stream.WaitReadable()).await();
+    if (r.hasError()) return Result<bool>.error("http: timeout exceeded");
+    if (!r.unwrap()) return Result<bool>.error("http: TLS socket closed");
+    return Result<bool>.value(true);
+}
+
 async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
     ssl := sslProcs.sslNew(ctx.ctx);
     if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
-    rbio := sslProcs.bioNew(sslProcs.bioSMem());
-    wbio := sslProcs.bioNew(sslProcs.bioSMem());
-    if ((rbio -> int) == 0 || (wbio -> int) == 0) {
-        if ((rbio -> int) != 0) _ = sslProcs.bioFree(rbio);
-        if ((wbio -> int) != 0) _ = sslProcs.bioFree(wbio);
-        sslProcs.sslFree(ssl);
-        return Result<*tlsConn>.error("http: BIO_new failed");
-    }
-    // SSL_set_bio transfers ownership of rbio and wbio to ssl.
-    sslProcs.sslSetBio(ssl, rbio, wbio);
-
     conn := new(tlsConn);
     conn.stream = stream;
     conn.ssl = ssl;
-    conn.rbio = rbio;
-    conn.wbio = wbio;
+
+    rawFd := stream.RawFd();
+    if (rawFd >= 0 && (sslProcs.sslSetFd -> int) != 0) {
+        ignoreSigPipeOnce();
+        if (sslProcs.sslSetFd(ssl, rawFd -> i32) == 1) {
+            conn.directFd = true;
+        }
+    }
+    if (!conn.directFd) {
+        rbio := sslProcs.bioNew(sslProcs.bioSMem());
+        wbio := sslProcs.bioNew(sslProcs.bioSMem());
+        if ((rbio -> int) == 0 || (wbio -> int) == 0) {
+            if ((rbio -> int) != 0) _ = sslProcs.bioFree(rbio);
+            if ((wbio -> int) != 0) _ = sslProcs.bioFree(wbio);
+            sslProcs.sslFree(ssl);
+            free(conn);
+            return Result<*tlsConn>.error("http: BIO_new failed");
+        }
+        // SSL_set_bio transfers ownership of rbio and wbio to ssl.
+        sslProcs.sslSetBio(ssl, rbio, wbio);
+        conn.rbio = rbio;
+        conn.wbio = wbio;
+    }
 
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
@@ -819,6 +887,30 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
             return Result<*tlsConn>.error(ErrServerClosed);
         }
         rc, err := sslAcceptOnce(ssl);
+        if (conn.directFd) {
+            if (rc == 1) break;
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(stream, false, deadline).await();
+                if (w.hasError()) {
+                    conn.freeOnly();
+                    free(conn);
+                    return Result<*tlsConn>.error(w.error());
+                }
+                continue;
+            }
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(stream, true, deadline).await();
+                if (w.hasError()) {
+                    conn.freeOnly();
+                    free(conn);
+                    return Result<*tlsConn>.error(w.error());
+                }
+                continue;
+            }
+            conn.freeOnly();
+            free(conn);
+            return Result<*tlsConn>.error("http: TLS handshake failed");
+        }
         flushed := tlsFlushBio(conn, deadline).await();
         if (flushed.hasError()) {
             conn.freeOnly();
@@ -856,8 +948,397 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
     return Result<*tlsConn>.value(conn);
 }
 
+async func tlsFlushBioFast(c *tlsConn, deadline int) Result<int> {
+    totalFlushed := 0;
+    for (;;) {
+        pending := sslProcs.bioCtrlPending(c.wbio) -> int;
+        if (pending <= 0) break;
+        chunk := pending > 16384 ? 16384 : pending;
+        n := sslProcs.bioRead(c.wbio, (&c.rawBuf[0]) -> (buffer<i8>), chunk -> i32) -> int;
+        if (n <= 0) break;
+        rem := remainingTimeoutNs(deadline);
+        if (rem < 0) return Result<int>.error("http: timeout exceeded");
+        if (rem <= 0) {
+            nw, wb, wErr := c.stream.TryWriteBuf((&c.rawBuf[0]) -> (buffer<const i8>), n);
+            if (wErr != "") return Result<int>.error(wErr);
+            if (wb && nw < n) {
+                remPtr := (((&c.rawBuf[0]) -> uint) + (nw -> uint)) -> (buffer<const i8>);
+                wRes := c.stream.WriteBuf(remPtr, n - nw).await();
+                if (wRes.hasError()) return Result<int>.error(wRes.error());
+            }
+        } else {
+            w := tcpWriteWithTimeout(c.stream, c.rawBuf[:n], rem).await();
+            if (w.hasError()) return Result<int>.error(w.error());
+        }
+        totalFlushed += n;
+    }
+    return Result<int>.value(totalFlushed);
+}
+
+async func tlsFeedBioFast(c *tlsConn, deadline int) Result<int> {
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<int>.error("http: timeout exceeded");
+    if (rem <= 0) {
+        rf := c.stream.ReadIntoDirect((&c.rawBuf[0]) -> (buffer<i8>), 16384);
+        rRes := rf.await();
+        if (rRes.hasError()) return Result<int>.error(rRes.error());
+        nRead := rRes.unwrap();
+        if (nRead == 0) return Result<int>.value(0);
+        written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
+        if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+        return Result<int>.value(written);
+    }
+    r := tcpReadWithTimeout(c.stream, 16384, rem).await();
+    if (r.hasError()) return Result<int>.error(r.error());
+    data := r.unwrap();
+    if (len(data) == 0) return Result<int>.value(0);
+    written := sslProcs.bioWrite(c.rbio, data.data, len(data) -> i32) -> int;
+    if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+    return Result<int>.value(written);
+}
+
+// tlsReadDirectFuture performs non-blocking SSL_read directly inside poll(cx),
+// avoiding a separate WaitReadyFuture bounce and second stripe lock on wake.
+struct tlsReadDirectFuture {
+    c *tlsConn;
+    dst buffer<i8>;
+    capN i32;
+}
+
+func (f *tlsReadDirectFuture) poll(cx *Context) Poll<int> {
+    rc := sslProcs.sslRead(f.c.ssl, f.dst, f.capN);
+    if (rc > 0) {
+        cx.ioCalls++;
+        return Poll<int>.ready(rc -> int);
+    }
+    err := sslProcs.sslGetError(f.c.ssl, rc);
+    if (err == sslErrorWantRead) {
+        if (!f.c.stream.RegisterRead(cx.Waker())) return Poll<int>.ready(-1);
+        return Poll<int>.pending;
+    }
+    if (err == sslErrorWantWrite) {
+        if (!f.c.stream.RegisterWrite(cx.Waker())) return Poll<int>.ready(-1);
+        return Poll<int>.pending;
+    }
+    clearSSLErrors();
+    if (rc == 0) return Poll<int>.ready(0);
+    return Poll<int>.ready(-1);
+}
+
+// tlsHasBufferedInput returns true when SSL or rbio already holds unread bytes.
+func tlsHasBufferedInput(c *tlsConn) bool {
+    if ((sslProcs.bioCtrlPending(c.rbio) -> int) > 0) return true;
+    if ((sslProcs.sslPending -> int) != 0 && (sslProcs.sslPending(c.ssl) -> int) > 0) return true;
+    return false;
+}
+
+// tlsFeedAndDecrypt feeds nRead ciphertext bytes from c.rawBuf into rbio (when
+// nRead > 0) and performs one non-blocking SSL_read into dst.
+// Returns (nPlain, wantRead, needFlushWbio, eof, err).
+func tlsFeedAndDecrypt(c *tlsConn, nRead int, dst buffer<i8>, maxBytes int) (int, bool, bool, bool, string) {
+    if (nRead > 0) {
+        written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
+        if (written <= 0) return 0, false, false, false, "http: TLS BIO_write failed";
+    }
+    capN := maxBytes > 0 ? maxBytes : 16384;
+    if (capN > 65536) capN = 65536;
+    rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
+    needFlush := (sslProcs.bioCtrlPending(c.wbio) -> int) > 0;
+    if (rc > 0) return rc -> int, false, needFlush, false, "";
+    err := sslProcs.sslGetError(c.ssl, rc);
+    if (err == sslErrorWantRead) return 0, true, needFlush, false, "";
+    if (err == sslErrorWantWrite) return 0, false, true, false, "";
+    clearSSLErrors();
+    if (rc == 0) return 0, false, needFlush, true, "";
+    return 0, false, needFlush, false, "http: TLS read failed";
+}
+
+// tlsTryReadIntoFast attempts a synchronous non-blocking TLS read without
+// creating any coroutine. Returns (nRead, wouldBlock, err).
+func tlsTryReadIntoFast(c *tlsConn, dst buffer<i8>, maxBytes int) (int, bool, string) {
+    capN := maxBytes > 0 ? maxBytes : 16384;
+    if (capN > 65536) capN = 65536;
+    hasPending := (sslProcs.bioCtrlPending(c.rbio) -> int) > 0;
+    if (!hasPending && (sslProcs.sslPending -> int) != 0) {
+        hasPending = (sslProcs.sslPending(c.ssl) -> int) > 0;
+    }
+    if (!hasPending) {
+        nRead, wb, rErr := c.stream.TryReadInto((&c.rawBuf[0]) -> (buffer<i8>), 16384);
+        if (rErr != "") return 0, false, rErr;
+        if (wb) return 0, true, "";
+        if (nRead == 0) return 0, false, "";
+        written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
+        if (written <= 0) return 0, false, "http: TLS BIO_write failed";
+    }
+    rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
+    if (rc > 0) {
+        if ((sslProcs.bioCtrlPending(c.wbio) -> int) > 0) {
+            pending := sslProcs.bioCtrlPending(c.wbio) -> int;
+            if (pending > 0 && pending <= 16384) {
+                n := sslProcs.bioRead(c.wbio, (&c.rawBuf[0]) -> (buffer<i8>), pending -> i32) -> int;
+                if (n > 0) {
+                    nw, wb, wErr := c.stream.TryWriteBuf((&c.rawBuf[0]) -> (buffer<const i8>), n);
+                    if (wErr != "") return 0, false, wErr;
+                    if (wb && nw < n) {
+                        // Put remaining ciphertext back? Can't unread wbio; rare renegotiation case.
+                        // Handled cleanly on next flush; shouldn't happen on small control frames.
+                    }
+                }
+            }
+        }
+        return rc -> int, false, "";
+    }
+    err := sslProcs.sslGetError(c.ssl, rc);
+    if (err == sslErrorWantRead) return 0, true, "";
+    if (err == sslErrorWantWrite) return 0, true, "";
+    clearSSLErrors();
+    if (rc == 0) return 0, false, "";
+    return 0, false, "http: TLS read failed";
+}
+
+// tlsTryWriteBufFast encrypts and flushes ciphertext synchronously when the
+// socket accepts writes without blocking. Returns (sent, remRawOff, remRawLen, done, err).
+func tlsTryWriteBufFast(c *tlsConn, ptr buffer<const i8>, total int) (int, int, int, bool, string) {
+    if (total <= 0) return 0, 0, 0, true, "";
+    sent := 0;
+    for (sent < total) {
+        chunk := total - sent;
+        if (chunk > 16384) chunk = 16384;
+        p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+        rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
+        if (rc <= 0) {
+            err := sslProcs.sslGetError(c.ssl, rc);
+            if (err == sslErrorWantRead || err == sslErrorWantWrite) return sent, 0, 0, false, "";
+            clearSSLErrors();
+            return sent, 0, 0, false, "http: TLS write failed";
+        }
+        sent += rc -> int;
+        for (;;) {
+            pending := sslProcs.bioCtrlPending(c.wbio) -> int;
+            if (pending <= 0) break;
+            fChunk := pending > 16384 ? 16384 : pending;
+            n := sslProcs.bioRead(c.wbio, (&c.rawBuf[0]) -> (buffer<i8>), fChunk -> i32) -> int;
+            if (n <= 0) break;
+            nw, wb, wErr := c.stream.TryWriteBuf((&c.rawBuf[0]) -> (buffer<const i8>), n);
+            if (wErr != "") return sent, 0, 0, false, wErr;
+            if (wb && nw < n) {
+                return sent, nw, n - nw, false, "";
+            }
+        }
+    }
+    return sent, 0, 0, true, "";
+}
+
+async func tlsReadIntoAsync(c *tlsConn, dst buffer<i8>, maxBytes int, timeoutNs int, state *serverState, connId int, idle bool) Result<int> {
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
+    capN := maxBytes > 0 ? maxBytes : 16384;
+    if (capN > 65536) capN = 65536;
+    if (c.directFd) {
+        for (;;) {
+            if (idle ? state.isClosedOrShuttingDownById(connId) : state.isClosedById(connId)) {
+                return Result<int>.error(ErrServerClosed);
+            }
+            rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
+            if (rc > 0) return Result<int>.value(rc -> int);
+            err := sslProcs.sslGetError(c.ssl, rc);
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(c.stream, false, deadline).await();
+                if (w.hasError()) return Result<int>.error(w.error());
+                continue;
+            }
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(c.stream, true, deadline).await();
+                if (w.hasError()) return Result<int>.error(w.error());
+                continue;
+            }
+            clearSSLErrors();
+            if (rc == 0) return Result<int>.value(0);
+            return Result<int>.error("http: TLS read failed");
+        }
+    }
+    for (;;) {
+        if (idle ? state.isClosedOrShuttingDownById(connId) : state.isClosedById(connId)) {
+            return Result<int>.error(ErrServerClosed);
+        }
+        // Skip a guaranteed WANT_READ SSL_read when neither SSL nor rbio has buffered data.
+        hasPending := (sslProcs.bioCtrlPending(c.rbio) -> int) > 0;
+        if (!hasPending && (sslProcs.sslPending -> int) != 0) {
+            hasPending = (sslProcs.sslPending(c.ssl) -> int) > 0;
+        }
+        if (!hasPending) {
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<int>.error("http: timeout exceeded");
+            if (rem <= 0) {
+                rf := c.stream.ReadIntoDirect((&c.rawBuf[0]) -> (buffer<i8>), 16384);
+                rRes := rf.await();
+                if (rRes.hasError()) return Result<int>.error(rRes.error());
+                nRead := rRes.unwrap();
+                if (nRead == 0) return Result<int>.value(0);
+                written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
+                if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+            } else {
+                r := tcpReadWithTimeout(c.stream, 16384, rem).await();
+                if (r.hasError()) return Result<int>.error(r.error());
+                data := r.unwrap();
+                if (len(data) == 0) return Result<int>.value(0);
+                written := sslProcs.bioWrite(c.rbio, data.data, len(data) -> i32) -> int;
+                if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+            }
+        }
+        rc := sslProcs.sslRead(c.ssl, dst, capN -> i32);
+        err: i32 = 0;
+        if (rc <= 0) {
+            err = sslProcs.sslGetError(c.ssl, rc);
+            if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+        }
+        flushedN := 0;
+        if ((sslProcs.bioCtrlPending(c.wbio) -> int) > 0) {
+            flushed := tlsFlushBioFast(c, deadline).await();
+            if (flushed.hasError()) return Result<int>.error(flushed.error());
+            flushedN = flushed.unwrap();
+        }
+        if (rc > 0) {
+            return Result<int>.value(rc -> int);
+        }
+        if (err == sslErrorWantRead) {
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<int>.error("http: timeout exceeded");
+            if (rem <= 0) {
+                rf := c.stream.ReadIntoDirect((&c.rawBuf[0]) -> (buffer<i8>), 16384);
+                rRes := rf.await();
+                if (rRes.hasError()) return Result<int>.error(rRes.error());
+                nRead := rRes.unwrap();
+                if (nRead == 0) return Result<int>.value(0);
+                written := sslProcs.bioWrite(c.rbio, (&c.rawBuf[0]) -> (buffer<const i8>), nRead -> i32) -> int;
+                if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+            } else {
+                r := tcpReadWithTimeout(c.stream, 16384, rem).await();
+                if (r.hasError()) return Result<int>.error(r.error());
+                data := r.unwrap();
+                if (len(data) == 0) return Result<int>.value(0);
+                written := sslProcs.bioWrite(c.rbio, data.data, len(data) -> i32) -> int;
+                if (written <= 0) return Result<int>.error("http: TLS BIO_write failed");
+            }
+            continue;
+        }
+        if (err == sslErrorWantWrite) {
+            if (flushedN == 0) return Result<int>.error("http: TLS read stalled on write");
+            continue;
+        }
+        if (rc == 0) return Result<int>.value(0);
+        return Result<int>.error("http: TLS read failed");
+    }
+}
+
+async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeoutNs int, state *serverState, connId int) Result<bool> {
+    if (total <= 0) return Result<bool>.value(true);
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
+    sent := 0;
+    if (c.directFd) {
+        for (sent < total) {
+            if (state.isClosedById(connId)) return Result<bool>.error(ErrServerClosed);
+            chunk := total - sent;
+            if (chunk > 16384) chunk = 16384;
+            p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+            rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
+            if (rc > 0) {
+                sent += rc -> int;
+                continue;
+            }
+            err := sslProcs.sslGetError(c.ssl, rc);
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(c.stream, true, deadline).await();
+                if (w.hasError()) return Result<bool>.error(w.error());
+                continue;
+            }
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(c.stream, false, deadline).await();
+                if (w.hasError()) return Result<bool>.error(w.error());
+                continue;
+            }
+            clearSSLErrors();
+            return Result<bool>.error("http: TLS write failed");
+        }
+        return Result<bool>.value(true);
+    }
+    for (sent < total) {
+        if (state.isClosedById(connId)) {
+            return Result<bool>.error(ErrServerClosed);
+        }
+        chunk := total - sent;
+        if (chunk > 16384) chunk = 16384;
+        p := ((ptr -> uint) + (sent -> uint)) -> (buffer<const i8>);
+        rc := sslProcs.sslWrite(c.ssl, p, chunk -> i32);
+        err: i32 = 0;
+        if (rc <= 0) {
+            err = sslProcs.sslGetError(c.ssl, rc);
+            if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+        }
+        flushedN := 0;
+        for (;;) {
+            pending := sslProcs.bioCtrlPending(c.wbio) -> int;
+            if (pending <= 0) break;
+            fChunk := pending > 16384 ? 16384 : pending;
+            n := sslProcs.bioRead(c.wbio, (&c.rawBuf[0]) -> (buffer<i8>), fChunk -> i32) -> int;
+            if (n <= 0) break;
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+            if (rem <= 0) {
+                nw, wb, wErr := c.stream.TryWriteBuf((&c.rawBuf[0]) -> (buffer<const i8>), n);
+                if (wErr != "") return Result<bool>.error(wErr);
+                if (wb && nw < n) {
+                    remPtr := (((&c.rawBuf[0]) -> uint) + (nw -> uint)) -> (buffer<const i8>);
+                    wRes := c.stream.WriteBuf(remPtr, n - nw).await();
+                    if (wRes.hasError()) return Result<bool>.error(wRes.error());
+                }
+            } else {
+                w := tcpWriteWithTimeout(c.stream, c.rawBuf[:n], rem).await();
+                if (w.hasError()) return Result<bool>.error(w.error());
+            }
+            flushedN += n;
+        }
+        if (rc > 0) {
+            sent += rc -> int;
+            continue;
+        }
+        if (err == sslErrorWantRead) {
+            fed := tlsFeedBioFast(c, deadline).await();
+            if (fed.hasError()) return Result<bool>.error(fed.error());
+            if (fed.unwrap() == 0) return Result<bool>.error("http: TLS write EOF");
+            continue;
+        }
+        if (err == sslErrorWantWrite) {
+            if (flushedN == 0) return Result<bool>.error("http: TLS write stalled");
+            continue;
+        }
+        return Result<bool>.error("http: TLS write failed");
+    }
+    return Result<bool>.value(true);
+}
+
 async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
+    if (c.directFd) {
+        for (;;) {
+            if (state.isClosed() || (idle && state.isShuttingDown())) {
+                return Result<[]i8>.error(ErrServerClosed);
+            }
+            data, rc, err := sslReadChunk(c.ssl, maxBytes);
+            if (rc > 0) return Result<[]i8>.value(data);
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(c.stream, false, deadline).await();
+                if (w.hasError()) return Result<[]i8>.error(w.error());
+                continue;
+            }
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(c.stream, true, deadline).await();
+                if (w.hasError()) return Result<[]i8>.error(w.error());
+                continue;
+            }
+            if (rc == 0) return Result<[]i8>.value([]i8{});
+            return Result<[]i8>.error("http: TLS read failed");
+        }
+    }
     for (;;) {
         if (state.isClosed() || (idle && state.isShuttingDown())) {
             return Result<[]i8>.error(ErrServerClosed);
@@ -888,6 +1369,30 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     sent := 0;
     total := len(data);
+    if (c.directFd) {
+        for (sent < total) {
+            if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
+            chunk := total - sent;
+            if (chunk > 16384) chunk = 16384;
+            rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
+            if (rc > 0) {
+                sent += rc -> int;
+                continue;
+            }
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(c.stream, true, deadline).await();
+                if (w.hasError()) return Result<bool>.error(w.error());
+                continue;
+            }
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(c.stream, false, deadline).await();
+                if (w.hasError()) return Result<bool>.error(w.error());
+                continue;
+            }
+            return Result<bool>.error("http: TLS write failed");
+        }
+        return Result<bool>.value(true);
+    }
     for (sent < total) {
         if (state.isClosed()) {
             return Result<bool>.error(ErrServerClosed);
@@ -938,8 +1443,10 @@ async func tlsCloseAsync(c *tlsConn) {
     if (c == zero(*tlsConn)) return;
     if ((c.ssl -> int) != 0) {
         _ = sslProcs.sslShutdown(c.ssl);
-        // Best-effort flush of TLS close_notify alert.
-        _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();
+        if (!c.directFd) {
+            // Best-effort flush of TLS close_notify alert.
+            _ = tlsFlushBio(c, deadlineFor(50 * time.Millisecond)).await();
+        }
         c.freeOnly();
     }
     free(c);

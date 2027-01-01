@@ -2,15 +2,35 @@ package http;
 
 import "io";
 
-struct Header { values map[string][]string; }
+struct headerPair {
+    key string;
+    value string;
+}
+
+struct Header {
+    @private ct string;
+    @private host string;
+    @private k1 string;
+    @private v1 string;
+    @private items []headerPair;
+}
 // lower returns s with ASCII letters in lower case.
 func lower(s string) string {
+    n := len(s);
     hasUpper := false;
-    for (i := 0; i < len(s); i++) {
+    for (i := 0; i < n; i++) {
         c := s[i];
         if (c >= 'A' && c <= 'Z') { hasUpper = true; break; }
     }
     if (!hasUpper) return s;
+    if (n <= 64) {
+        buf: [64]i8;
+        for (i := 0; i < n; i++) {
+            c := s[i];
+            buf[i] = (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+        }
+        return buf[:n] -> string;
+    }
     bytes := s -> []i8;
     for (i := 0; i < len(bytes); i++) { if (bytes[i] >= 'A' && bytes[i] <= 'Z') bytes[i] += 32; }
     return bytes -> string;
@@ -43,46 +63,156 @@ func indexFrom(s string, needle string, start int) int {
 func index(s string, needle string) int {
     return indexFrom(s, needle, 0);
 }
-// headerGet reads the first value of key without copying the Header map.
-func headerGet(h *Header, key string) string {
-    values, ok := h.values[lower(key)];
-    if (!ok || len(values) == 0) return "";
-    return values[0];
+func lowerHeaderKey(key string) string {
+    switch (len(key)) {
+    case 4:
+        if (key == "Host" || key == "host") return "host";
+    case 6:
+        if (key == "Accept" || key == "accept") return "accept";
+        if (key == "Cookie" || key == "cookie") return "cookie";
+    case 10:
+        if (key == "Connection" || key == "connection") return "connection";
+        if (key == "User-Agent" || key == "user-agent") return "user-agent";
+    case 12:
+        if (key == "Content-Type" || key == "content-type") return "content-type";
+    case 13:
+        if (key == "Authorization" || key == "authorization") return "authorization";
+    case 14:
+        if (key == "Content-Length" || key == "content-length") return "content-length";
+    case 15:
+        if (key == "Accept-Encoding" || key == "accept-encoding") return "accept-encoding";
+    case 17:
+        if (key == "Transfer-Encoding" || key == "transfer-encoding") return "transfer-encoding";
+    }
+    return lower(key);
 }
-// headerValues reads all values of key without copying the Header map.
+// headerGet reads the first value of key without copying the Header.
+func headerGet(h *Header, key string) string {
+    k := lowerHeaderKey(key);
+    if (k == "content-type" && h.ct != "") return h.ct;
+    if (k == "host" && h.host != "") return h.host;
+    if (h.k1 != "" && h.k1 == k) return h.v1;
+    for (i := 0; i < len(h.items); i++) {
+        if (h.items[i].key == k) return h.items[i].value;
+    }
+    return "";
+}
+// headerValues reads all values of key without copying the Header.
 func headerValues(h *Header, key string) []string {
-    values, ok := h.values[lower(key)];
-    if (!ok) return []string{};
-    return values;
+    k := lowerHeaderKey(key);
+    out := []string{};
+    if (k == "content-type" && h.ct != "") out.append(h.ct);
+    if (k == "host" && h.host != "") out.append(h.host);
+    if (h.k1 != "" && h.k1 == k) out.append(h.v1);
+    for (i := 0; i < len(h.items); i++) {
+        if (h.items[i].key == k) out.append(h.items[i].value);
+    }
+    return out;
 }
 // Set replaces the values of key with value. Keys ignore case.
-func (h *Header) Set(key string, value string) { h.values[lower(key)] = []string{value}; }
+func (h *Header) Set(key string, value string) {
+    k := lowerHeaderKey(key);
+    if (k == "content-type" || k == "host") {
+        if (k == "content-type") h.ct = value;
+        else h.host = value;
+        if (h.k1 == k) { h.k1 = ""; h.v1 = ""; }
+        if (len(h.items) > 0) {
+            out := 0;
+            for (i := 0; i < len(h.items); i++) {
+                if (h.items[i].key != k) {
+                    if (out != i) h.items[out] = h.items[i];
+                    out++;
+                }
+            }
+            if (out < len(h.items)) h.items = h.items[:out];
+        }
+        return;
+    }
+    if (len(h.items) == 0 && (h.k1 == "" || h.k1 == k)) {
+        h.k1 = k;
+        h.v1 = value;
+        return;
+    }
+    found := -1;
+    if (h.k1 == k) {
+        h.v1 = value;
+        found = 0;
+    }
+    out := 0;
+    for (i := 0; i < len(h.items); i++) {
+        if (h.items[i].key == k) {
+            if (found < 0) {
+                found = out;
+                h.items[out] = headerPair{k, value};
+                out++;
+            }
+        } else {
+            if (out != i) h.items[out] = h.items[i];
+            out++;
+        }
+    }
+    if (out < len(h.items)) h.items = h.items[:out];
+    if (found < 0) {
+        if (h.k1 == "") {
+            h.k1 = k;
+            h.v1 = value;
+        } else {
+            h.items.append(headerPair{k, value});
+        }
+    }
+}
 // Add appends value to the values of key.
 func (h *Header) Add(key string, value string) {
-    k := lower(key); values, ok := h.values[k];
-    if (!ok) values = []string{};
-    values.append(value); h.values[k] = values;
+    k := lowerHeaderKey(key);
+    if (k == "content-type" && h.ct == "" && h.k1 == "" && len(h.items) == 0) {
+        h.ct = value;
+        return;
+    }
+    if (k == "host" && h.host == "" && h.k1 == "" && len(h.items) == 0) {
+        h.host = value;
+        return;
+    }
+    if (h.k1 == "" && len(h.items) == 0) {
+        h.k1 = k;
+        h.v1 = value;
+        return;
+    }
+    h.items.append(headerPair{k, value});
 }
 // Get returns the first value of key, or an empty string.
 func (h Header) Get(key string) string {
-    values, ok := h.values[lower(key)];
-    if (!ok || len(values) == 0) return "";
-    return values[0];
+    return headerGet(&h, key);
 }
 // Lookup returns the first value of key if present.
 func (h Header) Lookup(key string) Optional<string> {
-    values, ok := h.values[lower(key)];
-    if (!ok || len(values) == 0) return .none;
-    return .value(values[0]);
+    k := lowerHeaderKey(key);
+    if (k == "content-type" && h.ct != "") return .value(h.ct);
+    if (k == "host" && h.host != "") return .value(h.host);
+    if (h.k1 != "" && h.k1 == k) return .value(h.v1);
+    for (i := 0; i < len(h.items); i++) {
+        if (h.items[i].key == k) return .value(h.items[i].value);
+    }
+    return .none;
 }
 // Values returns every value of key.
 func (h Header) Values(key string) []string {
-    values, ok := h.values[lower(key)];
-    if (!ok) return []string{};
-    return values;
+    return headerValues(&h, key);
 }
 // Del removes every value of key.
-func (h *Header) Del(key string) { delete(h.values, lower(key)); }
+func (h *Header) Del(key string) {
+    k := lowerHeaderKey(key);
+    if (k == "content-type") h.ct = "";
+    if (k == "host") h.host = "";
+    if (h.k1 == k) { h.k1 = ""; h.v1 = ""; }
+    out := 0;
+    for (i := 0; i < len(h.items); i++) {
+        if (h.items[i].key != k) {
+            if (out != i) h.items[out] = h.items[i];
+            out++;
+        }
+    }
+    if (out < len(h.items)) h.items = h.items[:out];
+}
 
 // TLSVersion selects a TLS protocol version.
 enum TLSVersion {
@@ -150,23 +280,29 @@ struct Request {
     Path string;
     RawQuery string;
     TLS Optional<ConnectionState>;
-    @private pathValues map[string]string;
+    @private p0k string;
+    @private p0v string;
+    @private pathValues []headerPair;
     @private origPath string;
     @private cleanupReqs []*Request;
 }
 
 // PathValue returns the value for a named wildcard segment matched by Router.
 func (r *Request) PathValue(name string) Optional<string> {
-    val, ok := r.pathValues[name];
-    if (!ok) return .none;
-    return .value(val);
+    if (r.p0k != "" && r.p0k == name) return .value(r.p0v);
+    for (i := 0; i < len(r.pathValues); i++) {
+        if (r.pathValues[i].key == name) return .value(r.pathValues[i].value);
+    }
+    return .none;
 }
 
 // PathParam returns the value for a named path segment, or an error if missing.
 func (r *Request) PathParam(name string) Result<string> {
-    val, ok := r.pathValues[name];
-    if (!ok) return Result<string>.error("http: missing path parameter " + name);
-    return Result<string>.value(val);
+    if (r.p0k != "" && r.p0k == name) return Result<string>.value(r.p0v);
+    for (i := 0; i < len(r.pathValues); i++) {
+        if (r.pathValues[i].key == name) return Result<string>.value(r.pathValues[i].value);
+    }
+    return Result<string>.error("http: missing path parameter " + name);
 }
 
 // BearerToken extracts the token from an "Authorization: Bearer <token>" header.
@@ -250,6 +386,7 @@ struct Response {
     Body string;
     TLS Optional<ConnectionState>;
     @private stream Optional<func(*BodyWriter) Future<void>>;
+    @private staticBody *string;
 }
 
 // Cookies parses and returns the cookies set in Set-Cookie response headers.
@@ -425,13 +562,26 @@ func (c Client) doOnce(request Request, deadline int) Result<Response> {
         }
     }
     wire := request.Method + " " + reqTarget + " HTTP/1.1\r\nHost: " + t.authority + "\r\nConnection: close\r\nContent-Length: " + io.Sprint(len(request.Body)) + "\r\n";
-    for (key, values := range request.Header.values) {
+    if (request.Header.host != "") return Result<Response>.error("http: reserved framing header");
+    if (request.Header.ct != "") {
+        if (!safeValue(request.Header.ct)) return Result<Response>.error("http: invalid header value");
+        wire += "content-type: " + request.Header.ct + "\r\n";
+    }
+    if (request.Header.k1 != "") {
+        key := request.Header.k1;
+        value := request.Header.v1;
         if (!token(key)) return Result<Response>.error("http: invalid header name");
         if (key == "host" || key == "connection" || key == "content-length" || key == "transfer-encoding") return Result<Response>.error("http: reserved framing header");
-        for (_, value := range values) {
-            if (!safeValue(value)) return Result<Response>.error("http: invalid header value");
-            wire += key + ": " + value + "\r\n";
-        }
+        if (!safeValue(value)) return Result<Response>.error("http: invalid header value");
+        wire += key + ": " + value + "\r\n";
+    }
+    for (i := 0; i < len(request.Header.items); i++) {
+        key := request.Header.items[i].key;
+        value := request.Header.items[i].value;
+        if (!token(key)) return Result<Response>.error("http: invalid header name");
+        if (key == "host" || key == "connection" || key == "content-length" || key == "transfer-encoding") return Result<Response>.error("http: reserved framing header");
+        if (!safeValue(value)) return Result<Response>.error("http: invalid header value");
+        wire += key + ": " + value + "\r\n";
     }
     // Keep the body separate: building one large string copies every body byte
     // before the native transport can observe cancellation or the deadline.
