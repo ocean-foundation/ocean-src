@@ -527,32 +527,36 @@ func delEntryLocked(fd int) {
                 unlockFdStripe(s);
                 continue;
             }
-            if (events[i].filter == evfiltRead && hasReadWakersLocked(ent)) {
-                ck := reactorCleanupKey(fd, false);
-                if (ent.hasReadWaker) {
-                    if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, ck);
-                    toWake.append(ent.readWaker);
-                    ent.hasReadWaker = false;
+            if (events[i].filter == evfiltRead) {
+                if (hasReadWakersLocked(ent)) {
+                    ck := reactorCleanupKey(fd, false);
+                    if (ent.hasReadWaker) {
+                        if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, ck);
+                        toWake.append(ent.readWaker);
+                        ent.hasReadWaker = false;
+                    }
+                    for (j := 0; j < len(ent.readWakers); j++) {
+                        if (wakerNeedsCleanup(ent.readWakers[j])) runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
+                        toWake.append(ent.readWakers[j]);
+                    }
+                    if (len(ent.readWakers) > 0) ent.readWakers = []Waker{};
                 }
-                for (j := 0; j < len(ent.readWakers); j++) {
-                    if (wakerNeedsCleanup(ent.readWakers[j])) runtime.UnregisterWakerCleanup(ent.readWakers[j], ck);
-                    toWake.append(ent.readWakers[j]);
-                }
-                if (len(ent.readWakers) > 0) ent.readWakers = []Waker{};
                 ent.interest = ent.interest & (~interestRead);
             }
-            if (events[i].filter == evfiltWrite && hasWriteWakersLocked(ent)) {
-                ck := reactorCleanupKey(fd, true);
-                if (ent.hasWriteWaker) {
-                    if (wakerNeedsCleanup(ent.writeWaker)) runtime.UnregisterWakerCleanup(ent.writeWaker, ck);
-                    toWake.append(ent.writeWaker);
-                    ent.hasWriteWaker = false;
+            if (events[i].filter == evfiltWrite) {
+                if (hasWriteWakersLocked(ent)) {
+                    ck := reactorCleanupKey(fd, true);
+                    if (ent.hasWriteWaker) {
+                        if (wakerNeedsCleanup(ent.writeWaker)) runtime.UnregisterWakerCleanup(ent.writeWaker, ck);
+                        toWake.append(ent.writeWaker);
+                        ent.hasWriteWaker = false;
+                    }
+                    for (j := 0; j < len(ent.writeWakers); j++) {
+                        if (wakerNeedsCleanup(ent.writeWakers[j])) runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
+                        toWake.append(ent.writeWakers[j]);
+                    }
+                    if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
                 }
-                for (j := 0; j < len(ent.writeWakers); j++) {
-                    if (wakerNeedsCleanup(ent.writeWakers[j])) runtime.UnregisterWakerCleanup(ent.writeWakers[j], ck);
-                    toWake.append(ent.writeWakers[j]);
-                }
-                if (len(ent.writeWakers) > 0) ent.writeWakers = []Waker{};
                 ent.interest = ent.interest & (~interestWrite);
             }
             unlockFdStripe(s);
@@ -897,12 +901,20 @@ func reactorRegisterRead(fd int, w Waker) bool {
         @target(linux) {
             if (reactorShardedByRuntime && shardedReactorInited) {
                 wantShard := desiredShardForWaker(fd, w);
-                if (wantShard != ent.epShard && !hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
-                    if (ent.epMask != 0) {
-                        _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
-                        ent.epMask = 0;
+                if (wantShard != ent.epShard) {
+                    if (!hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
+                        if (ent.epMask != 0) {
+                            _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
+                            ent.epMask = 0;
+                        }
+                        ent.epShard = wantShard;
+                    } else if (ent.epShard != -2) {
+                        if (ent.epMask != 0) {
+                            _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
+                            ent.epMask = 0;
+                        }
+                        ent.epShard = -2;
                     }
-                    ent.epShard = wantShard;
                 }
             }
         }
@@ -925,11 +937,13 @@ func reactorRegisterRead(fd int, w Waker) bool {
         return false;
     }
     ent.interest = newInt;
-    if (ent.readReady) {
-        ent.readReady = false;
-        unlockFdStripe(s);
-        w.wake();
-        return true;
+    @target(linux) {
+        if (ent.readReady) {
+            ent.readReady = false;
+            unlockFdStripe(s);
+            w.wake();
+            return true;
+        }
     }
     addReadWakerLocked(ent, w);
     if (wakerNeedsCleanup(w)) {
@@ -971,12 +985,20 @@ func reactorRegisterWrite(fd int, w Waker) bool {
         @target(linux) {
             if (reactorShardedByRuntime && shardedReactorInited) {
                 wantShard := desiredShardForWaker(fd, w);
-                if (wantShard != ent.epShard && !hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
-                    if (ent.epMask != 0) {
-                        _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
-                        ent.epMask = 0;
+                if (wantShard != ent.epShard) {
+                    if (!hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
+                        if (ent.epMask != 0) {
+                            _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
+                            ent.epMask = 0;
+                        }
+                        ent.epShard = wantShard;
+                    } else if (ent.epShard != -2) {
+                        if (ent.epMask != 0) {
+                            _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
+                            ent.epMask = 0;
+                        }
+                        ent.epShard = -2;
                     }
-                    ent.epShard = wantShard;
                 }
             }
         }
@@ -999,11 +1021,13 @@ func reactorRegisterWrite(fd int, w Waker) bool {
         return false;
     }
     ent.interest = newInt;
-    if (ent.writeReady) {
-        ent.writeReady = false;
-        unlockFdStripe(s);
-        w.wake();
-        return true;
+    @target(linux) {
+        if (ent.writeReady) {
+            ent.writeReady = false;
+            unlockFdStripe(s);
+            w.wake();
+            return true;
+        }
     }
     addWriteWakerLocked(ent, w);
     if (wakerNeedsCleanup(w)) {
@@ -1101,8 +1125,10 @@ func reactorWakeAllCollect(fd int) []Waker {
     }
     ent, ok := getEntryLocked(fd);
     if (ok) {
-        ent.readReady = true;
-        ent.writeReady = true;
+        @target(linux) {
+            ent.readReady = true;
+            ent.writeReady = true;
+        }
         rck := reactorCleanupKey(fd, false);
         if (ent.hasReadWaker) {
             if (wakerNeedsCleanup(ent.readWaker)) runtime.UnregisterWakerCleanup(ent.readWaker, rck);

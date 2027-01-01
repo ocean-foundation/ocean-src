@@ -130,13 +130,13 @@ func (h *Header) Set(key string, value string) {
         }
         return;
     }
-    if (len(h.items) == 0 && (h.k1 == "" || h.k1 == k)) {
+    if (k != "" && len(h.items) == 0 && (h.k1 == "" || h.k1 == k)) {
         h.k1 = k;
         h.v1 = value;
         return;
     }
     found := -1;
-    if (h.k1 == k) {
+    if (k != "" && h.k1 == k) {
         h.v1 = value;
         found = 0;
     }
