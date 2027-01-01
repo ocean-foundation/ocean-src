@@ -155,7 +155,7 @@ func (h *Header) Set(key string, value string) {
     }
     if (out < len(h.items)) h.items = h.items[:out];
     if (found < 0) {
-        if (h.k1 == "") {
+        if (k != "" && h.k1 == "") {
             h.k1 = k;
             h.v1 = value;
         } else {
@@ -176,7 +176,7 @@ func (h *Header) Add(key string, value string) {
         h.hasHost = true;
         return;
     }
-    if (h.k1 == "" && len(h.items) == 0) {
+    if (k != "" && h.k1 == "" && len(h.items) == 0) {
         h.k1 = k;
         h.v1 = value;
         return;

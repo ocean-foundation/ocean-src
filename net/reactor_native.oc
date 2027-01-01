@@ -895,11 +895,8 @@ func reactorRegisterRead(fd int, w Waker) bool {
         setEntryLocked(fd, ent);
     } else {
         @target(linux) {
-            // If an earlier registration used a wrapped waker (e.g. asyncio.Timeout during
-            // TLS handshake) that fell back to fd&3, migrate the fd to the owning worker's
-            // epoll shard once a direct worker waker (tag == 1) registers.
-            if (reactorShardedByRuntime && shardedReactorInited && (((w.data -> int) -> uint) >> 60) == 1) {
-                wantShard := ((w.data -> int) & 3) -> i32;
+            if (reactorShardedByRuntime && shardedReactorInited) {
+                wantShard := desiredShardForWaker(fd, w);
                 if (wantShard != ent.epShard && !hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
                     if (ent.epMask != 0) {
                         _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));
@@ -972,11 +969,8 @@ func reactorRegisterWrite(fd int, w Waker) bool {
         setEntryLocked(fd, ent);
     } else {
         @target(linux) {
-            // If an earlier registration used a wrapped waker (e.g. asyncio.Timeout during
-            // TLS handshake) that fell back to fd&3, migrate the fd to the owning worker's
-            // epoll shard once a direct worker waker (tag == 1) registers.
-            if (reactorShardedByRuntime && shardedReactorInited && (((w.data -> int) -> uint) >> 60) == 1) {
-                wantShard := ((w.data -> int) & 3) -> i32;
+            if (reactorShardedByRuntime && shardedReactorInited) {
+                wantShard := desiredShardForWaker(fd, w);
                 if (wantShard != ent.epShard && !hasReadWakersLocked(ent) && !hasWriteWakersLocked(ent)) {
                     if (ent.epMask != 0) {
                         _ = extern.epoll_ctl(epollFdForShard(ent.epShard), epollCtlDel, fd -> i32, zero(*void));

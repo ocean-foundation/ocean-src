@@ -226,6 +226,9 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.errPeekLastError = &extern.ERR_peek_last_error;
         sslProcs.errClearError = &extern.ERR_clear_error;
         sslProcs.opensslVersion = &extern.OpenSSL_version;
+        @target(linux, macos) {
+            _ = extern.signal(13, 1 -> (*void));
+        }
         sslProcs.loaded = true;
         return true;
     }
@@ -441,6 +444,9 @@ func loadOpenSSL() bool {
         pErrClear := lookupCryptoSym(handle, cryptoHandle, "ERR_clear_error");
         if ((pErrClear -> int) != 0) sslProcs.errClearError = pErrClear -> (extern func() void);
 
+        @target(linux, macos) {
+            _ = extern.signal(13, 1 -> (*void));
+        }
         sslProcs.loaded = true;
         return true;
     }
@@ -671,15 +677,6 @@ func (c *tlsServerContext) close() {
 @target(linux, macos) {
     extern *void signal(i32 sig, *void handler);
 }
-sigPipeIgnored: bool;
-
-func ignoreSigPipeOnce() {
-    @target(linux, macos) {
-        if (sigPipeIgnored) return;
-        _ = extern.signal(13, 1 -> (*void));
-        sigPipeIgnored = true;
-    }
-}
 
 struct tlsConn {
     stream net.TcpStream;
@@ -860,7 +857,6 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
 
     rawFd := stream.RawFd();
     if (rawFd >= 0 && (sslProcs.sslSetFd -> int) != 0) {
-        ignoreSigPipeOnce();
         if (sslProcs.sslSetFd(ssl, rawFd -> i32) == 1) {
             conn.directFd = true;
             if ((sslProcs.sslSetReadAhead -> int) != 0) {
