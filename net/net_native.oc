@@ -954,6 +954,7 @@ func (f *WaitReadyFuture) poll(cx *Context) Poll<bool> {
         pfd := posixPollFd{fd: fd -> i32, events: f.write ? (4 -> i16) : (1 -> i16), revents: 0};
         if (extern.poll(&pfd, 1, 0) > 0 && pfd.revents != 0) {
             reactorRemoveWaker(fd, w, f.write);
+            if (wakerNeedsCleanup(w)) runtime.UnregisterWakerCleanup(w, reactorCleanupKey(fd, f.write));
             unlockStripe(stripe);
             cx.ioCalls++;
             return Poll<bool>.ready(true);
