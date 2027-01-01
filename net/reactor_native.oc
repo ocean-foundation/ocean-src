@@ -312,7 +312,7 @@ func delEntryLocked(fd int) {
     }
 
     func osReactorUnparkShard(shard int) {
-        if (shard < 0 || shard >= 4 || !reactorShardedByRuntime || !shardedReactorInited) return;
+        if (shard < 0 || shard >= 4 || !shardedReactorInited) return;
         b: buffer<i8, 1>;
         b[0] = 1;
         _ = extern.write(shardWakeWriteFds[shard], b, 1);
@@ -415,7 +415,7 @@ func delEntryLocked(fd int) {
     }
 
     func osReactorWaitShard(shard int, timeoutMs i32) {
-        if (shard < 0 || shard >= 4 || !reactorShardedByRuntime || !shardedReactorInited) return;
+        if (shard < 0 || shard >= 4 || !shardedReactorInited) return;
         osReactorWaitOn(shardEpFds[shard], shardWakeReadFds[shard], timeoutMs);
     }
 

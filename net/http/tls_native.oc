@@ -4,6 +4,7 @@ package http;
 import "asyncio";
 import "net";
 import "os";
+import "runtime";
 import "sync";
 import "time";
 
@@ -1007,6 +1008,11 @@ struct tlsReadDirectFuture {
 }
 
 func (f *tlsReadDirectFuture) poll(cx *Context) Poll<int> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<int>.pending;
+    }
     clearSSLErrors();
     rc := sslProcs.sslRead(f.c.ssl, f.dst, f.capN);
     if (rc > 0) {
