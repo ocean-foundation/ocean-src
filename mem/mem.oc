@@ -19,16 +19,28 @@ func Copy(src *const void, dest *void, bytes int) {
         return;
     }
 
+    copyFallback(src, dest, bytes);
+}
+
+func copyFallback(src *const void, dest *void, bytes int) {
     source := src -> (buffer<const u8>);
     destination := dest -> (buffer<u8>);
+    srcAddr := src -> uint;
+    destAddr := dest -> uint;
     // Address order avoids computing an end address that could overflow.
-    if ((dest -> uint) > (src -> uint)) {
+    if (destAddr > srcAddr) {
         i := bytes;
-        for (i >= 8) {
-            i -= 8;
-            sp := ((src -> uint) + (i -> uint)) -> (*const u64);
-            dp := ((dest -> uint) + (i -> uint)) -> (*u64);
-            *dp = *sp;
+        if ((srcAddr & 7) == (destAddr & 7)) {
+            for (i > 0 && ((srcAddr + (i -> uint)) & 7) != 0) {
+                i--;
+                destination[i] = source[i];
+            }
+            for (i >= 8) {
+                i -= 8;
+                sp := (srcAddr + (i -> uint)) -> (*const u64);
+                dp := (destAddr + (i -> uint)) -> (*u64);
+                *dp = *sp;
+            }
         }
         for (i > 0) {
             i--;
@@ -36,11 +48,17 @@ func Copy(src *const void, dest *void, bytes int) {
         }
     } else {
         i := 0;
-        for (i + 8 <= bytes) {
-            sp := ((src -> uint) + (i -> uint)) -> (*const u64);
-            dp := ((dest -> uint) + (i -> uint)) -> (*u64);
-            *dp = *sp;
-            i += 8;
+        if ((srcAddr & 7) == (destAddr & 7)) {
+            for (i < bytes && ((srcAddr + (i -> uint)) & 7) != 0) {
+                destination[i] = source[i];
+                i++;
+            }
+            for (bytes - i >= 8) {
+                sp := (srcAddr + (i -> uint)) -> (*const u64);
+                dp := (destAddr + (i -> uint)) -> (*u64);
+                *dp = *sp;
+                i += 8;
+            }
         }
         for (i < bytes) {
             destination[i] = source[i];
@@ -60,14 +78,28 @@ func Compare(a *const void, b *const void, bytes int) int {
         return extern.memcmp(a, b, bytes -> uint) -> int;
     }
 
+    return compareFallback(a, b, bytes);
+}
+
+func compareFallback(a *const void, b *const void, bytes int) int {
     pa := a -> (buffer<const u8>);
     pb := b -> (buffer<const u8>);
+    aAddr := a -> uint;
+    bAddr := b -> uint;
     i := 0;
-    for (i + 8 <= bytes) {
-        wa := *(((a -> uint) + (i -> uint)) -> (*const u64));
-        wb := *(((b -> uint) + (i -> uint)) -> (*const u64));
-        if (wa != wb) break;
-        i += 8;
+    if ((aAddr & 7) == (bAddr & 7)) {
+        for (i < bytes && ((aAddr + (i -> uint)) & 7) != 0) {
+            ba := pa[i];
+            bb := pb[i];
+            if (ba != bb) return (ba -> int) - (bb -> int);
+            i++;
+        }
+        for (bytes - i >= 8) {
+            wa := *((aAddr + (i -> uint)) -> (*const u64));
+            wb := *((bAddr + (i -> uint)) -> (*const u64));
+            if (wa != wb) break;
+            i += 8;
+        }
     }
     for (i < bytes) {
         ba := pa[i];
@@ -88,7 +120,7 @@ func Equal(a *const void, b *const void, bytes int) bool {
         return extern.memcmp(a, b, bytes -> uint) == 0;
     }
 
-    return Compare(a, b, bytes) == 0;
+    return compareFallback(a, b, bytes) == 0;
 }
 
 // Set fills bytes bytes starting at dest with value.
@@ -102,14 +134,25 @@ func Set(dest *void, value u8, bytes int) {
         return;
     }
 
-    word := (value -> u64) * 0x0101010101010101;
-    i := 0;
-    for (i + 8 <= bytes) {
-        dp := ((dest -> uint) + (i -> uint)) -> (*u64);
-        *dp = word;
-        i += 8;
-    }
+    setFallback(dest, value, bytes);
+}
+
+func setFallback(dest *void, value u8, bytes int) {
     destination := dest -> (buffer<u8>);
+    destAddr := dest -> uint;
+    i := 0;
+    for (i < bytes && ((destAddr + (i -> uint)) & 7) != 0) {
+        destination[i] = value;
+        i++;
+    }
+    if (bytes - i >= 8) {
+        word := (value -> u64) * 0x0101010101010101;
+        for (bytes - i >= 8) {
+            dp := (destAddr + (i -> uint)) -> (*u64);
+            *dp = word;
+            i += 8;
+        }
+    }
     for (i < bytes) {
         destination[i] = value;
         i++;
@@ -137,6 +180,10 @@ func IndexByte(src *const void, value u8, bytes int) int {
         return ((found -> uint) - (src -> uint)) -> int;
     }
 
+    return indexByteFallback(src, value, bytes);
+}
+
+func indexByteFallback(src *const void, value u8, bytes int) int {
     source := src -> (buffer<const u8>);
     for (i := 0; i < bytes; i++) {
         if (source[i] == value) return i;
@@ -165,17 +212,27 @@ func Swap(a *void, b *void, bytes int) {
     if (bytes < 0) return panic "mem.Swap requires a nonnegative byte count";
     if (bytes == 0 || (a -> uint) == (b -> uint)) return;
 
-    i := 0;
-    for (i + 8 <= bytes) {
-        pa := ((a -> uint) + (i -> uint)) -> (*u64);
-        pb := ((b -> uint) + (i -> uint)) -> (*u64);
-        tmp := *pa;
-        *pa = *pb;
-        *pb = tmp;
-        i += 8;
-    }
     ba := a -> (buffer<u8>);
     bb := b -> (buffer<u8>);
+    aAddr := a -> uint;
+    bAddr := b -> uint;
+    i := 0;
+    if ((aAddr & 7) == (bAddr & 7)) {
+        for (i < bytes && ((aAddr + (i -> uint)) & 7) != 0) {
+            tmp := ba[i];
+            ba[i] = bb[i];
+            bb[i] = tmp;
+            i++;
+        }
+        for (bytes - i >= 8) {
+            pa := (aAddr + (i -> uint)) -> (*u64);
+            pb := (bAddr + (i -> uint)) -> (*u64);
+            tmp := *pa;
+            *pa = *pb;
+            *pb = tmp;
+            i += 8;
+        }
+    }
     for (i < bytes) {
         tmp := ba[i];
         ba[i] = bb[i];

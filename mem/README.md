@@ -1,8 +1,10 @@
 # mem
 
-Low-level raw byte operations backed by platform SIMD primitives (`memmove`,
-`memcmp`, `memset`, `memchr`) on native targets and 64-bit word loops on
-WebAssembly and bare-metal targets. None of these functions allocate memory.
+Low-level raw byte operations backed by platform C library primitives
+(`memmove`, `memcmp`, `memset`, `memchr`) for `Copy`, `Compare`, `Equal`,
+`Set`, `Zero`, and `IndexByte` on native targets, with portable aligned
+64-bit word and byte loops on WebAssembly/bare-metal targets and for
+`LastIndexByte` and `Swap`. None of these functions allocate memory.
 
 - `Copy(src *const void, dest *void, bytes int)` — copies `bytes` bytes from `src` to `dest` (overlap-safe).
 - `Compare(a *const void, b *const void, bytes int) int` — unsigned lexicographical comparison (`< 0`, `0`, or `> 0`).
