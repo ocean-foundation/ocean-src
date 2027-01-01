@@ -208,6 +208,10 @@ runQueue: []*taskNode = []*taskNode{};
 runHead: int = 0;
 
 func pushRunQueueLocked(node *taskNode) {
+    if (runHead < len(runQueue)) {
+        runQueue.append(node);
+        return;
+    }
     if (runRingCount < 4096) {
         runRing[runRingTail] = node;
         runRingTail = (runRingTail + 1) & 4095;
@@ -292,6 +296,10 @@ func SetShardedIoDriver(driver IoShardDriver) bool {
 }
 
 func pushShardLocked(ws *workerShard, node *taskNode) {
+    if (ws.overflowHead < len(ws.overflow)) {
+        ws.overflow.append(node);
+        return;
+    }
     if (ws.count < 2048) {
         ws.ring[ws.tail] = node;
         ws.tail = (ws.tail + 1) & 2047;

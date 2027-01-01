@@ -1095,6 +1095,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
         if (resPtr.stream.hasValue()) {
             keep := serveStreamingResponse(conn, cfg, state, req, resPtr, keepAlive).await();
             if (!keep) break;
+            if (req.Body != "") req.Body = "";
+            *resPtr = Response{};
             firstReq = false;
             continue;
         }
@@ -1192,6 +1194,8 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
             }
         }
         if (!finalKeep) break;
+        if (req.Body != "") req.Body = "";
+        *resPtr = Response{};
         firstReq = false;
     }
 

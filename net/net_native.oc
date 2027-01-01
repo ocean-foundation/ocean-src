@@ -932,6 +932,10 @@ struct WaitReadyFuture {
 
 func (f *WaitReadyFuture) poll(cx *Context) Poll<bool> {
     if (f.id <= 0) return Poll<bool>.ready(false);
+    if (ioBudgetExhausted(cx)) {
+        cx.Waker().wake();
+        return Poll<bool>.pending;
+    }
     stripe := lockStripe(f.id);
     h, ok := lookupSockLocked(stripe, f.id);
     if (!ok || h.fd < 0) {
@@ -945,7 +949,13 @@ func (f *WaitReadyFuture) poll(cx *Context) Poll<bool> {
     }
     fd := h.fd;
     w := cx.Waker();
-    regOk := f.write ? reactorRegisterWrite(fd, w) : reactorRegisterRead(fd, w);
+    regOk := false;
+    inserted := false;
+    if (f.write) {
+        regOk, inserted = reactorRegisterWriteEx(fd, w);
+    } else {
+        regOk, inserted = reactorRegisterReadEx(fd, w);
+    }
     if (!regOk) {
         unlockStripe(stripe);
         return Poll<bool>.ready(false);
@@ -953,9 +963,12 @@ func (f *WaitReadyFuture) poll(cx *Context) Poll<bool> {
     @target(linux) {
         pfd := posixPollFd{fd: fd -> i32, events: f.write ? (4 -> i16) : (1 -> i16), revents: 0};
         if (extern.poll(&pfd, 1, 0) > 0 && pfd.revents != 0) {
-            reactorRemoveWaker(fd, w, f.write);
-            if (wakerNeedsCleanup(w)) runtime.UnregisterWakerCleanup(w, reactorCleanupKey(fd, f.write));
+            if (inserted) {
+                reactorRemoveWaker(fd, w, f.write);
+                if (wakerNeedsCleanup(w)) runtime.UnregisterWakerCleanup(w, reactorCleanupKey(fd, f.write));
+            }
             unlockStripe(stripe);
+            if (!inserted) w.wake();
             cx.ioCalls++;
             return Poll<bool>.ready(true);
         }

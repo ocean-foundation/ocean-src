@@ -43,30 +43,34 @@ func desiredShardForWaker(fd int, w Waker) i32 {
     return -2;
 }
 
-func addReadWakerLocked(ent *fdEntry, w Waker) {
+func addReadWakerLocked(ent *fdEntry, w Waker) bool {
     if (!ent.hasReadWaker) {
         ent.readWaker = w;
         ent.hasReadWaker = true;
-        return;
+        return true;
     }
     if (ent.readWaker.data == w.data) {
         ent.readWaker = w;
-        return;
+        return false;
     }
-    ent.readWakers = appendUniqueWaker(ent.readWakers, w);
+    list, inserted := appendUniqueWaker(ent.readWakers, w);
+    ent.readWakers = list;
+    return inserted;
 }
 
-func addWriteWakerLocked(ent *fdEntry, w Waker) {
+func addWriteWakerLocked(ent *fdEntry, w Waker) bool {
     if (!ent.hasWriteWaker) {
         ent.writeWaker = w;
         ent.hasWriteWaker = true;
-        return;
+        return true;
     }
     if (ent.writeWaker.data == w.data) {
         ent.writeWaker = w;
-        return;
+        return false;
     }
-    ent.writeWakers = appendUniqueWaker(ent.writeWakers, w);
+    list, inserted := appendUniqueWaker(ent.writeWakers, w);
+    ent.writeWakers = list;
+    return inserted;
 }
 
 func hasReadWakersLocked(ent *fdEntry) bool {
@@ -81,15 +85,15 @@ func wakerNeedsCleanup(w Waker) bool {
     return (w.data -> int) != 0;
 }
 
-func appendUniqueWaker(list []Waker, w Waker) []Waker {
+func appendUniqueWaker(list []Waker, w Waker) ([]Waker, bool) {
     for (i := 0; i < len(list); i++) {
         if (list[i].data == w.data) {
             list[i] = w;
-            return list;
+            return list, false;
         }
     }
     list.append(w);
-    return list;
+    return list, true;
 }
 
 reactorInitMu: sync.Mutex;
@@ -880,6 +884,11 @@ func reactorRemoveWaker(fd int, w Waker, isWrite bool) {
 }
 
 func reactorRegisterRead(fd int, w Waker) bool {
+    ok, _ := reactorRegisterReadEx(fd, w);
+    return ok;
+}
+
+func reactorRegisterReadEx(fd int, w Waker) (bool, bool) {
     spawnFallback := false;
     s := lockFdStripe(fd);
     if (!fdStripes[s].reactorReady) {
@@ -931,7 +940,7 @@ func reactorRegisterRead(fd int, w Waker) bool {
             free(ent);
         }
         unlockFdStripe(s);
-        return false;
+        return false, false;
     }
     ent.interest = newInt;
     @target(linux) {
@@ -939,11 +948,11 @@ func reactorRegisterRead(fd int, w Waker) bool {
             ent.readReady = false;
             unlockFdStripe(s);
             w.wake();
-            return true;
+            return true, false;
         }
     }
-    addReadWakerLocked(ent, w);
-    if (wakerNeedsCleanup(w)) {
+    inserted := addReadWakerLocked(ent, w);
+    if (inserted && wakerNeedsCleanup(w)) {
         fdCopy := fd;
         wCopy := w;
         runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, false), func() { reactorRemoveWaker(fdCopy, wCopy, false); });
@@ -960,10 +969,15 @@ func reactorRegisterRead(fd int, w Waker) bool {
             spawnFallbackReactorThread();
         }
     }
-    return true;
+    return true, inserted;
 }
 
 func reactorRegisterWrite(fd int, w Waker) bool {
+    ok, _ := reactorRegisterWriteEx(fd, w);
+    return ok;
+}
+
+func reactorRegisterWriteEx(fd int, w Waker) (bool, bool) {
     spawnFallback := false;
     s := lockFdStripe(fd);
     if (!fdStripes[s].reactorReady) {
@@ -1015,7 +1029,7 @@ func reactorRegisterWrite(fd int, w Waker) bool {
             free(ent);
         }
         unlockFdStripe(s);
-        return false;
+        return false, false;
     }
     ent.interest = newInt;
     @target(linux) {
@@ -1023,11 +1037,11 @@ func reactorRegisterWrite(fd int, w Waker) bool {
             ent.writeReady = false;
             unlockFdStripe(s);
             w.wake();
-            return true;
+            return true, false;
         }
     }
-    addWriteWakerLocked(ent, w);
-    if (wakerNeedsCleanup(w)) {
+    inserted := addWriteWakerLocked(ent, w);
+    if (inserted && wakerNeedsCleanup(w)) {
         fdCopy := fd;
         wCopy := w;
         runtime.RegisterWakerCleanup(w, reactorCleanupKey(fd, true), func() { reactorRemoveWaker(fdCopy, wCopy, true); });
@@ -1044,7 +1058,7 @@ func reactorRegisterWrite(fd int, w Waker) bool {
             spawnFallbackReactorThread();
         }
     }
-    return true;
+    return true, inserted;
 }
 
 func reactorDeregisterCollect(fd int) []Waker {
