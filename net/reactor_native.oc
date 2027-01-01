@@ -44,33 +44,43 @@ func desiredShardForWaker(fd int, w Waker) i32 {
 }
 
 func addReadWakerLocked(ent *fdEntry, w Waker) bool {
+    if (ent.hasReadWaker && ent.readWaker.data == w.data) {
+        ent.readWaker = w;
+        return false;
+    }
+    for (i := 0; i < len(ent.readWakers); i++) {
+        if (ent.readWakers[i].data == w.data) {
+            ent.readWakers[i] = w;
+            return false;
+        }
+    }
     if (!ent.hasReadWaker) {
         ent.readWaker = w;
         ent.hasReadWaker = true;
         return true;
     }
-    if (ent.readWaker.data == w.data) {
-        ent.readWaker = w;
-        return false;
-    }
-    list, inserted := appendUniqueWaker(ent.readWakers, w);
-    ent.readWakers = list;
-    return inserted;
+    ent.readWakers.append(w);
+    return true;
 }
 
 func addWriteWakerLocked(ent *fdEntry, w Waker) bool {
+    if (ent.hasWriteWaker && ent.writeWaker.data == w.data) {
+        ent.writeWaker = w;
+        return false;
+    }
+    for (i := 0; i < len(ent.writeWakers); i++) {
+        if (ent.writeWakers[i].data == w.data) {
+            ent.writeWakers[i] = w;
+            return false;
+        }
+    }
     if (!ent.hasWriteWaker) {
         ent.writeWaker = w;
         ent.hasWriteWaker = true;
         return true;
     }
-    if (ent.writeWaker.data == w.data) {
-        ent.writeWaker = w;
-        return false;
-    }
-    list, inserted := appendUniqueWaker(ent.writeWakers, w);
-    ent.writeWakers = list;
-    return inserted;
+    ent.writeWakers.append(w);
+    return true;
 }
 
 func hasReadWakersLocked(ent *fdEntry) bool {
@@ -722,9 +732,26 @@ func (d reactorDriver) Unpark() {
 func hasActiveInterestsLocked() bool {
     for (i := 0; i < fdStripeCount; i++) {
         fdStripes[i].mu.Lock();
-        c := fdStripes[i].count;
+        active := false;
+        if (fdStripes[i].count > 0) {
+            for (fd := i; fd < 8192; fd += fdStripeCount) {
+                ent := fastEntries[fd];
+                if (ent != zero(*fdEntry) && ent.interest != 0) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                for (_, ent := range fdStripes[i].overflow) {
+                    if (ent.interest != 0) {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+        }
         fdStripes[i].mu.Unlock();
-        if (c > 0) return true;
+        if (active) return true;
     }
     return false;
 }
