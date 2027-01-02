@@ -747,6 +747,7 @@ struct tlsConn {
     wbioFlushGen int;
     wbioWaiters []Waker;
     pendingWbio []i8;
+    writeCorrupt bool;
     refCount int;
     closing bool;
     closeWaiters []Waker;
@@ -757,13 +758,13 @@ struct tlsWbioLockFuture {
     c *tlsConn;
 }
 
-func (f *tlsWbioLockFuture) poll(cx *Context) Poll<void> {
+func (f *tlsWbioLockFuture) poll(cx *Context) Poll<bool> {
     c := f.c;
     c.sslMu.Lock();
     if (!c.wbioFlushing) {
         c.wbioFlushing = true;
         c.sslMu.Unlock();
-        return Poll<void>.ready;
+        return Poll<bool>.ready(true);
     }
     wk := cx.Waker();
     wkKey := wk.data -> int;
@@ -777,7 +778,7 @@ func (f *tlsWbioLockFuture) poll(cx *Context) Poll<void> {
     }
     if (!found) c.wbioWaiters.append(wk);
     c.sslMu.Unlock();
-    return Poll<void>.pending;
+    return Poll<bool>.pending;
 }
 
 func tlsReleaseWbioLock(c *tlsConn) {
@@ -791,11 +792,24 @@ func tlsReleaseWbioLock(c *tlsConn) {
 
 async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
     c.sslMu.Lock();
+    if (c.writeCorrupt) {
+        c.sslMu.Unlock();
+        return Result<int>.error("http: TLS write stream corrupted");
+    }
     startGen := c.wbioFlushGen;
     c.sslMu.Unlock();
-    lf := tlsWbioLockFuture{c: c};
-    lf.await();
+
     rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<int>.error("http: timeout exceeded");
+    lf := tlsWbioLockFuture{c: c};
+    if (rem > 0) {
+        lr := asyncio.Timeout<bool>(rem, lf).await();
+        if (lr.hasError()) return Result<int>.error("http: timeout exceeded");
+    } else {
+        _ = lf.await();
+    }
+
+    rem = remainingTimeoutNs(deadline);
     if (rem < 0) {
         tlsReleaseWbioLock(c);
         return Result<int>.error("http: timeout exceeded");
@@ -805,6 +819,11 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
         c.sslMu.Unlock();
         tlsReleaseWbioLock(c);
         return Result<int>.error("http: connection closed");
+    }
+    if (c.writeCorrupt) {
+        c.sslMu.Unlock();
+        tlsReleaseWbioLock(c);
+        return Result<int>.error("http: TLS write stream corrupted");
     }
     fresh := drainWbio(c.wbio);
     if (len(fresh) > 0) {
@@ -816,12 +835,16 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
     c.sslMu.Unlock();
     if (len(wbioOut) > 0) {
         fw := tcpWriteWithTimeout(c.stream, wbioOut, rem).await();
-        if (!fw.hasError()) {
-            c.sslMu.Lock();
-            c.pendingWbio = []i8{};
-            if (fw.unwrap() > 0) c.wbioFlushGen++;
-            c.sslMu.Unlock();
+        c.sslMu.Lock();
+        c.pendingWbio = []i8{};
+        if (fw.hasError()) {
+            // Do not resend ciphertext after an uncertain partial TCP write;
+            // mark the TLS write stream unusable while keeping Close cleanup intact.
+            c.writeCorrupt = true;
+        } else if (fw.unwrap() > 0) {
+            c.wbioFlushGen++;
         }
+        c.sslMu.Unlock();
         tlsReleaseWbioLock(c);
         if (fw.hasError()) return Result<int>.error(fw.error());
         return fw;
@@ -1503,10 +1526,22 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
             return Result<[]i8>.error("http: connection closed");
         }
         data, rc, err := sslReadChunk(c.ssl, maxBytes);
+        hasWbio := (sslProcs.bioCtrlPending(c.wbio) -> int) > 0 || len(c.pendingWbio) > 0;
         c.sslMu.Unlock();
-        flushedRes := tlsFlushWbioSerialized(c, deadline).await();
-        if (flushedRes.hasError()) return Result<[]i8>.error(flushedRes.error());
-        flushedN := flushedRes.unwrap();
+        // If plaintext was already obtained and no outbound TLS records are
+        // queued, return immediately without waiting on any concurrent flusher.
+        if (rc > 0 && !hasWbio) {
+            return Result<[]i8>.value(data);
+        }
+        flushedN := 0;
+        if (hasWbio) {
+            flushedRes := tlsFlushWbioSerialized(c, deadline).await();
+            if (flushedRes.hasError()) {
+                if (rc > 0) return Result<[]i8>.value(data);
+                return Result<[]i8>.error(flushedRes.error());
+            }
+            flushedN = flushedRes.unwrap();
+        }
         if (rc > 0) {
             return Result<[]i8>.value(data);
         }
@@ -1788,16 +1823,156 @@ async func tlsReleaseRef(c *tlsConn) {
     }
 }
 
+tlsCleanupTag: const int = 5 << 60;
+tlsCleanupMu: runtime.FastMutex;
+nextTlsCleanupId: int = 1;
+
+func allocTlsCleanupKey() int {
+    tlsCleanupMu.Lock();
+    id := nextTlsCleanupId;
+    nextTlsCleanupId++;
+    tlsCleanupMu.Unlock();
+    return tlsCleanupTag | id;
+}
+
+struct tlsOpCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    c *tlsConn;
+    isWrite bool;
+}
+
+func cancelTlsOp(st *tlsOpCancelState) {
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    c := st.c;
+    isW := st.isWrite;
+    st.mu.Unlock();
+    if (c != zero(*tlsConn)) {
+        c.sslMu.Lock();
+        if (isW) c.writeCorrupt = true;
+        c.closing = true;
+        stStream := c.stream;
+        c.sslMu.Unlock();
+        stStream.Shutdown();
+        c.sslMu.Lock();
+        c.refCount--;
+        toWake := []Waker{};
+        if (c.refCount <= 1 && len(c.closeWaiters) > 0) {
+            toWake = c.closeWaiters;
+            c.closeWaiters = []Waker{};
+        }
+        c.sslMu.Unlock();
+        for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    }
+}
+
+struct tlsGuardedReadFuture {
+    fut Future<Result<[]i8>>;
+    st *tlsOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: TLS read canceled"));
+        }
+    }
+    return res;
+}
+
+struct tlsGuardedWriteFuture {
+    fut Future<Result<bool>>;
+    st *tlsOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<bool>>.ready(Result<bool>.error("http: TLS write canceled"));
+        }
+    }
+    return res;
+}
+
 async func tlsUpgradedRead(c *tlsConn, maxBytes int, timeoutNs int) Result<[]i8> {
     if (!tlsAcquireRef(c)) return Result<[]i8>.error("http: connection closed");
-    res := tlsReadAsync(c, maxBytes, timeoutNs, zero(*serverState), false).await();
+    st := new(tlsOpCancelState);
+    st.c = c;
+    st.isWrite = false;
+    gf := tlsGuardedReadFuture{
+        fut: tlsReadAsync(c, maxBytes, timeoutNs, zero(*serverState), false),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
     tlsReleaseRef(c).await();
     return res;
 }
 
 async func tlsUpgradedWrite(c *tlsConn, data []i8, timeoutNs int) Result<int> {
     if (!tlsAcquireRef(c)) return Result<int>.error("http: connection closed");
-    w := tlsWriteAllAsync(c, data, timeoutNs, zero(*serverState)).await();
+    st := new(tlsOpCancelState);
+    st.c = c;
+    st.isWrite = true;
+    gf := tlsGuardedWriteFuture{
+        fut: tlsWriteAllAsync(c, data, timeoutNs, zero(*serverState)),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    w := gf.await();
+    st.mu.Destroy();
+    free(st);
     tlsReleaseRef(c).await();
     if (w.hasError()) return Result<int>.error(w.error());
     return Result<int>.value(len(data));
@@ -1895,10 +2070,19 @@ async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg 
             return Result<*UpgradedConn>.error("http: failed to load client private key PEM");
         }
     } else if (cfg.KeyFile != "") {
-        kb := (cfg.KeyFile + "\0") -> []i8;
-        if (sslProcs.ctxUsePrivateKeyFile(ctx, kb.data, sslFiletypePEM) != 1) {
-            sslProcs.ctxFree(ctx);
-            return Result<*UpgradedConn>.error("http: failed to load client private key file");
+        if ((sslProcs.bioNewMemBuf -> int) != 0 && (sslProcs.pemReadBioPrivateKey -> int) != 0 &&
+            (sslProcs.ctxUsePrivateKey -> int) != 0) {
+            keyData := os.ReadFile(cfg.KeyFile);
+            if (keyData.hasError() || !loadPrivateKeyPEM(ctx, keyData.unwrap())) {
+                sslProcs.ctxFree(ctx);
+                return Result<*UpgradedConn>.error("http: failed to load client private key file");
+            }
+        } else {
+            kb := (cfg.KeyFile + "\0") -> []i8;
+            if (sslProcs.ctxUsePrivateKeyFile(ctx, kb.data, sslFiletypePEM) != 1) {
+                sslProcs.ctxFree(ctx);
+                return Result<*UpgradedConn>.error("http: failed to load client private key file");
+            }
         }
     }
     if (!cfg.InsecureSkipVerify) {

@@ -354,9 +354,17 @@ async func testH2CFlow() string {
         _ => { return "expected Text over h2"; }
     }
 
-    // Exercise HTTP/2 flow control (> 65535 bytes requires WINDOW_UPDATE)
+    // Exercise HTTP/2 flow control (> 65535 wire bytes requires WINDOW_UPDATE)
+    // using pseudo-random incompressible bytes so even with permessage-deflate
+    // enabled the wire payload exceeds 65,535 bytes.
     bigH2 := allocI8(80000);
-    for (i := 0; i < 80000; i++) bigH2[i] = ((i * 17 + 3) & 0x7F) -> i8;
+    rng: u32 = 0x12345678;
+    for (i := 0; i < 80000; i++) {
+        rng = rng ^ (rng << 13);
+        rng = rng ^ (rng >> 17);
+        rng = rng ^ (rng << 5);
+        bigH2[i] = (rng & 0xFF) -> i8;
+    }
     if (conn.WriteBinary(bigH2).await().hasError()) return "h2 big write failed";
     mBig := conn.ReadMessage().await();
     if (mBig.hasError()) return "h2 big read failed: " + mBig.error();
@@ -492,13 +500,12 @@ async func testIPv6AndLimitsFlow() string {
     for (i := 0; i < 128; i++) big[i] = 'x';
     _ = c1.WriteText(big -> string).await();
     m1 := c1.ReadMessage().await();
-    if (!m1.hasError()) {
-        match (m1.unwrap()) {
-            Message.Close(code, _) => {
-                if (code != CloseMessageTooBig) { _ = ts.srv.Close(); return "expected 1009, got " + io.Sprint(code); }
-            }
-            _ => { _ = ts.srv.Close(); return "expected Close(1009)"; }
+    if (m1.hasError()) { _ = ts.srv.Close(); return "expected Close(1009), got read error: " + m1.error(); }
+    match (m1.unwrap()) {
+        Message.Close(code, _) => {
+            if (code != CloseMessageTooBig) { _ = ts.srv.Close(); return "expected 1009, got " + io.Sprint(code); }
         }
+        _ => { _ = ts.srv.Close(); return "expected Close(1009)"; }
     }
     c1.CloseNow();
 
@@ -509,13 +516,12 @@ async func testIPv6AndLimitsFlow() string {
     badUtf8 := []i8{(0xFF -> u8) -> i8, (0xFE -> u8) -> i8};
     _ = c2.WriteText(badUtf8 -> string).await();
     m2 := c2.ReadMessage().await();
-    if (!m2.hasError()) {
-        match (m2.unwrap()) {
-            Message.Close(code, _) => {
-                if (code != CloseInvalidPayload) { _ = ts.srv.Close(); return "expected 1007, got " + io.Sprint(code); }
-            }
-            _ => { _ = ts.srv.Close(); return "expected Close(1007)"; }
+    if (m2.hasError()) { _ = ts.srv.Close(); return "expected Close(1007), got read error: " + m2.error(); }
+    match (m2.unwrap()) {
+        Message.Close(code, _) => {
+            if (code != CloseInvalidPayload) { _ = ts.srv.Close(); return "expected 1007, got " + io.Sprint(code); }
         }
+        _ => { _ = ts.srv.Close(); return "expected Close(1007)"; }
     }
     c2.CloseNow();
     _ = ts.srv.Close();

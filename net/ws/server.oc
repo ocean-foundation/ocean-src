@@ -1,6 +1,7 @@
 @target(native)
 package ws;
 
+import "asyncio";
 import "net";
 import "net/http";
 import "time";
@@ -70,6 +71,9 @@ async func runUpgradedWSConn(
     );
     scf := safeWSCallbackFuture{cb: cb, conn: conn};
     scf.await();
+    if (!conn.IsClosed()) {
+        _ = asyncio.Timeout<Result<bool>>(2 * time.Second, connSendCloseOnce(conn, CloseNormalClosure, "")).await();
+    }
     connCloseAsync(conn).await();
     conn.destroy();
 }

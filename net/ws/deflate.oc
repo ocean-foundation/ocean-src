@@ -371,7 +371,10 @@ func (inf *flateInflater) inflateMessage(compressed []i8, maxOutputBytes int) (R
             return Result<[]i8>.error("ws: invalid deflate block type 3"), false;
         }
 
-        if (bfinal != 0) break;
+        if (bfinal != 0) {
+            br.alignToByte();
+            if (br.pos >= len(inBuf) && br.bitCount < 8) break;
+        }
     }
 
     // Update sliding window if context takeover is enabled (copy to avoid aliasing caller's slice).

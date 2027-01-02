@@ -350,6 +350,93 @@ async func connWriteFrameLocked(c *Conn, fin bool, rsv1 bool, opcode u8, payload
     return Result<bool>.value(true);
 }
 
+wsWriteCleanupTag: const int = 6 << 60;
+wsWriteCleanupMu: runtime.FastMutex;
+nextWsWriteCleanupId: int = 1;
+
+func allocWsWriteCleanupKey() int {
+    wsWriteCleanupMu.Lock();
+    id := nextWsWriteCleanupId;
+    nextWsWriteCleanupId++;
+    wsWriteCleanupMu.Unlock();
+    return wsWriteCleanupTag | id;
+}
+
+struct wsWriteCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    c *Conn;
+}
+
+func cancelWsWriteOp(st *wsWriteCancelState) {
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    c := st.c;
+    st.mu.Unlock();
+    if (c != zero(*Conn)) {
+        // Cancellation mid-write may leave a partial frame on the wire; abort
+        // the transport before releasing writeLock so no subsequent writer can
+        // interleave onto a corrupted stream.
+        c.CloseNow();
+        c.writeLock.release();
+    }
+}
+
+struct wsGuardedWriteFuture {
+    fut Future<Result<bool>>;
+    st *wsWriteCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelWsWriteOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
+        }
+        f.st.c.writeLock.release();
+    }
+    return res;
+}
+
+async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) Result<bool> {
+    st := new(wsWriteCancelState);
+    st.c = c;
+    gf := wsGuardedWriteFuture{
+        fut: connWriteFrameLocked(c, fin, rsv1, opcode, payload),
+        st: st,
+        cleanupKey: allocWsWriteCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
+}
+
 async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
     if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
     payloadRes := encodeClosePayload(code, reason);
@@ -367,9 +454,7 @@ async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
         return Result<bool>.value(true);
     }
 
-    res := connWriteFrameLocked(c, true, false, opcodeClose, payloadRes.unwrap()).await();
-    c.writeLock.release();
-    return res;
+    return connWriteFrameGuarded(c, true, false, opcodeClose, payloadRes.unwrap()).await();
 }
 
 async func connFailProtocol(c *Conn, closeCode int, errMsg string) {
@@ -398,9 +483,7 @@ async func connWriteDataAsync(c *Conn, opcode u8, payload []i8) Result<bool> {
         wirePayload = c.deflater.deflateMessage(payload);
         rsv1 = true;
     }
-    res := connWriteFrameLocked(c, true, rsv1, opcode, wirePayload).await();
-    c.writeLock.release();
-    return res;
+    return connWriteFrameGuarded(c, true, rsv1, opcode, wirePayload).await();
 }
 
 async func connWriteControlAsync(c *Conn, opcode u8, payload []i8) Result<bool> {
@@ -418,9 +501,7 @@ async func connWriteControlAsync(c *Conn, opcode u8, payload []i8) Result<bool> 
         return Result<bool>.error(ErrClosed);
     }
 
-    res := connWriteFrameLocked(c, true, false, opcode, payload).await();
-    c.writeLock.release();
-    return res;
+    return connWriteFrameGuarded(c, true, false, opcode, payload).await();
 }
 
 // WriteText sends a UTF-8 text message asynchronously.
@@ -553,6 +634,9 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
         }
 
         // Data frame (Text, Binary, or Continuation).
+        // MaxMessageBytes bounds the decoded message size. For compressed
+        // messages (RSV1=1), allow a small wire overhead (1024 bytes) for
+        // incompressible inputs before inflation enforces MaxMessageBytes.
         if (hdr.opcode == opcodeContinuation) {
             if (!c.inFrag) {
                 connFailProtocol(c, CloseProtocolError, "ws: unexpected continuation frame").await();
@@ -562,7 +646,8 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
                 connFailProtocol(c, CloseProtocolError, "ws: RSV1 set on continuation frame").await();
                 return Result<Message>.error("ws: RSV1 set on continuation frame");
             }
-            if (c.maxMessageBytes > 0 && len(c.fragAccum) + len(payload) > c.maxMessageBytes) {
+            wireLimit := c.maxMessageBytes > 0 ? (c.fragCompressed ? (c.maxMessageBytes + 1024) : c.maxMessageBytes) : 0;
+            if (wireLimit > 0 && len(c.fragAccum) + len(payload) > wireLimit) {
                 connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
                 return Result<Message>.error(ErrMessageTooBig);
             }
@@ -573,7 +658,8 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
                 connFailProtocol(c, CloseProtocolError, "ws: expected continuation frame").await();
                 return Result<Message>.error("ws: expected continuation frame");
             }
-            if (c.maxMessageBytes > 0 && len(payload) > c.maxMessageBytes) {
+            wireLimit := c.maxMessageBytes > 0 ? (hdr.rsv1 ? (c.maxMessageBytes + 1024) : c.maxMessageBytes) : 0;
+            if (wireLimit > 0 && len(payload) > wireLimit) {
                 connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
                 return Result<Message>.error(ErrMessageTooBig);
             }

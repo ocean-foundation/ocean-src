@@ -114,6 +114,8 @@ struct UpgradedConn {
     @private tls Optional<ConnectionState>;
     @private mu muxLock;
     @private closed bool;
+    @private activeOps int;
+    @private closeWaiters []Waker;
 }
 
 func (c *UpgradedConn) isClosed() bool {
@@ -123,15 +125,71 @@ func (c *UpgradedConn) isClosed() bool {
     return v;
 }
 
+func (c *UpgradedConn) admitOp() bool {
+    c.mu.lock();
+    if (c.closed) {
+        c.mu.unlock();
+        return false;
+    }
+    c.activeOps++;
+    c.mu.unlock();
+    return true;
+}
+
+func (c *UpgradedConn) finishOp() {
+    c.mu.lock();
+    if (c.activeOps > 0) c.activeOps--;
+    toWake := []Waker{};
+    if (c.activeOps == 0 && len(c.closeWaiters) > 0) {
+        toWake = c.closeWaiters;
+        c.closeWaiters = []Waker{};
+    }
+    c.mu.unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
+struct upgradedDrainOpsFuture {
+    c *UpgradedConn;
+}
+
+func (f *upgradedDrainOpsFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.mu.lock();
+    if (c.activeOps <= 0) {
+        c.mu.unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeWaiters); i++) {
+        if ((c.closeWaiters[i].data -> int) == wkKey) {
+            c.closeWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeWaiters.append(wk);
+    c.mu.unlock();
+    return Poll<void>.pending;
+}
+
 async func upgradedConnReadAsync(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
-    if (c == zero(*UpgradedConn) || c.isClosed()) return Result<[]i8>.error("http: connection closed");
-    return c.readFn(maxBytes, timeoutNs).await();
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<[]i8>.error("http: connection closed");
+    res := c.readFn(maxBytes, timeoutNs).await();
+    c.finishOp();
+    return res;
 }
 
 async func upgradedConnWriteAsync(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
-    if (c == zero(*UpgradedConn) || c.isClosed()) return Result<int>.error("http: connection closed");
-    if (len(data) == 0) return Result<int>.value(0);
-    return c.writeFn(data, timeoutNs).await();
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) {
+        c.finishOp();
+        return Result<int>.value(0);
+    }
+    res := c.writeFn(data, timeoutNs).await();
+    c.finishOp();
+    return res;
 }
 
 async func upgradedConnCloseAsync(c *UpgradedConn) {
@@ -143,6 +201,11 @@ async func upgradedConnCloseAsync(c *UpgradedConn) {
     }
     c.closed = true;
     c.mu.unlock();
+    // Wake any blocked Read/Write operations and wait for all admitted
+    // operations to exit before invoking closeFn (which frees TLS state).
+    c.Shutdown();
+    df := upgradedDrainOpsFuture{c: c};
+    df.await();
     c.closeFn().await();
 }
 
@@ -482,9 +545,7 @@ func (r Response) WithStream(producer func(*BodyWriter) Future<void>) Response {
 // WithUpgrade converts r into a 101 Switching Protocols upgrade response driven
 // by onUpgrade.
 func (r Response) WithUpgrade(onUpgrade func(*UpgradedConn) Future<void>) Response {
-    if (r.StatusCode == 0 || r.StatusCode == StatusOK) {
-        r = r.WithStatus(StatusSwitchingProtocols);
-    }
+    r = r.WithStatus(StatusSwitchingProtocols);
     r.upgrade = Optional<func(*UpgradedConn) Future<void>>.value(onUpgrade);
     return r;
 }

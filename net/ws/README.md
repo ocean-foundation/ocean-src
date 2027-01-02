@@ -41,11 +41,12 @@ import "net/ws";
 
 async func run() {
     conn := ws.Dial("wss://echo.example.com/ws").await().unwrap();
-    defer conn.CloseNow();
 
     _ = conn.WriteText("hello").await();
     msg := conn.ReadMessage().await().unwrap();
+    _ = msg;
     _ = conn.Close(ws.CloseNormalClosure, "bye").await();
+    conn.Free();
 }
 ```
 

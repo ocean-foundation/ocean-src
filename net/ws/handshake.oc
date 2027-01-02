@@ -412,8 +412,10 @@ func parseServerDeflateResponse(h http.Header, offered DeflateConfig) Result<Def
         return Result<DeflateConfig>.error("ws: server_max_window_bits exceeds client offer");
     }
     if (offered.ClientMaxWindowBits >= 8 && offered.ClientMaxWindowBits <= 15 &&
-        cfg.ClientMaxWindowBits > offered.ClientMaxWindowBits) {
-        return Result<DeflateConfig>.error("ws: client_max_window_bits exceeds client offer");
+        offered.ClientMaxWindowBits < cfg.ClientMaxWindowBits) {
+        // RFC 7692 §7.1.2.2: server may omit client_max_window_bits (15) or
+        // specify a larger value; client uses the smaller of offered and response.
+        cfg.ClientMaxWindowBits = offered.ClientMaxWindowBits;
     }
     if (offered.ClientNoContextTakeover) {
         cfg.ClientNoContextTakeover = true;
