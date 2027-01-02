@@ -3,6 +3,7 @@ package http;
 import "io";
 import "mem";
 import "net";
+import "runtime";
 
 // Standard HTTP methods.
 MethodGet: const string = "GET";
@@ -208,6 +209,17 @@ func (f *upgradedCloseDoneFuture) poll(cx *Context) Poll<void> {
     return Poll<void>.pending;
 }
 
+async func upgradedConnRunCloseDetached(c *UpgradedConn) bool {
+    c.closeFn().await();
+    c.mu.lock();
+    c.closeDone = true;
+    toWake := c.closeDoneWaiters;
+    c.closeDoneWaiters = []Waker{};
+    c.mu.unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    return true;
+}
+
 async func upgradedConnCloseAsync(c *UpgradedConn) {
     if (c == zero(*UpgradedConn)) return;
     c.mu.lock();
@@ -235,21 +247,19 @@ async func upgradedConnCloseAsync(c *UpgradedConn) {
         c.mu.unlock();
         return;
     }
-    if (c.closeClaimed) {
-        c.mu.unlock();
-        cdf := upgradedCloseDoneFuture{c: c};
-        cdf.await();
-        return;
+    shouldSpawn := false;
+    if (!c.closeClaimed) {
+        c.closeClaimed = true;
+        shouldSpawn = true;
     }
-    c.closeClaimed = true;
     c.mu.unlock();
-    c.closeFn().await();
-    c.mu.lock();
-    c.closeDone = true;
-    toWake := c.closeDoneWaiters;
-    c.closeDoneWaiters = []Waker{};
-    c.mu.unlock();
-    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    if (shouldSpawn) {
+        // Run closeFn in an uncancellable detached task so canceling Close()
+        // while closeFn awaits TLS ref drain cannot strand closeDone=false.
+        runtime.SpawnDetached<bool>(upgradedConnRunCloseDetached(c));
+    }
+    cdf := upgradedCloseDoneFuture{c: c};
+    cdf.await();
 }
 
 // Read reads up to maxBytes asynchronously from the upgraded connection.

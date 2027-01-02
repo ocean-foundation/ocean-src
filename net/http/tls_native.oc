@@ -1025,7 +1025,99 @@ async func tlsWaitIO(stream net.TcpStream, write bool, deadline int) Result<bool
     return Result<bool>.value(true);
 }
 
-async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
+struct tlsHandshakeCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    conn *tlsConn;
+    srvCtx *tlsServerContext;
+    alpnArg *alpnSelectArg;
+}
+
+func (st *tlsHandshakeCancelState) setConn(c *tlsConn) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (!st.done) st.conn = c;
+    st.mu.Unlock();
+}
+
+func (st *tlsHandshakeCancelState) setServerCtx(srvCtx *tlsServerContext, alpnArg *alpnSelectArg) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (!st.done) {
+        st.srvCtx = srvCtx;
+        st.alpnArg = alpnArg;
+    }
+    st.mu.Unlock();
+}
+
+func (st *tlsHandshakeCancelState) disarm() {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    st.conn = zero(*tlsConn);
+    st.srvCtx = zero(*tlsServerContext);
+    st.alpnArg = zero(*alpnSelectArg);
+    st.mu.Unlock();
+}
+
+func cancelTlsHandshakeOp(st *tlsHandshakeCancelState) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    conn := st.conn;
+    srvCtx := st.srvCtx;
+    alpnArg := st.alpnArg;
+    st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
+    if (conn != zero(*tlsConn)) {
+        conn.freeOnly();
+        free(conn);
+    }
+    if (srvCtx != zero(*tlsServerContext)) srvCtx.close();
+    if (alpnArg != zero(*alpnSelectArg)) free(alpnArg);
+}
+
+struct tlsGuardedHandshakeFuture {
+    fut Future<Result<*UpgradedConn>>;
+    st *tlsHandshakeCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedHandshakeFuture) poll(cx *Context) Poll<Result<*UpgradedConn>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsHandshakeOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<*UpgradedConn>>.ready(Result<*UpgradedConn>.error("http: TLS handshake canceled"));
+        }
+    }
+    return res;
+}
+
+async func tlsAcceptConnWithCancel(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState, hsSt *tlsHandshakeCancelState) Result<*tlsConn> {
     ssl := sslProcs.sslNew(ctx.ctx);
     if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
     conn := new(tlsConn);
@@ -1057,6 +1149,7 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
         conn.rbio = rbio;
         conn.wbio = wbio;
     }
+    hsSt.setConn(conn);
 
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
@@ -1125,6 +1218,10 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
     }
     populateTLSState(conn);
     return Result<*tlsConn>.value(conn);
+}
+
+async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
+    return tlsAcceptConnWithCancel(ctx, stream, timeoutNs, state, zero(*tlsHandshakeCancelState)).await();
 }
 
 async func tlsFlushBioFast(c *tlsConn, deadline int) Result<int> {
@@ -2046,7 +2143,7 @@ func wrapTLSConnAsUpgraded(c *tlsConn) *UpgradedConn {
     return u;
 }
 
-async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+async func tlsClientHandshakeInnerAsync(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int, hsSt *tlsHandshakeCancelState) Result<*UpgradedConn> {
     if (!loadOpenSSL() || (sslProcs.tlsClientMethod -> int) == 0 || (sslProcs.sslConnect -> int) == 0) {
         return Result<*UpgradedConn>.error("http: OpenSSL client TLS unavailable");
     }
@@ -2198,6 +2295,7 @@ async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg 
         conn.rbio = rbio;
         conn.wbio = wbio;
     }
+    hsSt.setConn(conn);
 
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
@@ -2236,14 +2334,28 @@ async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg 
         return Result<*UpgradedConn>.error("http: TLS client handshake failed");
     }
     populateTLSState(conn);
+    hsSt.disarm();
     return Result<*UpgradedConn>.value(wrapTLSConnAsUpgraded(conn));
+}
+
+async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+    st := new(tlsHandshakeCancelState);
+    gf := tlsGuardedHandshakeFuture{
+        fut: tlsClientHandshakeInnerAsync(stream, serverName, cfg, alpn, timeoutNs, st),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
 }
 
 func tlsClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
     return tlsClientHandshakeAsync(stream, serverName, cfg, alpn, timeoutNs);
 }
 
-async func tlsServerHandshakeAsync(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+async func tlsServerHandshakeInnerAsync(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int, hsSt *tlsHandshakeCancelState) Result<*UpgradedConn> {
     ctxRes := newTLSServerContext(cfg, cfg.CertFile, cfg.KeyFile);
     if (ctxRes.hasError()) return Result<*UpgradedConn>.error(ctxRes.error());
     srvCtx := ctxRes.unwrap();
@@ -2256,19 +2368,35 @@ async func tlsServerHandshakeAsync(stream net.TcpStream, cfg TLSConfig, alpn []s
             sslProcs.ctxSetAlpnSelectCb(srvCtx.ctx, (&extern.alpnSelectCallback) -> (*void), alpnArg -> (*void));
         }
     }
-    tRes := tlsAcceptConn(srvCtx, stream, timeoutNs, zero(*serverState)).await();
+    hsSt.setServerCtx(srvCtx, alpnArg);
+    tRes := tlsAcceptConnWithCancel(srvCtx, stream, timeoutNs, zero(*serverState), hsSt).await();
     if (tRes.hasError()) {
+        hsSt.disarm();
         srvCtx.close();
         if (alpnArg != zero(*alpnSelectArg)) free(alpnArg);
         return Result<*UpgradedConn>.error(tRes.error());
     }
     conn := tRes.unwrap();
+    hsSt.disarm();
     // Transfer ownership of SSL_CTX and alpnArg to tlsConn so they are freed on close.
     conn.ownedCtx = srvCtx.ctx;
     srvCtx.ctx = zero(*void);
     srvCtx.close();
     conn.ownedAlpn = alpnArg;
     return Result<*UpgradedConn>.value(wrapTLSConnAsUpgraded(conn));
+}
+
+async func tlsServerHandshakeAsync(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+    st := new(tlsHandshakeCancelState);
+    gf := tlsGuardedHandshakeFuture{
+        fut: tlsServerHandshakeInnerAsync(stream, cfg, alpn, timeoutNs, st),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
 }
 
 func tlsServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {

@@ -258,11 +258,13 @@ async func connCloseAsync(c *Conn) {
     if (c == zero(*Conn)) return;
     c.stateMu.Lock();
     c.closed = true;
-    shouldCloseTransport := !c.transportClosed;
-    c.transportClosed = true;
+    alreadyClosed := c.transportClosed;
     c.stateMu.Unlock();
-    if (shouldCloseTransport) {
+    if (!alreadyClosed) {
         c.transport.closeFn().await();
+        c.stateMu.Lock();
+        c.transportClosed = true;
+        c.stateMu.Unlock();
     }
 }
 
