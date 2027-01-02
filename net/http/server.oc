@@ -325,9 +325,9 @@ func (c *UpgradedConn) RawTcpStream() (net.TcpStream, []i8, bool) {
         return zero(net.TcpStream), []i8{}, false;
     }
     s := c.rawTcp;
-    drainFn := c.drainBufFn;
+    initBytes := c.drainBufFn();
     c.mu.unlock();
-    return s, drainFn(), true;
+    return s, initBytes, true;
 }
 
 // RemoteAddr returns the peer's network address, or "" if unknown.
