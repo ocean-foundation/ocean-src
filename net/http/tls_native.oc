@@ -747,6 +747,7 @@ struct tlsConn {
     wbioWaiters []Waker;
     refCount int;
     closing bool;
+    closeWaiters []Waker;
     rawBuf buffer<i8, 16384>;
 }
 
@@ -1724,11 +1725,44 @@ func tlsAcquireRef(c *tlsConn) bool {
     return true;
 }
 
+struct tlsDrainRefsFuture {
+    c *tlsConn;
+}
+
+func (f *tlsDrainRefsFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.sslMu.Lock();
+    if (c.refCount <= 1) {
+        c.sslMu.Unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeWaiters); i++) {
+        if ((c.closeWaiters[i].data -> int) == wkKey) {
+            c.closeWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeWaiters.append(wk);
+    c.sslMu.Unlock();
+    return Poll<void>.pending;
+}
+
 async func tlsReleaseRef(c *tlsConn) {
     c.sslMu.Lock();
     c.refCount--;
+    shouldWake := c.refCount <= 1 && len(c.closeWaiters) > 0;
+    toWake := []Waker{};
+    if (shouldWake) {
+        toWake = c.closeWaiters;
+        c.closeWaiters = []Waker{};
+    }
     shouldFree := c.refCount == 0;
     c.sslMu.Unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
     if (shouldFree) {
         st := c.stream;
         tlsCloseAsync(c).await();
@@ -1761,6 +1795,10 @@ async func tlsUpgradedClose(c *tlsConn) {
     st := c.stream;
     c.sslMu.Unlock();
     st.Shutdown();
+    // Wait for all in-flight Read/Write operations to release their refs before
+    // tearing down SSL* and closing the underlying socket FD.
+    df := tlsDrainRefsFuture{c: c};
+    df.await();
     tlsReleaseRef(c).await();
 }
 
