@@ -493,6 +493,18 @@ struct h2StreamQueue {
     errMsg string;
     hasWaiter bool;
     waiter Waker;
+    endStreamSent bool;
+}
+
+func (q *h2StreamQueue) claimEndStream() bool {
+    q.mu.Lock();
+    if (q.endStreamSent) {
+        q.mu.Unlock();
+        return false;
+    }
+    q.endStreamSent = true;
+    q.mu.Unlock();
+    return true;
 }
 
 func newH2StreamQueue() *h2StreamQueue {
@@ -988,6 +1000,29 @@ func (ws *h2WriteState) markClosedAndWake() {
     for (i := 0; i < len(toWake); i++) toWake[i].wake();
 }
 
+async func h2FreeWriteStateDetached(ws *h2WriteState) bool {
+    ws.tr.closeFn().await();
+    if (ws.ownedUp != zero(*http.UpgradedConn)) {
+        ws.ownedUp.Free();
+        ws.ownedUp = zero(*http.UpgradedConn);
+    }
+    ws.wlock.destroy();
+    ws.mu.Destroy();
+    free(ws);
+    return true;
+}
+
+func h2ReleaseWriteStateDetachedIfLast(ws *h2WriteState) {
+    if (ws == zero(*h2WriteState)) return;
+    ws.mu.Lock();
+    ws.refCount--;
+    shouldFree := ws.refCount == 0;
+    ws.mu.Unlock();
+    if (shouldFree) {
+        runtime.SpawnDetached<bool>(h2FreeWriteStateDetached(ws));
+    }
+}
+
 async func h2ReleaseWriteState(ws *h2WriteState) {
     if (ws == zero(*h2WriteState)) return;
     ws.mu.Lock();
@@ -1263,7 +1298,7 @@ async func h2SendRawWithReserve(ws *h2WriteState, raw []i8, streamId int, reserv
     st.mu.Destroy();
     free(st);
     if (!wasCanceled) {
-        h2ReleaseWriteState(ws).await();
+        h2ReleaseWriteStateDetachedIfLast(ws);
     }
     if (wRes.hasError()) return Result<bool>.error(wRes.error());
     return Result<bool>.value(true);
@@ -1373,7 +1408,7 @@ async func h2SendStreamData(ws *h2WriteState, streamId int, data []i8) Result<in
     st.mu.Destroy();
     free(st);
     if (!wasCanceled) {
-        h2ReleaseWriteState(ws).await();
+        h2ReleaseWriteStateDetachedIfLast(ws);
     }
     return res;
 }
@@ -1506,7 +1541,9 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
 }
 
 async func h2ClientCloseStreamAsync(wsPtr *h2WriteState, sid int, qPtr *h2StreamQueue) {
-    _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, sid, []i8{})).await();
+    if (qPtr.claimEndStream()) {
+        _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, sid, []i8{})).await();
+    }
     wsPtr.markClosedAndWake();
     qPtr.closeWithErr("");
     // Close underlying transport (refcounted on tlsConn) to wake reader loop.
@@ -1516,9 +1553,11 @@ async func h2ClientCloseStreamAsync(wsPtr *h2WriteState, sid int, qPtr *h2Stream
 }
 
 async func h2ServerCloseStreamAsync(wsPtr *h2WriteState, streamId int, qPtr *h2StreamQueue) {
-    // Queue END_STREAM on the bounded control queue so stream teardown cannot
-    // block indefinitely behind a stalled sibling writer holding wlock.
-    h2SpawnControlFrame(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, streamId, []i8{}));
+    // Queue END_STREAM on the bounded control queue at most once so stream
+    // teardown cannot block indefinitely or emit duplicate END_STREAM frames.
+    if (qPtr.claimEndStream()) {
+        h2SpawnControlFrame(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, streamId, []i8{}));
+    }
     wsPtr.removeStreamWin(streamId);
     qPtr.closeWithErr("");
 }
@@ -1921,24 +1960,29 @@ async func dialHTTP2InnerAsync(u parsedWSURL, opts DialOptions, deadline int, di
     }
     deflateCfg := deflateRes.unwrap();
 
+    if (connWinDelta > h2MaxWindowSize - h2DefaultWindowSize) {
+        dialSt.clearScratch();
+        free(reader);
+        tr.closeFn().await();
+        dialSt.disarm();
+        if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
+        return Result<DialResult>.error("ws: h2 connection flow control window overflow");
+    }
+    if (streamWinDelta > h2MaxWindowSize - peerInitWin) {
+        dialSt.clearScratch();
+        free(reader);
+        tr.closeFn().await();
+        dialSt.disarm();
+        if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
+        return Result<DialResult>.error("ws: h2 stream flow control window overflow");
+    }
+
     // 2 refs: 1 for h2ClientReaderLoop, 1 owned by Conn (released in Conn.destroy)
     wsState := newH2WriteState(tr, ownedUp, 2);
     wsState.initialStreamWin = peerInitWin;
     wsState.registerStreamWin(streamId);
-    if (connWinDelta > 0 && !wsState.applyWindowUpdate(0, connWinDelta)) {
-        dialSt.disarm();
-        free(reader);
-        wsState.refCount = 1;
-        h2ReleaseWriteState(wsState).await();
-        return Result<DialResult>.error("ws: h2 connection flow control window overflow");
-    }
-    if (streamWinDelta > 0 && !wsState.applyWindowUpdate(streamId, streamWinDelta)) {
-        dialSt.disarm();
-        free(reader);
-        wsState.refCount = 1;
-        h2ReleaseWriteState(wsState).await();
-        return Result<DialResult>.error("ws: h2 stream flow control window overflow");
-    }
+    if (connWinDelta > 0) _ = wsState.applyWindowUpdate(0, connWinDelta);
+    if (streamWinDelta > 0) _ = wsState.applyWindowUpdate(streamId, streamWinDelta);
     q := newH2StreamQueue();
     if (headersEndStream) q.closeWithErr("");
     dialSt.disarm();
