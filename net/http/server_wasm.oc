@@ -72,3 +72,21 @@ func tlsServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, time
     _ = stream; _ = cfg; _ = alpn; _ = timeoutNs;
     return wasmTLSErr();
 }
+
+async func upgradedConnReadGuarded(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<[]i8>.error("http: connection closed");
+    res := c.readFn(maxBytes, timeoutNs).await();
+    c.finishOp();
+    return res;
+}
+
+async func upgradedConnWriteGuarded(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) {
+        c.finishOp();
+        return Result<int>.value(0);
+    }
+    res := c.writeFn(data, timeoutNs).await();
+    c.finishOp();
+    return res;
+}

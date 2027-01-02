@@ -373,7 +373,8 @@ func (inf *flateInflater) inflateMessage(compressed []i8, maxOutputBytes int) (R
 
         if (bfinal != 0) {
             br.alignToByte();
-            if (br.pos >= len(inBuf) && br.bitCount < 8) break;
+            remBytes := (len(inBuf) - br.pos) + (br.bitCount / 8);
+            if (remBytes <= 4) break;
         }
     }
 

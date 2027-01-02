@@ -692,6 +692,130 @@ func prepareResponseWirePtr(res *Response, method string, keepAlive bool, stream
     return wire, ka, bodyIncluded;
 }
 
+struct upgradedOpCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    c *UpgradedConn;
+}
+
+func cancelUpgradedOp(st *upgradedOpCancelState) {
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    c := st.c;
+    st.mu.Unlock();
+    if (c != zero(*UpgradedConn)) {
+        c.abortFromCancel();
+    }
+}
+
+struct upgradedGuardedReadFuture {
+    fut Future<Result<[]i8>>;
+    st *upgradedOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *upgradedGuardedReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelUpgradedOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (!alreadyCanceled) f.st.c.finishOp();
+        else return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: connection closed"));
+    }
+    return res;
+}
+
+struct upgradedGuardedWriteFuture {
+    fut Future<Result<int>>;
+    st *upgradedOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *upgradedGuardedWriteFuture) poll(cx *Context) Poll<Result<int>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelUpgradedOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (!alreadyCanceled) f.st.c.finishOp();
+        else return Poll<Result<int>>.ready(Result<int>.error("http: connection closed"));
+    }
+    return res;
+}
+
+async func upgradedConnReadGuarded(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<[]i8>.error("http: connection closed");
+    st := new(upgradedOpCancelState);
+    st.c = c;
+    gf := upgradedGuardedReadFuture{
+        fut: c.readFn(maxBytes, timeoutNs),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
+}
+
+async func upgradedConnWriteGuarded(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) {
+        c.finishOp();
+        return Result<int>.value(0);
+    }
+    st := new(upgradedOpCancelState);
+    st.c = c;
+    gf := upgradedGuardedWriteFuture{
+        fut: c.writeFn(data, timeoutNs),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
+}
+
 async func upgradedReadFromConn(c *asyncConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
     if (buf.avail() > 0) {
         return Result<[]i8>.value(buf.takeBytes(maxBytes));
@@ -703,18 +827,11 @@ async func upgradedReadFromTLS(t *tlsConn, buf *connBuf, maxBytes int, timeoutNs
     if (buf.avail() > 0) {
         return Result<[]i8>.value(buf.takeBytes(maxBytes));
     }
-    if (!tlsAcquireRef(t)) return Result<[]i8>.error("http: connection closed");
-    res := tlsReadAsync(t, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state, false).await();
-    tlsReleaseRef(t).await();
-    return res;
+    return tlsUpgradedReadWithState(t, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state).await();
 }
 
 async func upgradedWriteToTLS(t *tlsConn, data []i8, timeoutNs int, state *serverState) Result<int> {
-    if (!tlsAcquireRef(t)) return Result<int>.error("http: connection closed");
-    w := tlsWriteAllAsync(t, data, timeoutNs, state).await();
-    tlsReleaseRef(t).await();
-    if (w.hasError()) return Result<int>.error(w.error());
-    return Result<int>.value(len(data));
+    return tlsUpgradedWriteWithState(t, data, timeoutNs, state).await();
 }
 
 async func upgradedWriteToConn(c *asyncConn, data []i8, timeoutNs int, state *serverState) Result<int> {

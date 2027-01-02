@@ -750,6 +750,7 @@ struct tlsConn {
     writeCorrupt bool;
     refCount int;
     closing bool;
+    ownerClosed bool;
     closeWaiters []Waker;
     rawBuf buffer<i8, 16384>;
 }
@@ -761,6 +762,10 @@ struct tlsWbioLockFuture {
 func (f *tlsWbioLockFuture) poll(cx *Context) Poll<bool> {
     c := f.c;
     c.sslMu.Lock();
+    if (c.closing || c.writeCorrupt) {
+        c.sslMu.Unlock();
+        return Poll<bool>.ready(false);
+    }
     if (!c.wbioFlushing) {
         c.wbioFlushing = true;
         c.sslMu.Unlock();
@@ -805,8 +810,9 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
     if (rem > 0) {
         lr := asyncio.Timeout<bool>(rem, lf).await();
         if (lr.hasError()) return Result<int>.error("http: timeout exceeded");
+        if (!lr.unwrap()) return Result<int>.error("http: connection closed");
     } else {
-        _ = lf.await();
+        if (!lf.await()) return Result<int>.error("http: connection closed");
     }
 
     rem = remainingTimeoutNs(deadline);
@@ -1838,6 +1844,7 @@ func allocTlsCleanupKey() int {
 struct tlsOpCancelState {
     mu runtime.FastMutex;
     done bool;
+    canceled bool;
     c *tlsConn;
     isWrite bool;
 }
@@ -1857,17 +1864,18 @@ func cancelTlsOp(st *tlsOpCancelState) {
         if (isW) c.writeCorrupt = true;
         c.closing = true;
         stStream := c.stream;
-        c.sslMu.Unlock();
-        stStream.Shutdown();
-        c.sslMu.Lock();
+        wbioWake := c.wbioWaiters;
+        c.wbioWaiters = []Waker{};
         c.refCount--;
-        toWake := []Waker{};
+        closeWake := []Waker{};
         if (c.refCount <= 1 && len(c.closeWaiters) > 0) {
-            toWake = c.closeWaiters;
+            closeWake = c.closeWaiters;
             c.closeWaiters = []Waker{};
         }
         c.sslMu.Unlock();
-        for (i := 0; i < len(toWake); i++) toWake[i].wake();
+        stStream.Shutdown();
+        for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
+        for (i := 0; i < len(closeWake); i++) closeWake[i].wake();
     }
 }
 
@@ -1899,6 +1907,7 @@ func (f *tlsGuardedReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
         f.st.mu.Lock();
         alreadyCanceled := f.st.done;
         f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
         f.st.mu.Unlock();
         if (alreadyCanceled) {
             return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: TLS read canceled"));
@@ -1935,6 +1944,7 @@ func (f *tlsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
         f.st.mu.Lock();
         alreadyCanceled := f.st.done;
         f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
         f.st.mu.Unlock();
         if (alreadyCanceled) {
             return Poll<Result<bool>>.ready(Result<bool>.error("http: TLS write canceled"));
@@ -1943,51 +1953,65 @@ func (f *tlsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
     return res;
 }
 
-async func tlsUpgradedRead(c *tlsConn, maxBytes int, timeoutNs int) Result<[]i8> {
+async func tlsUpgradedReadWithState(c *tlsConn, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
     if (!tlsAcquireRef(c)) return Result<[]i8>.error("http: connection closed");
     st := new(tlsOpCancelState);
     st.c = c;
     st.isWrite = false;
     gf := tlsGuardedReadFuture{
-        fut: tlsReadAsync(c, maxBytes, timeoutNs, zero(*serverState), false),
+        fut: tlsReadAsync(c, maxBytes, timeoutNs, state, false),
         st: st,
         cleanupKey: allocTlsCleanupKey()
     };
     res := gf.await();
+    wasCanceled := st.canceled;
     st.mu.Destroy();
     free(st);
-    tlsReleaseRef(c).await();
+    if (!wasCanceled) tlsReleaseRef(c).await();
     return res;
 }
 
-async func tlsUpgradedWrite(c *tlsConn, data []i8, timeoutNs int) Result<int> {
+async func tlsUpgradedWriteWithState(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<int> {
     if (!tlsAcquireRef(c)) return Result<int>.error("http: connection closed");
     st := new(tlsOpCancelState);
     st.c = c;
     st.isWrite = true;
     gf := tlsGuardedWriteFuture{
-        fut: tlsWriteAllAsync(c, data, timeoutNs, zero(*serverState)),
+        fut: tlsWriteAllAsync(c, data, timeoutNs, state),
         st: st,
         cleanupKey: allocTlsCleanupKey()
     };
     w := gf.await();
+    wasCanceled := st.canceled;
     st.mu.Destroy();
     free(st);
-    tlsReleaseRef(c).await();
+    if (!wasCanceled) tlsReleaseRef(c).await();
     if (w.hasError()) return Result<int>.error(w.error());
     return Result<int>.value(len(data));
 }
 
+async func tlsUpgradedRead(c *tlsConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    return tlsUpgradedReadWithState(c, maxBytes, timeoutNs, zero(*serverState)).await();
+}
+
+async func tlsUpgradedWrite(c *tlsConn, data []i8, timeoutNs int) Result<int> {
+    return tlsUpgradedWriteWithState(c, data, timeoutNs, zero(*serverState)).await();
+}
+
 async func tlsUpgradedClose(c *tlsConn) {
     c.sslMu.Lock();
-    if (c.closing) {
+    if (c.ownerClosed) {
         c.sslMu.Unlock();
         return;
     }
+    c.ownerClosed = true;
     c.closing = true;
     st := c.stream;
+    wbioWake := c.wbioWaiters;
+    c.wbioWaiters = []Waker{};
     c.sslMu.Unlock();
     st.Shutdown();
+    for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
     // Wait for all in-flight Read/Write operations to release their refs before
     // tearing down SSL* and closing the underlying socket FD.
     df := tlsDrainRefsFuture{c: c};

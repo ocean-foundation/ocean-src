@@ -674,10 +674,79 @@ async func h2SendGoAwayBounded(ws *h2WriteState, lastStreamId int, errCode u32) 
     _ = asyncio.Timeout<Result<bool>>(500 * time.Millisecond, h2SendRaw(ws, encodeH2GoAway(lastStreamId, errCode))).await();
 }
 
+struct h2QueueReadCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    canceled bool;
+    q *h2StreamQueue;
+}
+
+func cancelH2QueueReadOp(st *h2QueueReadCancelState) {
+    if (st == zero(*h2QueueReadCancelState)) return;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    q := st.q;
+    st.mu.Unlock();
+    if (q != zero(*h2StreamQueue)) {
+        q.release();
+    }
+}
+
+struct h2GuardedQueueReadFuture {
+    fut h2QueueReadFuture;
+    st *h2QueueReadCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *h2GuardedQueueReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelH2QueueReadOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<[]i8>>.ready(Result<[]i8>.error(ErrClosed));
+        }
+    }
+    return res;
+}
+
 async func h2ReadQueueAsync(ws *h2WriteState, streamId int, q *h2StreamQueue, maxBytes int) Result<[]i8> {
     if (!q.retain()) return Result<[]i8>.value([]i8{});
-    rf := h2QueueReadFuture{q: q, maxBytes: maxBytes};
-    res := rf.await();
+    st := new(h2QueueReadCancelState);
+    st.q = q;
+    gf := h2GuardedQueueReadFuture{
+        fut: h2QueueReadFuture{q: q, maxBytes: maxBytes},
+        st: st,
+        cleanupKey: allocH2WriteCleanupKey()
+    };
+    res := gf.await();
+    wasCanceled := st.canceled;
+    st.mu.Destroy();
+    free(st);
+    if (wasCanceled) return res;
     if (!res.hasError()) {
         nRead := len(res.unwrap());
         if (nRead > 0 && ws != zero(*h2WriteState)) {
@@ -1125,28 +1194,107 @@ async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
     return Result<bool>.value(true);
 }
 
-async func h2SendStreamData(ws *h2WriteState, streamId int, data []i8) Result<int> {
-    if (!ws.tryRetain()) return Result<int>.error(ErrClosed);
+struct h2StreamSendCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    canceled bool;
+    ws *h2WriteState;
+}
+
+async func h2ReleaseWriteStateDetached(ws *h2WriteState) bool {
+    h2ReleaseWriteState(ws).await();
+    return true;
+}
+
+func cancelH2StreamSendOp(st *h2StreamSendCancelState) {
+    if (st == zero(*h2StreamSendCancelState)) return;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    ws := st.ws;
+    st.mu.Unlock();
+    if (ws != zero(*h2WriteState)) {
+        runtime.SpawnDetached<bool>(h2ReleaseWriteStateDetached(ws));
+    }
+}
+
+struct h2GuardedStreamSendFuture {
+    fut Future<Result<int>>;
+    st *h2StreamSendCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *h2GuardedStreamSendFuture) poll(cx *Context) Poll<Result<int>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelH2StreamSendOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<int>>.ready(Result<int>.error(ErrClosed));
+        }
+    }
+    return res;
+}
+
+async func h2SendStreamDataInner(ws *h2WriteState, streamId int, data []i8) Result<int> {
     off := 0;
     total := len(data);
     for (off < total) {
         wf := h2WindowReserveFuture{ws: ws, streamId: streamId, want: total - off};
         gRes := wf.await();
         if (gRes.hasError()) {
-            h2ReleaseWriteState(ws).await();
             return Result<int>.error(gRes.error());
         }
         chunk := gRes.unwrap();
         frame := encodeH2Frame(h2FrameData, 0, streamId, data[off:off + chunk]);
         sRes := h2SendRaw(ws, frame).await();
         if (sRes.hasError()) {
-            h2ReleaseWriteState(ws).await();
             return Result<int>.error(sRes.error());
         }
         off += chunk;
     }
-    h2ReleaseWriteState(ws).await();
     return Result<int>.value(total);
+}
+
+async func h2SendStreamData(ws *h2WriteState, streamId int, data []i8) Result<int> {
+    if (!ws.tryRetain()) return Result<int>.error(ErrClosed);
+    st := new(h2StreamSendCancelState);
+    st.ws = ws;
+    gf := h2GuardedStreamSendFuture{
+        fut: h2SendStreamDataInner(ws, streamId, data),
+        st: st,
+        cleanupKey: allocH2WriteCleanupKey()
+    };
+    res := gf.await();
+    wasCanceled := st.canceled;
+    st.mu.Destroy();
+    free(st);
+    if (!wasCanceled) {
+        h2ReleaseWriteState(ws).await();
+    }
+    return res;
 }
 
 func parseWindowUpdateIncrement(payload []i8) (int, bool) {
