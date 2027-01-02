@@ -700,6 +700,24 @@ async func upgradedReadFromConn(c *asyncConn, buf *connBuf, maxBytes int, state 
     return connRead(c, maxBytes > 0 ? maxBytes : 16384, 0, state, false).await();
 }
 
+async func upgradedReadFromTLS(t *tlsConn, buf *connBuf, maxBytes int, state *serverState) Result<[]i8> {
+    if (buf.avail() > 0) {
+        return Result<[]i8>.value(buf.takeBytes(maxBytes));
+    }
+    if (!tlsAcquireRef(t)) return Result<[]i8>.error("http: connection closed");
+    res := tlsReadAsync(t, maxBytes > 0 ? maxBytes : 16384, 0, state, false).await();
+    tlsReleaseRef(t).await();
+    return res;
+}
+
+async func upgradedWriteToTLS(t *tlsConn, data []i8, state *serverState) Result<int> {
+    if (!tlsAcquireRef(t)) return Result<int>.error("http: connection closed");
+    w := tlsWriteAllAsync(t, data, 0, state).await();
+    tlsReleaseRef(t).await();
+    if (w.hasError()) return Result<int>.error(w.error());
+    return Result<int>.value(len(data));
+}
+
 async func upgradedWriteToConn(c *asyncConn, data []i8, state *serverState) Result<int> {
     w := connWriteAll(c, data, 0, state).await();
     if (w.hasError()) return Result<int>.error(w.error());
@@ -722,15 +740,31 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
     u := new(UpgradedConn);
     u.remoteAddr = req.RemoteAddr;
     u.tls = req.TLS;
-    u.readFn = func(maxBytes int) Future<Result<[]i8>> {
-        return upgradedReadFromConn(connPtr, bufPtr, maxBytes, stPtr);
-    };
-    u.writeFn = func(data []i8) Future<Result<int>> {
-        return upgradedWriteToConn(connPtr, data, stPtr);
-    };
-    u.closeFn = func() Future<void> {
-        return connClose(connPtr);
-    };
+    if (c.tls != zero(*tlsConn)) {
+        // Transfer TLS ownership to UpgradedConn with refcounted teardown so
+        // concurrent Read/Write/Close cannot use-after-free *tlsConn.
+        tlsPtr := c.tls;
+        c.tls = zero(*tlsConn);
+        u.readFn = func(maxBytes int) Future<Result<[]i8>> {
+            return upgradedReadFromTLS(tlsPtr, bufPtr, maxBytes, stPtr);
+        };
+        u.writeFn = func(data []i8) Future<Result<int>> {
+            return upgradedWriteToTLS(tlsPtr, data, stPtr);
+        };
+        u.closeFn = func() Future<void> {
+            return tlsUpgradedClose(tlsPtr);
+        };
+    } else {
+        u.readFn = func(maxBytes int) Future<Result<[]i8>> {
+            return upgradedReadFromConn(connPtr, bufPtr, maxBytes, stPtr);
+        };
+        u.writeFn = func(data []i8) Future<Result<int>> {
+            return upgradedWriteToConn(connPtr, data, stPtr);
+        };
+        u.closeFn = func() Future<void> {
+            return connClose(connPtr);
+        };
+    }
 
     suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: cfg.errorLog};
     suf.await();

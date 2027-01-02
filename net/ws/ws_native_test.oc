@@ -354,6 +354,17 @@ async func testH2CFlow() string {
         _ => { return "expected Text over h2"; }
     }
 
+    // Exercise HTTP/2 flow control (> 65535 bytes requires WINDOW_UPDATE)
+    bigH2 := allocI8(80000);
+    for (i := 0; i < 80000; i++) bigH2[i] = ((i * 17 + 3) & 0x7F) -> i8;
+    if (conn.WriteBinary(bigH2).await().hasError()) return "h2 big write failed";
+    mBig := conn.ReadMessage().await();
+    if (mBig.hasError()) return "h2 big read failed: " + mBig.error();
+    match (mBig.unwrap()) {
+        Message.Binary(b) => { if (len(b) != 80000) return "h2 big len mismatch"; }
+        _ => { return "expected Binary over h2"; }
+    }
+
     _ = conn.Close(CloseNormalClosure, "bye h2").await();
     _ = srvHandle.await();
     listener.Close();

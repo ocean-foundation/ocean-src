@@ -389,11 +389,11 @@ func negotiateServerDeflate(h http.Header, opts *UpgradeOptions) (DeflateConfig,
 }
 
 // parseServerDeflateResponse validates the server's Sec-WebSocket-Extensions
-// response header against what the client offered.
-func parseServerDeflateResponse(h http.Header, offered bool) Result<DeflateConfig> {
+// response header against what the client offered per RFC 7692 §7.1.
+func parseServerDeflateResponse(h http.Header, offered DeflateConfig) Result<DeflateConfig> {
     elems := splitCommaTokens(h.Values("Sec-WebSocket-Extensions"));
     if (len(elems) == 0) return Result<DeflateConfig>.value(DeflateConfig{});
-    if (!offered) {
+    if (!offered.Enabled) {
         return Result<DeflateConfig>.error("ws: server sent unsolicited Sec-WebSocket-Extensions");
     }
     if (len(elems) != 1) {
@@ -402,6 +402,17 @@ func parseServerDeflateResponse(h http.Header, offered bool) Result<DeflateConfi
     cfg, _, ok := parseDeflateOffer(elems[0], true);
     if (!ok) {
         return Result<DeflateConfig>.error("ws: invalid permessage-deflate response");
+    }
+    if (offered.ServerNoContextTakeover && !cfg.ServerNoContextTakeover) {
+        return Result<DeflateConfig>.error("ws: server ignored requested server_no_context_takeover");
+    }
+    if (offered.ServerMaxWindowBits >= 8 && offered.ServerMaxWindowBits <= 15 &&
+        cfg.ServerMaxWindowBits > offered.ServerMaxWindowBits) {
+        return Result<DeflateConfig>.error("ws: server_max_window_bits exceeds client offer");
+    }
+    if (offered.ClientMaxWindowBits >= 8 && offered.ClientMaxWindowBits <= 15 &&
+        cfg.ClientMaxWindowBits > offered.ClientMaxWindowBits) {
+        return Result<DeflateConfig>.error("ws: client_max_window_bits exceeds client offer");
     }
     return Result<DeflateConfig>.value(cfg);
 }
@@ -419,6 +430,12 @@ struct parsedWSURL {
 }
 
 func parseWSURL(raw string) Result<parsedWSURL> {
+    for (i := 0; i < len(raw); i++) {
+        b := raw[i] -> u8;
+        if (b <= 0x20 || b == 0x7F) {
+            return Result<parsedWSURL>.error("ws: URL contains invalid control or whitespace character");
+        }
+    }
     scheme := "";
     rest := "";
     if (len(raw) >= 5 && asciiLower(raw[:5]) == "ws://") {
@@ -484,7 +501,18 @@ func parseWSURL(raw string) Result<parsedWSURL> {
     }
     if (host == "") return Result<parsedWSURL>.error("ws: empty host in URL");
     defaultPort := isTLS ? "443" : "80";
-    if (port == "") port = defaultPort;
+    if (port == "") {
+        port = defaultPort;
+    } else {
+        pNum := 0;
+        for (i := 0; i < len(port); i++) {
+            c := port[i];
+            if (c < '0' || c > '9') return Result<parsedWSURL>.error("ws: invalid port in URL");
+            pNum = pNum * 10 + ((c - '0') -> int);
+            if (pNum > 65535) return Result<parsedWSURL>.error("ws: port out of range in URL");
+        }
+        if (pNum <= 0) return Result<parsedWSURL>.error("ws: invalid port in URL");
+    }
 
     hostForHeader := bracketed ? ("[" + host + "]") : host;
     hostHeader := port == defaultPort ? hostForHeader : (hostForHeader + ":" + port);

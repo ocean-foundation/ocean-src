@@ -4,6 +4,40 @@ package ws;
 import "asyncio";
 import "net";
 import "net/http";
+import "time";
+
+func remainingDeadlineNs(deadline int) int {
+    if (deadline <= 0) return 0;
+    rem := deadline - time.Monotonic();
+    return rem > 0 ? rem : -1;
+}
+
+async func dialTcpWithDeadline(addr string, deadline int) Result<net.TcpStream> {
+    if (deadline <= 0) return net.Dial(addr).await();
+    rem := remainingDeadlineNs(deadline);
+    if (rem < 0) return Result<net.TcpStream>.error("ws: handshake timeout exceeded");
+    r := asyncio.Timeout<Result<net.TcpStream>>(rem, net.Dial(addr)).await();
+    if (r.hasError()) return Result<net.TcpStream>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
+async func readWithDeadline(tr wsTransport, maxBytes int, deadline int) Result<[]i8> {
+    if (deadline <= 0) return tr.readFn(maxBytes).await();
+    rem := remainingDeadlineNs(deadline);
+    if (rem < 0) return Result<[]i8>.error("ws: handshake timeout exceeded");
+    r := asyncio.Timeout<Result<[]i8>>(rem, tr.readFn(maxBytes)).await();
+    if (r.hasError()) return Result<[]i8>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
+async func writeWithDeadline(tr wsTransport, data []i8, deadline int) Result<int> {
+    if (deadline <= 0) return tr.writeFn(data).await();
+    rem := remainingDeadlineNs(deadline);
+    if (rem < 0) return Result<int>.error("ws: handshake timeout exceeded");
+    r := asyncio.Timeout<Result<int>>(rem, tr.writeFn(data)).await();
+    if (r.hasError()) return Result<int>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
 
 func isValidHeaderLineValue(s string) bool {
     for (i := 0; i < len(s); i++) {
@@ -87,15 +121,24 @@ func buildClientDeflateOffer(opts DialOptions) DeflateConfig {
     };
 }
 
-async func dialHTTP1Async(u parsedWSURL, opts DialOptions) Result<DialResult> {
-    tcpRes := net.Dial(u.dialAddr).await();
+async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<DialResult> {
+    tcpRes := dialTcpWithDeadline(u.dialAddr, deadline).await();
     if (tcpRes.hasError()) return Result<DialResult>.error(tcpRes.error());
     stream := tcpRes.unwrap();
 
     tr: wsTransport;
     if (u.isTLS) {
+        tlsTimeout := 0;
+        if (deadline > 0) {
+            rem := remainingDeadlineNs(deadline);
+            if (rem < 0) {
+                stream.Close();
+                return Result<DialResult>.error("ws: handshake timeout exceeded");
+            }
+            tlsTimeout = rem;
+        }
         alpn := []string{"http/1.1"};
-        tlsRes := http.TLSClientHandshake(stream, u.host, opts.TLSConfig, alpn, opts.HandshakeTimeout).await();
+        tlsRes := http.TLSClientHandshake(stream, u.host, opts.TLSConfig, alpn, tlsTimeout).await();
         if (tlsRes.hasError()) {
             stream.Close();
             return Result<DialResult>.error(tlsRes.error());
@@ -157,7 +200,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions) Result<DialResult> {
     }
     reqText += "\r\n";
 
-    wRes := tr.writeFn(reqText -> []i8).await();
+    wRes := writeWithDeadline(tr, reqText -> []i8, deadline).await();
     if (wRes.hasError()) {
         tr.closeFn().await();
         return Result<DialResult>.error(wRes.error());
@@ -171,7 +214,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions) Result<DialResult> {
             tr.closeFn().await();
             return Result<DialResult>.error("ws: response headers too large");
         }
-        rRes := tr.readFn(4096).await();
+        rRes := readWithDeadline(tr, 4096, deadline).await();
         if (rRes.hasError()) {
             tr.closeFn().await();
             return Result<DialResult>.error(rRes.error());
@@ -219,7 +262,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions) Result<DialResult> {
         }
     }
 
-    deflateRes := parseServerDeflateResponse(resp.Header, offerDeflate.Enabled);
+    deflateRes := parseServerDeflateResponse(resp.Header, offerDeflate);
     if (deflateRes.hasError()) {
         tr.closeFn().await();
         return Result<DialResult>.error(deflateRes.error());
@@ -239,24 +282,16 @@ async func dialWithInnerAsync(url string, opts DialOptions) Result<DialResult> {
     uRes := parseWSURL(url);
     if (uRes.hasError()) return Result<DialResult>.error(uRes.error());
     u := uRes.unwrap();
+    deadline := opts.HandshakeTimeout > 0 ? (time.Monotonic() + opts.HandshakeTimeout) : 0;
     if (opts.HTTP2) {
-        return dialHTTP2Async(u, opts).await();
+        return dialHTTP2Async(u, opts, deadline).await();
     }
-    return dialHTTP1Async(u, opts).await();
-}
-
-async func dialWithTimeoutAsync(url string, opts DialOptions) Result<DialResult> {
-    r := asyncio.Timeout<Result<DialResult>>(opts.HandshakeTimeout, dialWithInnerAsync(url, opts)).await();
-    if (r.hasError()) return Result<DialResult>.error("ws: handshake timeout exceeded");
-    return r.unwrap();
+    return dialHTTP1Async(u, opts, deadline).await();
 }
 
 // DialWith connects to a WebSocket server at url (ws:// or wss://) using opts
 // and returns both the established *Conn and the handshake http.Response.
 func DialWith(url string, opts DialOptions) Future<Result<DialResult>> {
-    if (opts.HandshakeTimeout > 0) {
-        return dialWithTimeoutAsync(url, opts);
-    }
     return dialWithInnerAsync(url, opts);
 }
 

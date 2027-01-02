@@ -918,6 +918,7 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
     conn := new(tlsConn);
     conn.stream = stream;
     conn.ssl = ssl;
+    conn.refCount = 1;
 
     rawFd := stream.RawFd();
     if (rawFd >= 0 && (sslProcs.sslSetFd -> int) != 0) {
@@ -1805,30 +1806,48 @@ async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg 
     }
 
     targetHost := cfg.ServerName != "" ? cfg.ServerName : serverName;
-    if (targetHost != "" && index(targetHost, "\0") < 0) {
-        if (!looksLikeIPLiteral(targetHost)) {
-            sniBuf := (targetHost + "\0") -> []i8;
-            _ = sslCtrl(ssl, sslCtrlSetTlsextHostname, tlsExtNameTypeHostName -> int, (sniBuf.data) -> (*void));
+    if (!cfg.InsecureSkipVerify) {
+        if (targetHost == "" || index(targetHost, "\0") >= 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: invalid TLS server name for verification");
         }
-        if (!cfg.InsecureSkipVerify && (sslProcs.sslGet0Param -> int) != 0) {
-            param := sslProcs.sslGet0Param(ssl);
-            if ((param -> int) != 0) {
-                if (looksLikeIPLiteral(targetHost)) {
-                    if ((sslProcs.x509ParamSet1IpAsc -> int) != 0) {
-                        ipBuf := (targetHost + "\0") -> []i8;
-                        _ = sslProcs.x509ParamSet1IpAsc(param, ipBuf.data);
-                    }
-                } else if ((sslProcs.x509ParamSet1Host -> int) != 0) {
-                    hBuf := (targetHost + "\0") -> []i8;
-                    _ = sslProcs.x509ParamSet1Host(param, hBuf.data, len(targetHost) -> uint);
-                }
+        if ((sslProcs.sslGet0Param -> int) == 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: OpenSSL peer verification API unavailable");
+        }
+        param := sslProcs.sslGet0Param(ssl);
+        if ((param -> int) == 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: SSL_get0_param failed");
+        }
+        verifySetOk := false;
+        if (looksLikeIPLiteral(targetHost)) {
+            if ((sslProcs.x509ParamSet1IpAsc -> int) != 0) {
+                ipBuf := (targetHost + "\0") -> []i8;
+                verifySetOk = sslProcs.x509ParamSet1IpAsc(param, ipBuf.data) == 1;
             }
+        } else if ((sslProcs.x509ParamSet1Host -> int) != 0) {
+            hBuf := (targetHost + "\0") -> []i8;
+            verifySetOk = sslProcs.x509ParamSet1Host(param, hBuf.data, len(targetHost) -> uint) == 1;
         }
+        if (!verifySetOk) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to set TLS peer hostname/IP verification");
+        }
+    }
+    if (targetHost != "" && index(targetHost, "\0") < 0 && !looksLikeIPLiteral(targetHost)) {
+        sniBuf := (targetHost + "\0") -> []i8;
+        _ = sslCtrl(ssl, sslCtrlSetTlsextHostname, tlsExtNameTypeHostName -> int, (sniBuf.data) -> (*void));
     }
 
     conn := new(tlsConn);
     conn.stream = stream;
     conn.ssl = ssl;
+    conn.refCount = 1;
     conn.ownedCtx = ctx;
 
     rawFd := stream.RawFd();

@@ -60,14 +60,14 @@ func (l *asyncWriteLock) acquire() Future<void> {
 func (l *asyncWriteLock) release() {
     l.mu.Lock();
     l.locked = false;
-    hasNext := len(l.waiters) > 0;
-    nextWk: Waker;
-    if (hasNext) {
-        nextWk = l.waiters[0];
-        l.waiters = l.waiters[1:];
-    }
+    toWake := l.waiters;
+    l.waiters = []Waker{};
     l.mu.Unlock();
-    if (hasNext) nextWk.wake();
+    // Wake all queued waiters so a cancelled/dropped waiter cannot deadlock
+    // subsequent live writers.
+    for (i := 0; i < len(toWake); i++) {
+        toWake[i].wake();
+    }
 }
 
 // ---- Transport Abstraction ----
@@ -76,6 +76,7 @@ struct wsTransport {
     readFn func(int) Future<Result<[]i8>>;
     writeFn func([]i8) Future<Result<int>>;
     closeFn func() Future<void>;
+    shutdownFn func();
     remoteAddr string;
     tls Optional<http.ConnectionState>;
 }
@@ -90,6 +91,7 @@ func transportFromTcpStream(stream net.TcpStream) wsTransport {
         readFn: func(maxBytes int) Future<Result<[]i8>> { return s.Read(maxBytes); },
         writeFn: func(data []i8) Future<Result<int>> { return s.Write(data); },
         closeFn: func() Future<void> { return tcpStreamCloseAsync(s); },
+        shutdownFn: func() { s.Shutdown(); },
         remoteAddr: stream.RemoteAddr(),
         tls: .none
     };
@@ -107,6 +109,7 @@ func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport 
         readFn: func(maxBytes int) Future<Result<[]i8>> { return up.Read(maxBytes); },
         writeFn: func(data []i8) Future<Result<int>> { return up.Write(data); },
         closeFn: func() Future<void> { return upgradedConnCloseOwnedAsync(up, owned); },
+        shutdownFn: func() {},
         remoteAddr: u.RemoteAddr(),
         tls: u.TLS()
     };
@@ -132,9 +135,14 @@ struct Conn {
     @private autoPong bool;
     @private readBuf []i8;
     @private readOff int;
+    @private inFrag bool;
+    @private fragOpcode u8;
+    @private fragCompressed bool;
+    @private fragAccum []i8;
     @private writeLock *asyncWriteLock;
     @private stateMu runtime.FastMutex;
     @private closed bool;
+    @private transportClosed bool;
     @private closeSent bool;
     @private closeReceived bool;
 }
@@ -214,23 +222,23 @@ func (c *Conn) markClosed() bool {
     return !wasClosed;
 }
 
-async func closeTransportBoolAsync(closeFn func() Future<void>) bool {
-    closeFn().await();
-    return true;
-}
-
-// CloseNow immediately closes the underlying transport without waiting for a
-// Close handshake. Safe to call multiple times.
+// CloseNow immediately marks the connection closed and wakes blocked I/O
+// without waiting for a Close handshake. Safe to call multiple times.
 func (c *Conn) CloseNow() {
     if (c == zero(*Conn)) return;
     if (c.markClosed()) {
-        runtime.SpawnDetached<bool>(closeTransportBoolAsync(c.transport.closeFn));
+        c.transport.shutdownFn();
     }
 }
 
 async func connCloseAsync(c *Conn) {
     if (c == zero(*Conn)) return;
-    if (c.markClosed()) {
+    c.stateMu.Lock();
+    c.closed = true;
+    shouldCloseTransport := !c.transportClosed;
+    c.transportClosed = true;
+    c.stateMu.Unlock();
+    if (shouldCloseTransport) {
         c.transport.closeFn().await();
     }
 }
@@ -424,11 +432,6 @@ func (c *Conn) WriteMessage(msg Message) Future<Result<bool>> {
 async func connReadMessageAsync(c *Conn) Result<Message> {
     if (c == zero(*Conn) || c.IsClosed()) return Result<Message>.error(ErrClosed);
 
-    inFrag := false;
-    fragOpcode: u8 = 0;
-    fragCompressed := false;
-    accum := []i8{};
-
     for (;;) {
         // Parse frame header incrementally.
         hdr: frameHeader;
@@ -508,7 +511,7 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
 
         // Data frame (Text, Binary, or Continuation).
         if (hdr.opcode == opcodeContinuation) {
-            if (!inFrag) {
+            if (!c.inFrag) {
                 connFailProtocol(c, CloseProtocolError, "ws: unexpected continuation frame").await();
                 return Result<Message>.error("ws: unexpected continuation frame");
             }
@@ -516,14 +519,14 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
                 connFailProtocol(c, CloseProtocolError, "ws: RSV1 set on continuation frame").await();
                 return Result<Message>.error("ws: RSV1 set on continuation frame");
             }
-            if (c.maxMessageBytes > 0 && len(accum) + len(payload) > c.maxMessageBytes) {
+            if (c.maxMessageBytes > 0 && len(c.fragAccum) + len(payload) > c.maxMessageBytes) {
                 connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
                 return Result<Message>.error(ErrMessageTooBig);
             }
-            if (len(payload) > 0) accum += payload;
+            if (len(payload) > 0) c.fragAccum += payload;
             if (!hdr.fin) continue;
         } else {
-            if (inFrag) {
+            if (c.inFrag) {
                 connFailProtocol(c, CloseProtocolError, "ws: expected continuation frame").await();
                 return Result<Message>.error("ws: expected continuation frame");
             }
@@ -532,21 +535,28 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
                 return Result<Message>.error(ErrMessageTooBig);
             }
             if (!hdr.fin) {
-                inFrag = true;
-                fragOpcode = hdr.opcode;
-                fragCompressed = hdr.rsv1;
-                accum = payload;
+                c.inFrag = true;
+                c.fragOpcode = hdr.opcode;
+                c.fragCompressed = hdr.rsv1;
+                c.fragAccum = payload;
                 continue;
             }
-            fragOpcode = hdr.opcode;
-            fragCompressed = hdr.rsv1;
-            accum = payload;
+            c.fragOpcode = hdr.opcode;
+            c.fragCompressed = hdr.rsv1;
+            c.fragAccum = payload;
         }
 
-        // Complete data message assembled.
-        finalData := accum;
-        if (fragCompressed) {
-            infRes, tooBig := c.inflater.inflateMessage(accum, c.maxMessageBytes);
+        // Complete data message assembled; reset fragmentation state on Conn.
+        finalOpcode := c.fragOpcode;
+        finalCompressed := c.fragCompressed;
+        finalData := c.fragAccum;
+        c.inFrag = false;
+        c.fragOpcode = 0;
+        c.fragCompressed = false;
+        c.fragAccum = []i8{};
+
+        if (finalCompressed) {
+            infRes, tooBig := c.inflater.inflateMessage(finalData, c.maxMessageBytes);
             if (infRes.hasError()) {
                 failCode := tooBig ? CloseMessageTooBig : CloseInvalidPayload;
                 connFailProtocol(c, failCode, infRes.error()).await();
@@ -555,7 +565,7 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
             finalData = infRes.unwrap();
         }
 
-        if (fragOpcode == opcodeText) {
+        if (finalOpcode == opcodeText) {
             text := finalData -> string;
             if (!utf8.Valid(text)) {
                 connFailProtocol(c, CloseInvalidPayload, ErrInvalidUTF8).await();

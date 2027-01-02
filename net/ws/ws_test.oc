@@ -229,4 +229,10 @@ func TestParseWSURL(t *testing.T) {
     if (!parseWSURL("http://example.com/ws").hasError()) {
         t.Fatal("http:// scheme should be rejected");
     }
+    if (!parseWSURL("ws://127.0.0.1:8080/chat HTTP/1.1\r\nX-Injected: 1").hasError()) {
+        t.Fatal("URL with spaces/CRLF must be rejected");
+    }
+    if (!parseWSURL("ws://127.0.0.1:99999/ws").hasError()) {
+        t.Fatal("out-of-range port must be rejected");
+    }
 }
