@@ -468,6 +468,7 @@ struct h2StreamQueue {
     refCount int;
     buf []i8;
     off int;
+    pendingPadFlow int;
     eof bool;
     errMsg string;
     hasWaiter bool;
@@ -505,14 +506,19 @@ func (q *h2StreamQueue) release() {
     }
 }
 
-func (q *h2StreamQueue) push(data []i8) {
+func (q *h2StreamQueue) push(data []i8, extraPadFlow int) {
     q.mu.Lock();
-    if (!q.eof && len(data) > 0) {
-        if (q.off >= len(q.buf)) {
-            q.buf = data;
-            q.off = 0;
-        } else {
-            q.buf += data;
+    if (!q.eof) {
+        if (len(data) > 0) {
+            if (q.off >= len(q.buf)) {
+                q.buf = data;
+                q.off = 0;
+            } else {
+                q.buf += data;
+            }
+        }
+        if (extraPadFlow > 0) {
+            q.pendingPadFlow += extraPadFlow;
         }
     }
     hasW := q.hasWaiter;
@@ -520,6 +526,14 @@ func (q *h2StreamQueue) push(data []i8) {
     q.hasWaiter = false;
     q.mu.Unlock();
     if (hasW) wk.wake();
+}
+
+func (q *h2StreamQueue) takePendingPadFlow() int {
+    q.mu.Lock();
+    v := q.pendingPadFlow;
+    q.pendingPadFlow = 0;
+    q.mu.Unlock();
+    return v;
 }
 
 func (q *h2StreamQueue) closeWithErr(errMsg string) {
@@ -566,12 +580,40 @@ func (f *h2QueueReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
     return Poll<Result<[]i8>>.pending;
 }
 
-async func h2ReadQueueAsync(q *h2StreamQueue, maxBytes int) Result<[]i8> {
+async func h2SendControlFrameDetached(ws *h2WriteState, raw []i8) bool {
+    _ = h2SendRaw(ws, raw).await();
+    h2ReleaseWriteState(ws).await();
+    return true;
+}
+
+func h2SpawnControlFrame(ws *h2WriteState, raw []i8) {
+    if (!ws.tryRetain()) return;
+    runtime.SpawnDetached<bool>(h2SendControlFrameDetached(ws, raw));
+}
+
+async func h2ReadQueueAsync(ws *h2WriteState, streamId int, q *h2StreamQueue, maxBytes int) Result<[]i8> {
     if (!q.retain()) return Result<[]i8>.value([]i8{});
     rf := h2QueueReadFuture{q: q, maxBytes: maxBytes};
     res := rf.await();
+    if (!res.hasError()) {
+        nRead := len(res.unwrap());
+        padFlow := q.takePendingPadFlow();
+        replenish := nRead + padFlow;
+        if (replenish > 0 && ws != zero(*h2WriteState)) {
+            // Replenish connection + stream flow-control windows only as bytes
+            // are actually consumed by the reader (true backpressure, no OOM).
+            wu := encodeH2WindowUpdate(0, replenish) + encodeH2WindowUpdate(streamId, replenish);
+            h2SpawnControlFrame(ws, wu);
+        }
+    }
     q.release();
     return res;
+}
+
+async func h2ReleaseOnDestroyAsync(ws *h2WriteState, q *h2StreamQueue) bool {
+    q.release();
+    h2ReleaseWriteState(ws).await();
+    return true;
 }
 
 // ---- Buffered HTTP/2 Frame Reader ----
@@ -945,14 +987,9 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
                 break;
             }
             payload := dRes.unwrap();
-            if (len(payload) > 0) {
-                q.push(payload);
-            }
-            // RFC 9113 §6.9.1: replenish by full flow-controlled frame payload (including padding).
-            flowLen := len(f.payload);
-            if (flowLen > 0) {
-                _ = h2SendRaw(ws, encodeH2WindowUpdate(0, flowLen)).await();
-                _ = h2SendRaw(ws, encodeH2WindowUpdate(streamId, flowLen)).await();
+            extraPad := len(f.payload) - len(payload);
+            if (len(payload) > 0 || extraPad > 0) {
+                q.push(payload, extraPad);
             }
             if ((f.flags & h2FlagEndStream) != 0) {
                 q.closeWithErr("");
@@ -986,11 +1023,11 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
                     }
                 }
                 if (!settingsOk) break;
-                _ = h2SendRaw(ws, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+                h2SpawnControlFrame(ws, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{}));
             }
         } else if (f.kind == h2FramePing) {
             if ((f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
-                _ = h2SendRaw(ws, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload)).await();
+                h2SpawnControlFrame(ws, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload));
             }
         } else if (f.kind == h2FrameRstStream && f.streamId == streamId) {
             q.closeWithErr("ws: h2 stream reset by peer");
@@ -1011,11 +1048,10 @@ async func h2ClientCloseStreamAsync(wsPtr *h2WriteState, sid int, qPtr *h2Stream
     _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, sid, []i8{})).await();
     wsPtr.markClosedAndWake();
     qPtr.closeWithErr("");
-    // Close underlying transport (refcounted on tlsConn) to wake reader loop,
-    // without freeing ownedUp until both stream and reader loop release wsPtr.
+    // Close underlying transport (refcounted on tlsConn) to wake reader loop.
+    // Conn's own reference on wsPtr and qPtr is released in Conn.destroy() so
+    // concurrent callers cannot UAF wsPtr/qPtr while *Conn is still alive.
     wsPtr.tr.closeFn().await();
-    qPtr.release();
-    h2ReleaseWriteState(wsPtr).await();
 }
 
 async func h2ServerCloseStreamAsync(wsPtr *h2WriteState, streamId int, qPtr *h2StreamQueue) {
@@ -1077,6 +1113,8 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     // Wait for server's initial SETTINGS and verify SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 (RFC 8441 §3).
     enableConnect := false;
     peerInitWin := h2DefaultWindowSize;
+    connWinDelta := 0;
+    streamWinDelta := 0;
     gotServerSettings := false;
     for (!gotServerSettings) {
         fRes := h2ReadFrameWithDeadline(reader, deadline).await();
@@ -1115,6 +1153,16 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
                 return Result<DialResult>.error(ackRes.error());
             }
             gotServerSettings = true;
+        } else if (f.kind == h2FrameWindowUpdate) {
+            inc, ok := parseWindowUpdateIncrement(f.payload);
+            if (!ok) {
+                free(reader);
+                tr.closeFn().await();
+                if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
+                return Result<DialResult>.error("ws: h2 invalid WINDOW_UPDATE");
+            }
+            if (f.streamId == 0) connWinDelta += inc;
+            else if (f.streamId == 1) streamWinDelta += inc;
         } else if (f.kind == h2FrameGoAway) {
             free(reader);
             tr.closeFn().await();
@@ -1269,6 +1317,18 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
                 }
             }
             _ = writeWithDeadline(tr, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{}), deadline).await();
+        } else if (f.kind == h2FrameWindowUpdate) {
+            inc, ok := parseWindowUpdateIncrement(f.payload);
+            if (!ok) {
+                free(dec);
+                free(resp);
+                free(reader);
+                tr.closeFn().await();
+                if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
+                return Result<DialResult>.error("ws: h2 invalid WINDOW_UPDATE");
+            }
+            if (f.streamId == 0) connWinDelta += inc;
+            else if (f.streamId == streamId) streamWinDelta += inc;
         } else if (f.kind == h2FramePing && (f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
             _ = writeWithDeadline(tr, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload), deadline).await();
         } else if (f.kind == h2FrameRstStream && f.streamId == streamId) {
@@ -1321,10 +1381,12 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     }
     deflateCfg := deflateRes.unwrap();
 
-    // 2 refs: 1 for h2ClientReaderLoop, 1 for stream closeFn
+    // 2 refs: 1 for h2ClientReaderLoop, 1 owned by Conn (released in Conn.destroy)
     wsState := newH2WriteState(tr, ownedUp, 2);
     wsState.initialStreamWin = peerInitWin;
     wsState.registerStreamWin(streamId);
+    if (connWinDelta > 0) _ = wsState.applyWindowUpdate(0, connWinDelta);
+    if (streamWinDelta > 0) _ = wsState.applyWindowUpdate(streamId, streamWinDelta);
     q := newH2StreamQueue();
     if (headersEndStream) q.closeWithErr("");
     runtime.SpawnDetached<bool>(h2ClientReaderLoop(reader, wsState, streamId, q));
@@ -1334,7 +1396,7 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     sid := streamId;
     streamTr := wsTransport{
         readFn: func(maxBytes int) Future<Result<[]i8>> {
-            return h2ReadQueueAsync(qPtr, maxBytes);
+            return h2ReadQueueAsync(wsPtr, sid, qPtr, maxBytes);
         },
         writeFn: func(data []i8) Future<Result<int>> {
             return h2SendStreamData(wsPtr, sid, data);
@@ -1345,6 +1407,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         shutdownFn: func() {
             qPtr.closeWithErr("");
         },
+        onDestroyFn: func() {
+            runtime.SpawnDetached<bool>(h2ReleaseOnDestroyAsync(wsPtr, qPtr));
+        },
+        hasOnDestroy: true,
         remoteAddr: tr.remoteAddr,
         tls: tr.tls
     };
@@ -1483,20 +1549,20 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                     }
                 }
                 if (!settingsOk) {
-                    _ = h2SendRaw(wsState, encodeH2GoAway(lastClientStreamId, 3)).await();
+                    h2SpawnControlFrame(wsState, encodeH2GoAway(lastClientStreamId, 3));
                     break;
                 }
-                _ = h2SendRaw(wsState, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+                h2SpawnControlFrame(wsState, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{}));
             }
         } else if (f.kind == h2FrameWindowUpdate) {
             inc, ok := parseWindowUpdateIncrement(f.payload);
             if (!ok || !wsState.applyWindowUpdate(f.streamId, inc)) {
-                _ = h2SendRaw(wsState, encodeH2GoAway(lastClientStreamId, 3)).await();
+                h2SpawnControlFrame(wsState, encodeH2GoAway(lastClientStreamId, 3));
                 break;
             }
         } else if (f.kind == h2FramePing) {
             if ((f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
-                _ = h2SendRaw(wsState, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload)).await();
+                h2SpawnControlFrame(wsState, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload));
             }
         } else if (f.kind == h2FrameGoAway) {
             break;
@@ -1515,26 +1581,23 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
             if (dRes.hasError()) break;
             payload := dRes.unwrap();
             flowLen := len(f.payload);
-            // Always replenish the connection-level window even if the stream was
-            // already closed concurrently, so other multiplexed streams do not stall.
-            if (flowLen > 0) {
-                _ = h2SendRaw(wsState, encodeH2WindowUpdate(0, flowLen)).await();
-            }
             wsState.mu.Lock();
             q, ok := wsState.streams[f.streamId];
             if (ok && !q.retain()) ok = false;
             wsState.mu.Unlock();
             if (ok) {
-                if (len(payload) > 0) {
-                    q.push(payload);
-                }
-                if (flowLen > 0) {
-                    _ = h2SendRaw(wsState, encodeH2WindowUpdate(f.streamId, flowLen)).await();
+                extraPad := flowLen - len(payload);
+                if (len(payload) > 0 || extraPad > 0) {
+                    q.push(payload, extraPad);
                 }
                 if ((f.flags & h2FlagEndStream) != 0) {
                     q.closeWithErr("");
                 }
                 q.release();
+            } else if (flowLen > 0) {
+                // Stream already closed; replenish connection-level window asynchronously
+                // so other multiplexed streams cannot stall and reader loop never blocks.
+                h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, flowLen));
             }
         } else if (f.kind == h2FrameHeaders) {
             sid := f.streamId;
@@ -1572,7 +1635,16 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
             req.Method = method;
             req.Host = authority;
             req.URL = path;
-            req.Path = path;
+            qPos := -1;
+            for (qi := 0; qi < len(path); qi++) {
+                if (path[qi] == '?') { qPos = qi; break; }
+            }
+            if (qPos >= 0) {
+                req.Path = path[:qPos];
+                req.RawQuery = path[qPos + 1:];
+            } else {
+                req.Path = path;
+            }
 
             if (method != "CONNECT") {
                 h2ServerSendError(wsState, sid, http.StatusMethodNotAllowed, "allow", "CONNECT").await();
@@ -1632,7 +1704,7 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
             streamId := sid;
             streamTr := wsTransport{
                 readFn: func(maxBytes int) Future<Result<[]i8>> {
-                    return h2ReadQueueAsync(qPtr, maxBytes);
+                    return h2ReadQueueAsync(wsPtr, streamId, qPtr, maxBytes);
                 },
                 writeFn: func(data []i8) Future<Result<int>> {
                     return h2SendStreamData(wsPtr, streamId, data);

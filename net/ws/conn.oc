@@ -1,6 +1,7 @@
 @target(native)
 package ws;
 
+import "asyncio";
 import "net";
 import "net/http";
 import "runtime";
@@ -74,9 +75,13 @@ func (l *asyncWriteLock) release() {
 
 struct wsTransport {
     readFn func(int) Future<Result<[]i8>>;
+    readTimeoutFn func(int, int) Future<Result<[]i8>>;
     writeFn func([]i8) Future<Result<int>>;
+    writeTimeoutFn func([]i8, int) Future<Result<int>>;
     closeFn func() Future<void>;
     shutdownFn func();
+    onDestroyFn func();
+    hasOnDestroy bool;
     remoteAddr string;
     tls Optional<http.ConnectionState>;
 }
@@ -85,11 +90,27 @@ async func tcpStreamCloseAsync(s net.TcpStream) {
     s.Close();
 }
 
+async func tcpReadTimeoutAsync(s net.TcpStream, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (timeoutNs <= 0) return s.Read(maxBytes).await();
+    r := asyncio.Timeout<Result<[]i8>>(timeoutNs, s.Read(maxBytes)).await();
+    if (r.hasError()) return Result<[]i8>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
+async func tcpWriteTimeoutAsync(s net.TcpStream, data []i8, timeoutNs int) Result<int> {
+    if (timeoutNs <= 0) return s.Write(data).await();
+    r := asyncio.Timeout<Result<int>>(timeoutNs, s.Write(data)).await();
+    if (r.hasError()) return Result<int>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
 func transportFromTcpStream(stream net.TcpStream) wsTransport {
     s := stream;
     return wsTransport{
         readFn: func(maxBytes int) Future<Result<[]i8>> { return s.Read(maxBytes); },
+        readTimeoutFn: func(maxBytes int, timeoutNs int) Future<Result<[]i8>> { return tcpReadTimeoutAsync(s, maxBytes, timeoutNs); },
         writeFn: func(data []i8) Future<Result<int>> { return s.Write(data); },
+        writeTimeoutFn: func(data []i8, timeoutNs int) Future<Result<int>> { return tcpWriteTimeoutAsync(s, data, timeoutNs); },
         closeFn: func() Future<void> { return tcpStreamCloseAsync(s); },
         shutdownFn: func() { s.Shutdown(); },
         remoteAddr: stream.RemoteAddr(),
@@ -106,7 +127,9 @@ func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport 
     up := u;
     return wsTransport{
         readFn: func(maxBytes int) Future<Result<[]i8>> { return up.Read(maxBytes); },
+        readTimeoutFn: func(maxBytes int, timeoutNs int) Future<Result<[]i8>> { return up.ReadWithTimeout(maxBytes, timeoutNs); },
         writeFn: func(data []i8) Future<Result<int>> { return up.Write(data); },
+        writeTimeoutFn: func(data []i8, timeoutNs int) Future<Result<int>> { return up.WriteWithTimeout(data, timeoutNs); },
         closeFn: func() Future<void> { return upgradedConnCloseOnlyAsync(up); },
         shutdownFn: func() { up.Shutdown(); },
         remoteAddr: u.RemoteAddr(),
@@ -254,6 +277,9 @@ func (c *Conn) Free() {
 
 func (c *Conn) destroy() {
     if (c == zero(*Conn)) return;
+    if (c.transport.hasOnDestroy) {
+        c.transport.onDestroyFn();
+    }
     if (c.ownedUp != zero(*http.UpgradedConn)) {
         free(c.ownedUp);
         c.ownedUp = zero(*http.UpgradedConn);

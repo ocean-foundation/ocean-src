@@ -105,8 +105,8 @@ func StatusText(code int) string {
 // is borrowed for the duration of the callback and closed automatically when the
 // callback returns.
 struct UpgradedConn {
-    @private readFn func(int) Future<Result<[]i8>>;
-    @private writeFn func([]i8) Future<Result<int>>;
+    @private readFn func(int, int) Future<Result<[]i8>>;
+    @private writeFn func([]i8, int) Future<Result<int>>;
     @private closeFn func() Future<void>;
     @private shutdownFn func();
     @private hasShutdown bool;
@@ -115,15 +115,15 @@ struct UpgradedConn {
     @private closed bool;
 }
 
-async func upgradedConnReadAsync(c *UpgradedConn, maxBytes int) Result<[]i8> {
+async func upgradedConnReadAsync(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
     if (c == zero(*UpgradedConn) || c.closed) return Result<[]i8>.error("http: connection closed");
-    return c.readFn(maxBytes).await();
+    return c.readFn(maxBytes, timeoutNs).await();
 }
 
-async func upgradedConnWriteAsync(c *UpgradedConn, data []i8) Result<int> {
+async func upgradedConnWriteAsync(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
     if (c == zero(*UpgradedConn) || c.closed) return Result<int>.error("http: connection closed");
     if (len(data) == 0) return Result<int>.value(0);
-    return c.writeFn(data).await();
+    return c.writeFn(data, timeoutNs).await();
 }
 
 async func upgradedConnCloseAsync(c *UpgradedConn) {
@@ -135,17 +135,29 @@ async func upgradedConnCloseAsync(c *UpgradedConn) {
 // Read reads up to maxBytes asynchronously from the upgraded connection.
 // Any bytes already buffered after the HTTP upgrade request are returned first.
 func (c *UpgradedConn) Read(maxBytes int) Future<Result<[]i8>> {
-    return upgradedConnReadAsync(c, maxBytes);
+    return upgradedConnReadAsync(c, maxBytes, 0);
+}
+
+// ReadWithTimeout reads up to maxBytes asynchronously with a nanosecond timeout
+// (0 means no timeout).
+func (c *UpgradedConn) ReadWithTimeout(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
+    return upgradedConnReadAsync(c, maxBytes, timeoutNs);
 }
 
 // Write writes all bytes in data asynchronously to the upgraded connection.
 func (c *UpgradedConn) Write(data []i8) Future<Result<int>> {
-    return upgradedConnWriteAsync(c, data);
+    return upgradedConnWriteAsync(c, data, 0);
+}
+
+// WriteWithTimeout writes all bytes in data asynchronously with a nanosecond
+// timeout (0 means no timeout).
+func (c *UpgradedConn) WriteWithTimeout(data []i8, timeoutNs int) Future<Result<int>> {
+    return upgradedConnWriteAsync(c, data, timeoutNs);
 }
 
 // WriteString writes all bytes in text asynchronously to the upgraded connection.
 func (c *UpgradedConn) WriteString(text string) Future<Result<int>> {
-    return upgradedConnWriteAsync(c, text -> []i8);
+    return upgradedConnWriteAsync(c, text -> []i8, 0);
 }
 
 // Close closes the upgraded connection. It is safe to call more than once.

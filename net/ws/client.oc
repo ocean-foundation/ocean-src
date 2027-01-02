@@ -25,18 +25,22 @@ async func readWithDeadline(tr wsTransport, maxBytes int, deadline int) Result<[
     if (deadline <= 0) return tr.readFn(maxBytes).await();
     rem := remainingDeadlineNs(deadline);
     if (rem < 0) return Result<[]i8>.error("ws: handshake timeout exceeded");
-    r := asyncio.Timeout<Result<[]i8>>(rem, tr.readFn(maxBytes)).await();
-    if (r.hasError()) return Result<[]i8>.error("ws: handshake timeout exceeded");
-    return r.unwrap();
+    res := tr.readTimeoutFn(maxBytes, rem).await();
+    if (res.hasError() && res.error() == "http: timeout exceeded") {
+        return Result<[]i8>.error("ws: handshake timeout exceeded");
+    }
+    return res;
 }
 
 async func writeWithDeadline(tr wsTransport, data []i8, deadline int) Result<int> {
     if (deadline <= 0) return tr.writeFn(data).await();
     rem := remainingDeadlineNs(deadline);
     if (rem < 0) return Result<int>.error("ws: handshake timeout exceeded");
-    r := asyncio.Timeout<Result<int>>(rem, tr.writeFn(data)).await();
-    if (r.hasError()) return Result<int>.error("ws: handshake timeout exceeded");
-    return r.unwrap();
+    res := tr.writeTimeoutFn(data, rem).await();
+    if (res.hasError() && res.error() == "http: timeout exceeded") {
+        return Result<int>.error("ws: handshake timeout exceeded");
+    }
+    return res;
 }
 
 func isValidHeaderLineValue(s string) bool {
