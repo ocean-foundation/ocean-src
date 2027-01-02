@@ -594,7 +594,7 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
     req.cleanupReqs.append(r2);
     res := next.Serve(r2).await();
-    if (!res.stream.hasValue()) {
+    if (!res.stream.hasValue() && !res.upgrade.hasValue()) {
         for (i := len(req.cleanupReqs) - 1; i >= 0; i--) {
             if (req.cleanupReqs[i] == r2) {
                 req.cleanupReqs.remove(i);

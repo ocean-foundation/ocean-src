@@ -17,6 +17,44 @@ func isReservedUpgradeHeader(name string) bool {
 //
 // When the upgrade succeeds, onConn is invoked asynchronously with the
 // established *ws.Conn and the connection is closed cleanly when onConn returns.
+func startWSCbSafely(dst *Future<void>, cb func(*Conn) Future<void>, conn *Conn, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = cb(conn);
+    *panickedOut = false;
+}
+
+func pollWSVoidSafely(f *Future<void>, cx *Context, panickedOut *bool) Poll<void> {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    res := (*f).poll(cx);
+    *panickedOut = false;
+    return res;
+}
+
+struct safeWSCallbackFuture {
+    cb func(*Conn) Future<void>;
+    conn *Conn;
+    started bool;
+    fut Future<void>;
+}
+
+func (f *safeWSCallbackFuture) poll(cx *Context) Poll<void> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startWSCbSafely(&f.fut, f.cb, f.conn, &panicked);
+        if (panicked) return Poll<void>.ready;
+    }
+    res := pollWSVoidSafely(&f.fut, cx, &panicked);
+    if (panicked) return Poll<void>.ready;
+    return res;
+}
+
 async func runUpgradedWSConn(
     u *http.UpgradedConn,
     sp string,
@@ -30,7 +68,8 @@ async func runUpgradedWSConn(
         optCopy.MaxMessageBytes, optCopy.MaxFrameBytes,
         !optCopy.DisableAutoPong, []i8{}
     );
-    cb(conn).await();
+    scf := safeWSCallbackFuture{cb: cb, conn: conn};
+    scf.await();
     connCloseAsync(conn).await();
     conn.destroy();
 }
@@ -198,7 +237,7 @@ async func acceptTransportAsync(tr wsTransport, opts UpgradeOptions, deadline in
 
     reqRes := parseStandaloneUpgradeRequest(buf[:headEnd] -> string);
     if (reqRes.hasError()) {
-        _ = tr.writeFn("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error(reqRes.error());
     }
@@ -207,30 +246,30 @@ async func acceptTransportAsync(tr wsTransport, opts UpgradeOptions, deadline in
     req.TLS = tr.tls;
 
     if (req.Method != http.MethodGet) {
-        _ = tr.writeFn("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error("ws: method must be GET");
     }
     if (req.Proto != "HTTP/1.1" ||
         !headerContainsToken(req.Header, "Connection", "upgrade") ||
         !headerContainsToken(req.Header, "Upgrade", "websocket")) {
-        _ = tr.writeFn("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error(ErrBadHandshake);
     }
     if (trimWS(req.Header.Get("Sec-WebSocket-Version")) != "13") {
-        _ = tr.writeFn("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error("ws: unsupported Sec-WebSocket-Version");
     }
     key := trimWS(req.Header.Get("Sec-WebSocket-Key"));
     if (!isValidWebSocketKey(key)) {
-        _ = tr.writeFn("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error("ws: invalid Sec-WebSocket-Key");
     }
     if (!checkOriginCopy(req, opts)) {
-        _ = tr.writeFn("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n" -> []i8).await();
+        _ = writeWithDeadline(tr, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
         tr.closeFn().await();
         return Result<*Conn>.error("ws: origin not allowed");
     }

@@ -13,6 +13,7 @@ func (c *Conn) TLS() Optional<http.ConnectionState> { _ = c; return .none; }
 func (c *Conn) CompressionEnabled() bool { _ = c; return false; }
 func (c *Conn) IsClosed() bool { _ = c; return true; }
 func (c *Conn) CloseNow() { _ = c; }
+func (c *Conn) Free() { _ = c; }
 
 async func wasmMsgErr() Result<Message> { return Result<Message>.error(ErrUnsupportedWasm); }
 async func wasmBoolErr() Result<bool> { return Result<bool>.error(ErrUnsupportedWasm); }

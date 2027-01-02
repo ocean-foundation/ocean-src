@@ -229,7 +229,7 @@ func negotiateSubprotocol(clientProtos []string, opts *UpgradeOptions) string {
     if (len(clientProtos) == 0) return "";
     if (opts.SelectSubprotocol.hasValue()) {
         chosen := opts.SelectSubprotocol.unwrap()(clientProtos);
-        if (chosen == "") return "";
+        if (chosen == "" || !isValidToken(chosen)) return "";
         for (i := 0; i < len(clientProtos); i++) {
             if (clientProtos[i] == chosen) return chosen;
         }
@@ -237,6 +237,7 @@ func negotiateSubprotocol(clientProtos []string, opts *UpgradeOptions) string {
     }
     for (i := 0; i < len(opts.Subprotocols); i++) {
         want := opts.Subprotocols[i];
+        if (!isValidToken(want)) continue;
         for (j := 0; j < len(clientProtos); j++) {
             if (clientProtos[j] == want) return want;
         }

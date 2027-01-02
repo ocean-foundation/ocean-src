@@ -410,14 +410,12 @@ func (f *safeUpgradeFuture) poll(cx *Context) Poll<void> {
         f.started = true;
         startUpgradeSafely(&f.fut, f.onUpgrade, f.conn, &panicked);
         if (panicked) {
-            f.conn.closed = true;
             if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
             return Poll<void>.ready;
         }
     }
     res := pollVoidSafely(&f.fut, cx, &panicked);
     if (panicked) {
-        f.conn.closed = true;
         if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
         return Poll<void>.ready;
     }

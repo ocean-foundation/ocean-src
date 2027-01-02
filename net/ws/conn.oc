@@ -243,6 +243,15 @@ async func connCloseAsync(c *Conn) {
     }
 }
 
+// Free releases the memory and synchronization resources of a closed *Conn
+// returned by Dial, DialWith, or Accept. Do not call Free on a *Conn borrowed
+// from Upgrade or AcceptHTTP2 callbacks (the server frees those automatically).
+// Ensure Close() has completed and no concurrent ReadMessage/Write calls remain
+// before calling Free().
+func (c *Conn) Free() {
+    c.destroy();
+}
+
 func (c *Conn) destroy() {
     if (c == zero(*Conn)) return;
     if (c.writeLock != zero(*asyncWriteLock)) {
@@ -312,6 +321,7 @@ async func connWriteFrameLocked(c *Conn, fin bool, rsv1 bool, opcode u8, payload
 }
 
 async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
+    if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
     c.writeLock.acquire().await();
 
     c.stateMu.Lock();
