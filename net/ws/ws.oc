@@ -137,19 +137,55 @@ func effectiveWindowBits(v int) int {
 }
 
 func allocI8(n int) []i8 {
-    out := []i8{};
-    for (i := 0; i < n; i++) out.append(0);
+    if (n <= 0) return []i8{};
+    if (n <= 16384) {
+        buf: [n]i8;
+        return buf[:n];
+    }
+    chunk: [16384]i8;
+    out := chunk[:16384];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
     return out;
 }
 
 func allocU8(n int) []u8 {
-    out := []u8{};
-    for (i := 0; i < n; i++) out.append(0);
+    if (n <= 0) return []u8{};
+    if (n <= 16384) {
+        buf: [n]u8;
+        return buf[:n];
+    }
+    chunk: [16384]u8;
+    out := chunk[:16384];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
     return out;
 }
 
 func allocInt(n int) []int {
-    out := []int{};
-    for (i := 0; i < n; i++) out.append(0);
+    if (n <= 0) return []int{};
+    if (n <= 4096) {
+        buf: [n]int;
+        return buf[:n];
+    }
+    chunk: [4096]int;
+    out := chunk[:4096];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
     return out;
 }

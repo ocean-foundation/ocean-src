@@ -1,5 +1,6 @@
 package ws;
 
+import "mem";
 import "unicode/utf8";
 
 // frameHeader holds a decoded RFC 6455 frame header.
@@ -55,17 +56,22 @@ func maskBytes(data []i8, key [4]u8) []i8 {
     return data;
 }
 
-// encodeFrame builds a complete RFC 6455 wire frame.
+// encodeFrameInto builds a complete RFC 6455 wire frame into *scratch, reusing
+// its backing buffer whenever len(*scratch) >= hdrLen + len(payload).
 // If masked is true, maskKey is written to the header and payload is XOR-masked
-// into the returned buffer without mutating the caller's payload slice.
-func encodeFrame(fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, payload []i8) []i8 {
+// into *scratch without mutating the caller's payload slice.
+func encodeFrameInto(scratch *[]i8, fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, payload []i8) []i8 {
     plen := len(payload);
     hdrLen := 2;
     if (plen >= 126 && plen <= 65535) hdrLen += 2;
     else if (plen > 65535) hdrLen += 8;
     if (masked) hdrLen += 4;
 
-    out := allocI8(hdrLen + plen);
+    total := hdrLen + plen;
+    if (len(*scratch) < total) {
+        *scratch = allocI8(total);
+    }
+    out := *scratch;
     b0: u8 = opcode & 0x0F;
     if (fin) b0 = b0 | 0x80;
     if (rsv1) b0 = b0 | 0x40;
@@ -102,7 +108,7 @@ func encodeFrame(fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, pay
     }
     if (plen > 0) {
         if (!masked) {
-            for (i := 0; i < plen; i++) out[pos + i] = payload[i];
+            mem.Copy(payload.data -> (*const void), ((out.data -> uint) + (pos -> uint)) -> (*void), plen);
         } else {
             k0 := maskKey[0];
             k1 := maskKey[1];
@@ -127,7 +133,15 @@ func encodeFrame(fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, pay
             }
         }
     }
-    return out;
+    return out[:total];
+}
+
+// encodeFrame builds a complete RFC 6455 wire frame in a freshly allocated slice.
+// If masked is true, maskKey is written to the header and payload is XOR-masked
+// into the returned buffer without mutating the caller's payload slice.
+func encodeFrame(fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, payload []i8) []i8 {
+    buf := []i8{};
+    return encodeFrameInto(&buf, fin, rsv1, opcode, masked, maskKey, payload);
 }
 
 // decodeFrameHeader parses a frame header from raw[off:end].

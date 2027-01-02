@@ -158,6 +158,8 @@ struct Conn {
     @private autoPong bool;
     @private readBuf []i8;
     @private readOff int;
+    @private writeBuf []i8;
+    @private writeCleanupKey int;
     @private inFrag bool;
     @private fragOpcode u8;
     @private fragCompressed bool;
@@ -200,6 +202,8 @@ func newConn(
     c.autoPong = autoPong;
     c.readBuf = initialBytes;
     c.readOff = 0;
+    c.writeBuf = []i8{};
+    c.writeCleanupKey = allocWsWriteCleanupKey();
     c.writeLock = newAsyncWriteLock();
     return c;
 }
@@ -319,7 +323,7 @@ async func connEnsureBytes(c *Conn, need int) Result<bool> {
         if (c.IsClosed()) return Result<bool>.error(ErrClosed);
         want := need - c.bufferedLen();
         if (want < 16384) want = 16384;
-        if (want > 65536) want = 65536;
+        if (want > 131072) want = 131072;
         chunkRes := c.transport.readFn(want).await();
         if (chunkRes.hasError()) return Result<bool>.error(chunkRes.error());
         chunk := chunkRes.unwrap();
@@ -336,21 +340,6 @@ async func connEnsureBytes(c *Conn, need int) Result<bool> {
 }
 
 // ---- Serialized Frame Writer ----
-
-async func connWriteFrameLocked(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) Result<bool> {
-    if (c.IsClosed()) return Result<bool>.error(ErrClosed);
-    masked := !c.isServer;
-    maskKey: [4]u8;
-    if (masked) {
-        kRes := randomMaskKey();
-        if (kRes.hasError()) return Result<bool>.error(kRes.error());
-        maskKey = kRes.unwrap();
-    }
-    wire := encodeFrame(fin, rsv1, opcode, masked, maskKey, payload);
-    wRes := c.transport.writeFn(wire).await();
-    if (wRes.hasError()) return Result<bool>.error(wRes.error());
-    return Result<bool>.value(true);
-}
 
 wsWriteCleanupTag: const int = (7 << 60) | (2 << 56);
 wsWriteCleanupMask: const int = (1 << 56) - 1;
@@ -392,7 +381,8 @@ func cancelWsWriteOp(st *wsWriteCancelState) {
 }
 
 struct wsGuardedWriteFuture {
-    fut Future<Result<bool>>;
+    fut Future<Result<int>>;
+    c *Conn;
     st *wsWriteCancelState;
     cleanupKey int;
     hasWaker bool;
@@ -400,6 +390,38 @@ struct wsGuardedWriteFuture {
 }
 
 func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
+    match (f.fut.poll(cx)) {
+        Poll<Result<int>>.ready(wRes) => {
+            if (f.hasWaker) {
+                runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+                f.hasWaker = false;
+            }
+            alreadyCanceled := false;
+            if (f.st != zero(*wsWriteCancelState)) {
+                f.st.mu.Lock();
+                alreadyCanceled = f.st.done;
+                f.st.done = true;
+                f.st.mu.Unlock();
+                f.st.mu.Destroy();
+                free(f.st);
+                f.st = zero(*wsWriteCancelState);
+            }
+            if (alreadyCanceled) {
+                return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
+            }
+            if (len(f.c.writeBuf) > 262144) f.c.writeBuf = []i8{};
+            f.c.writeLock.release();
+            if (wRes.hasError()) return Poll<Result<bool>>.ready(Result<bool>.error(wRes.error()));
+            return Poll<Result<bool>>.ready(Result<bool>.value(true));
+        }
+        Poll<Result<int>>.pending => {}
+    }
+    // Lazily allocate cancel state and register waker cleanup only when the
+    // transport write actually suspends (zero overhead on immediate writes).
+    if (f.st == zero(*wsWriteCancelState)) {
+        f.st = new(wsWriteCancelState);
+        f.st.c = f.c;
+    }
     wk := cx.Waker();
     if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
         if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
@@ -410,36 +432,32 @@ func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
             runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelWsWriteOp(stPtr); });
         }
     }
-    res := f.fut.poll(cx);
-    if (res.isReady()) {
-        if (f.hasWaker) {
-            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
-            f.hasWaker = false;
-        }
-        f.st.mu.Lock();
-        alreadyCanceled := f.st.done;
-        f.st.done = true;
-        f.st.mu.Unlock();
-        if (alreadyCanceled) {
-            return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
-        }
-        f.st.c.writeLock.release();
-    }
-    return res;
+    return Poll<Result<bool>>.pending;
 }
 
 async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) Result<bool> {
-    st := new(wsWriteCancelState);
-    st.c = c;
+    if (c.IsClosed()) {
+        c.writeLock.release();
+        return Result<bool>.error(ErrClosed);
+    }
+    masked := !c.isServer;
+    maskKey: [4]u8;
+    if (masked) {
+        kRes := randomMaskKey();
+        if (kRes.hasError()) {
+            c.writeLock.release();
+            return Result<bool>.error(kRes.error());
+        }
+        maskKey = kRes.unwrap();
+    }
+    wire := encodeFrameInto(&c.writeBuf, fin, rsv1, opcode, masked, maskKey, payload);
     gf := wsGuardedWriteFuture{
-        fut: connWriteFrameLocked(c, fin, rsv1, opcode, payload),
-        st: st,
-        cleanupKey: allocWsWriteCleanupKey()
+        fut: c.transport.writeFn(wire),
+        c: c,
+        st: zero(*wsWriteCancelState),
+        cleanupKey: c.writeCleanupKey
     };
-    res := gf.await();
-    st.mu.Destroy();
-    free(st);
-    return res;
+    return gf.await();
 }
 
 async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
