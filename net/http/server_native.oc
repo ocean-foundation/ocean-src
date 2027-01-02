@@ -752,6 +752,10 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
         u.closeFn = func() Future<void> {
             return tlsUpgradedClose(tlsPtr);
         };
+        u.shutdownFn = func() {
+            tlsPtr.stream.Shutdown();
+        };
+        u.hasShutdown = true;
     } else {
         u.readFn = func(maxBytes int) Future<Result<[]i8>> {
             return upgradedReadFromConn(connPtr, bufPtr, maxBytes, stPtr);
@@ -762,6 +766,10 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
         u.closeFn = func() Future<void> {
             return connClose(connPtr);
         };
+        u.shutdownFn = func() {
+            connPtr.tcp.Shutdown();
+        };
+        u.hasShutdown = true;
     }
 
     suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: cfg.errorLog};

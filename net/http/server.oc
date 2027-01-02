@@ -108,6 +108,8 @@ struct UpgradedConn {
     @private readFn func(int) Future<Result<[]i8>>;
     @private writeFn func([]i8) Future<Result<int>>;
     @private closeFn func() Future<void>;
+    @private shutdownFn func();
+    @private hasShutdown bool;
     @private remoteAddr string;
     @private tls Optional<ConnectionState>;
     @private closed bool;
@@ -149,6 +151,13 @@ func (c *UpgradedConn) WriteString(text string) Future<Result<int>> {
 // Close closes the upgraded connection. It is safe to call more than once.
 func (c *UpgradedConn) Close() Future<void> {
     return upgradedConnCloseAsync(c);
+}
+
+// Shutdown immediately wakes any blocked Read or Write calls on the underlying
+// socket without freeing the connection.
+func (c *UpgradedConn) Shutdown() {
+    if (c == zero(*UpgradedConn) || !c.hasShutdown) return;
+    c.shutdownFn();
 }
 
 // RemoteAddr returns the peer's network address, or "" if unknown.

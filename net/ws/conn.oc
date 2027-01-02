@@ -97,19 +97,18 @@ func transportFromTcpStream(stream net.TcpStream) wsTransport {
     };
 }
 
-async func upgradedConnCloseOwnedAsync(up *http.UpgradedConn, owned bool) {
+async func upgradedConnCloseOnlyAsync(up *http.UpgradedConn) {
     up.Close().await();
-    if (owned) free(up);
 }
 
 func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport {
+    _ = ownsConn;
     up := u;
-    owned := ownsConn;
     return wsTransport{
         readFn: func(maxBytes int) Future<Result<[]i8>> { return up.Read(maxBytes); },
         writeFn: func(data []i8) Future<Result<int>> { return up.Write(data); },
-        closeFn: func() Future<void> { return upgradedConnCloseOwnedAsync(up, owned); },
-        shutdownFn: func() {},
+        closeFn: func() Future<void> { return upgradedConnCloseOnlyAsync(up); },
+        shutdownFn: func() { up.Shutdown(); },
         remoteAddr: u.RemoteAddr(),
         tls: u.TLS()
     };
@@ -125,6 +124,7 @@ func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport 
 // are serialized internally so frames never interleave on the wire.
 struct Conn {
     @private transport wsTransport;
+    @private ownedUp *http.UpgradedConn;
     @private isServer bool;
     @private subprotocol string;
     @private deflate DeflateConfig;
@@ -254,6 +254,10 @@ func (c *Conn) Free() {
 
 func (c *Conn) destroy() {
     if (c == zero(*Conn)) return;
+    if (c.ownedUp != zero(*http.UpgradedConn)) {
+        free(c.ownedUp);
+        c.ownedUp = zero(*http.UpgradedConn);
+    }
     if (c.writeLock != zero(*asyncWriteLock)) {
         c.writeLock.destroy();
         c.writeLock = zero(*asyncWriteLock);
@@ -322,6 +326,10 @@ async func connWriteFrameLocked(c *Conn, fin bool, rsv1 bool, opcode u8, payload
 
 async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
     if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
+    payloadRes := encodeClosePayload(code, reason);
+    if (payloadRes.hasError()) {
+        return Result<bool>.error(payloadRes.error());
+    }
     c.writeLock.acquire().await();
 
     c.stateMu.Lock();
@@ -333,11 +341,6 @@ async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
         return Result<bool>.value(true);
     }
 
-    payloadRes := encodeClosePayload(code, reason);
-    if (payloadRes.hasError()) {
-        c.writeLock.release();
-        return Result<bool>.error(payloadRes.error());
-    }
     res := connWriteFrameLocked(c, true, false, opcodeClose, payloadRes.unwrap()).await();
     c.writeLock.release();
     return res;
@@ -415,6 +418,10 @@ func (c *Conn) Pong(data []i8) Future<Result<bool>> {
 }
 
 async func connCloseHandshakeAsync(c *Conn, code int, reason string) Result<bool> {
+    if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
+    if (encodeClosePayload(code, reason).hasError()) {
+        return Result<bool>.error(encodeClosePayload(code, reason).error());
+    }
     res := connSendCloseOnce(c, code, reason).await();
     connCloseAsync(c).await();
     return res;

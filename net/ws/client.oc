@@ -121,12 +121,18 @@ func buildClientDeflateOffer(opts DialOptions) DeflateConfig {
     };
 }
 
+async func closeDialTransport(tr wsTransport, ownedUp *http.UpgradedConn) {
+    tr.closeFn().await();
+    if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
+}
+
 async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<DialResult> {
     tcpRes := dialTcpWithDeadline(u.dialAddr, deadline).await();
     if (tcpRes.hasError()) return Result<DialResult>.error(tcpRes.error());
     stream := tcpRes.unwrap();
 
     tr: wsTransport;
+    ownedUp := zero(*http.UpgradedConn);
     if (u.isTLS) {
         tlsTimeout := 0;
         if (deadline > 0) {
@@ -143,14 +149,15 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             stream.Close();
             return Result<DialResult>.error(tlsRes.error());
         }
-        tr = transportFromUpgradedConn(tlsRes.unwrap(), true);
+        ownedUp = tlsRes.unwrap();
+        tr = transportFromUpgradedConn(ownedUp, false);
     } else {
         tr = transportFromTcpStream(stream);
     }
 
     keyRes := generateWebSocketKey();
     if (keyRes.hasError()) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error(keyRes.error());
     }
     wsKey := keyRes.unwrap();
@@ -167,7 +174,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         sp := "";
         for (i := 0; i < len(opts.Subprotocols); i++) {
             if (!isValidToken(opts.Subprotocols[i])) {
-                tr.closeFn().await();
+                closeDialTransport(tr, ownedUp).await();
                 return Result<DialResult>.error("ws: invalid subprotocol token");
             }
             if (i > 0) sp += ", ";
@@ -186,13 +193,13 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         k := hdrKeys[ki];
         if (isReservedClientHeader(k)) continue;
         if (!isValidToken(k)) {
-            tr.closeFn().await();
+            closeDialTransport(tr, ownedUp).await();
             return Result<DialResult>.error("ws: invalid custom header name");
         }
         vals := opts.Header.Values(k);
         for (vi := 0; vi < len(vals); vi++) {
             if (!isValidHeaderLineValue(vals[vi])) {
-                tr.closeFn().await();
+                closeDialTransport(tr, ownedUp).await();
                 return Result<DialResult>.error("ws: invalid custom header value");
             }
             reqText += k + ": " + vals[vi] + "\r\n";
@@ -202,7 +209,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
 
     wRes := writeWithDeadline(tr, reqText -> []i8, deadline).await();
     if (wRes.hasError()) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error(wRes.error());
     }
 
@@ -211,17 +218,17 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     maxHdr := 65536;
     for (headEnd < 0) {
         if (len(buf) > maxHdr) {
-            tr.closeFn().await();
+            closeDialTransport(tr, ownedUp).await();
             return Result<DialResult>.error("ws: response headers too large");
         }
         rRes := readWithDeadline(tr, 4096, deadline).await();
         if (rRes.hasError()) {
-            tr.closeFn().await();
+            closeDialTransport(tr, ownedUp).await();
             return Result<DialResult>.error(rRes.error());
         }
         chunk := rRes.unwrap();
         if (len(chunk) == 0) {
-            tr.closeFn().await();
+            closeDialTransport(tr, ownedUp).await();
             return Result<DialResult>.error("ws: unexpected EOF during handshake");
         }
         buf += chunk;
@@ -230,23 +237,23 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
 
     respRes := parseHTTP1UpgradeResponse(buf[:headEnd] -> string);
     if (respRes.hasError()) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error(respRes.error());
     }
     resp := respRes.unwrap();
     resp.TLS = tr.tls;
 
     if (resp.StatusCode != http.StatusSwitchingProtocols) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error("ws: bad handshake status " + resp.Status);
     }
     if (!headerContainsToken(resp.Header, "Connection", "upgrade") ||
         !headerContainsToken(resp.Header, "Upgrade", "websocket")) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error("ws: missing Upgrade: websocket in response");
     }
     if (trimWS(resp.Header.Get("Sec-WebSocket-Accept")) != expectedAccept) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error("ws: invalid Sec-WebSocket-Accept");
     }
 
@@ -257,14 +264,14 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             if (opts.Subprotocols[i] == subproto) { matched = true; break; }
         }
         if (!matched) {
-            tr.closeFn().await();
+            closeDialTransport(tr, ownedUp).await();
             return Result<DialResult>.error("ws: server selected unrequested subprotocol");
         }
     }
 
     deflateRes := parseServerDeflateResponse(resp.Header, offerDeflate);
     if (deflateRes.hasError()) {
-        tr.closeFn().await();
+        closeDialTransport(tr, ownedUp).await();
         return Result<DialResult>.error(deflateRes.error());
     }
     deflateCfg := deflateRes.unwrap();
@@ -275,6 +282,7 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         opts.MaxMessageBytes, opts.MaxFrameBytes,
         !opts.DisableAutoPong, leftover
     );
+    conn.ownedUp = ownedUp;
     return Result<DialResult>.value(DialResult{Conn: conn, Response: resp});
 }
 

@@ -1727,6 +1727,10 @@ func wrapTLSConnAsUpgraded(c *tlsConn) *UpgradedConn {
     u.closeFn = func() Future<void> {
         return tlsUpgradedClose(connPtr);
     };
+    u.shutdownFn = func() {
+        connPtr.stream.Shutdown();
+    };
+    u.hasShutdown = true;
     return u;
 }
 
