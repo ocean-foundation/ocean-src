@@ -534,14 +534,18 @@ func (q *h2StreamQueue) release() {
     }
 }
 
-func (q *h2StreamQueue) push(data []i8) {
+func (q *h2StreamQueue) push(data []i8) bool {
     q.mu.Lock();
-    if (!q.eof && len(data) > 0) {
-        if (q.off >= len(q.buf)) {
-            q.buf = data;
-            q.off = 0;
-        } else {
-            q.buf += data;
+    pushed := false;
+    if (!q.eof) {
+        pushed = true;
+        if (len(data) > 0) {
+            if (q.off >= len(q.buf)) {
+                q.buf = data;
+                q.off = 0;
+            } else {
+                q.buf += data;
+            }
         }
     }
     hasW := q.hasWaiter;
@@ -549,6 +553,7 @@ func (q *h2StreamQueue) push(data []i8) {
     q.hasWaiter = false;
     q.mu.Unlock();
     if (hasW) wk.wake();
+    return pushed;
 }
 
 func (q *h2StreamQueue) closeWithErr(errMsg string) {
@@ -1038,7 +1043,7 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
                 h2SpawnControlFrame(ws, encodeH2WindowUpdate(0, extraPad) + encodeH2WindowUpdate(streamId, extraPad));
             }
             if (len(payload) > 0) {
-                q.push(payload);
+                _ = q.push(payload);
             }
             if ((f.flags & h2FlagEndStream) != 0) {
                 q.closeWithErr("");
@@ -1204,7 +1209,8 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             gotServerSettings = true;
         } else if (f.kind == h2FrameWindowUpdate) {
             inc, ok := parseWindowUpdateIncrement(f.payload);
-            if (!ok) {
+            if (!ok || (f.streamId == 0 && connWinDelta > h2MaxWindowSize - h2DefaultWindowSize - inc) ||
+                (f.streamId == 1 && streamWinDelta > h2MaxWindowSize - inc)) {
                 free(reader);
                 tr.closeFn().await();
                 if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
@@ -1368,7 +1374,8 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             _ = writeWithDeadline(tr, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{}), deadline).await();
         } else if (f.kind == h2FrameWindowUpdate) {
             inc, ok := parseWindowUpdateIncrement(f.payload);
-            if (!ok) {
+            if (!ok || (f.streamId == 0 && connWinDelta > h2MaxWindowSize - h2DefaultWindowSize - inc) ||
+                (f.streamId == streamId && streamWinDelta > h2MaxWindowSize - inc)) {
                 free(dec);
                 free(resp);
                 free(reader);
@@ -1407,7 +1414,14 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         return Result<DialResult>.error("ws: h2 Extended CONNECT rejected with status " + respVal.Status);
     }
 
-    subproto := trimWS(respVal.Header.Get("Sec-WebSocket-Protocol"));
+    spVals := splitCommaTokens(respVal.Header.Values("Sec-WebSocket-Protocol"));
+    if (len(spVals) > 1) {
+        free(reader);
+        tr.closeFn().await();
+        if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
+        return Result<DialResult>.error("ws: server returned multiple Sec-WebSocket-Protocol values");
+    }
+    subproto := len(spVals) == 1 ? spVals[0] : "";
     if (subproto != "") {
         matched := false;
         for (i := 0; i < len(opts.Subprotocols); i++) {
@@ -1434,8 +1448,18 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     wsState := newH2WriteState(tr, ownedUp, 2);
     wsState.initialStreamWin = peerInitWin;
     wsState.registerStreamWin(streamId);
-    if (connWinDelta > 0) _ = wsState.applyWindowUpdate(0, connWinDelta);
-    if (streamWinDelta > 0) _ = wsState.applyWindowUpdate(streamId, streamWinDelta);
+    if (connWinDelta > 0 && !wsState.applyWindowUpdate(0, connWinDelta)) {
+        free(reader);
+        wsState.refCount = 1;
+        h2ReleaseWriteState(wsState).await();
+        return Result<DialResult>.error("ws: h2 connection flow control window overflow");
+    }
+    if (streamWinDelta > 0 && !wsState.applyWindowUpdate(streamId, streamWinDelta)) {
+        free(reader);
+        wsState.refCount = 1;
+        h2ReleaseWriteState(wsState).await();
+        return Result<DialResult>.error("ws: h2 stream flow control window overflow");
+    }
     q := newH2StreamQueue();
     if (headersEndStream) q.closeWithErr("");
     runtime.SpawnDetached<bool>(h2ClientReaderLoop(reader, wsState, streamId, q));
@@ -1672,7 +1696,12 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                     h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, extraPad) + encodeH2WindowUpdate(f.streamId, extraPad));
                 }
                 if (len(payload) > 0) {
-                    q.push(payload);
+                    if (!q.push(payload)) {
+                        // Stream already hit EOF/closed; replenish connection window so
+                        // other multiplexed streams cannot starve.
+                        wsState.creditConnRecvWin(len(payload));
+                        h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, len(payload)));
+                    }
                 }
                 if ((f.flags & h2FlagEndStream) != 0) {
                     q.closeWithErr("");

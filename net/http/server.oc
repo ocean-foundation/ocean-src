@@ -112,23 +112,37 @@ struct UpgradedConn {
     @private hasShutdown bool;
     @private remoteAddr string;
     @private tls Optional<ConnectionState>;
+    @private mu muxLock;
     @private closed bool;
 }
 
+func (c *UpgradedConn) isClosed() bool {
+    c.mu.lock();
+    v := c.closed;
+    c.mu.unlock();
+    return v;
+}
+
 async func upgradedConnReadAsync(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
-    if (c == zero(*UpgradedConn) || c.closed) return Result<[]i8>.error("http: connection closed");
+    if (c == zero(*UpgradedConn) || c.isClosed()) return Result<[]i8>.error("http: connection closed");
     return c.readFn(maxBytes, timeoutNs).await();
 }
 
 async func upgradedConnWriteAsync(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
-    if (c == zero(*UpgradedConn) || c.closed) return Result<int>.error("http: connection closed");
+    if (c == zero(*UpgradedConn) || c.isClosed()) return Result<int>.error("http: connection closed");
     if (len(data) == 0) return Result<int>.value(0);
     return c.writeFn(data, timeoutNs).await();
 }
 
 async func upgradedConnCloseAsync(c *UpgradedConn) {
-    if (c == zero(*UpgradedConn) || c.closed) return;
+    if (c == zero(*UpgradedConn)) return;
+    c.mu.lock();
+    if (c.closed) {
+        c.mu.unlock();
+        return;
+    }
     c.closed = true;
+    c.mu.unlock();
     c.closeFn().await();
 }
 

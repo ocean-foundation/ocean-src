@@ -261,7 +261,12 @@ async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         return Result<DialResult>.error("ws: invalid Sec-WebSocket-Accept");
     }
 
-    subproto := trimWS(resp.Header.Get("Sec-WebSocket-Protocol"));
+    spVals := splitCommaTokens(resp.Header.Values("Sec-WebSocket-Protocol"));
+    if (len(spVals) > 1) {
+        closeDialTransport(tr, ownedUp).await();
+        return Result<DialResult>.error("ws: server returned multiple Sec-WebSocket-Protocol values");
+    }
+    subproto := len(spVals) == 1 ? spVals[0] : "";
     if (subproto != "") {
         matched := false;
         for (i := 0; i < len(opts.Subprotocols); i++) {

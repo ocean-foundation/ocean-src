@@ -374,14 +374,20 @@ func (inf *flateInflater) inflateMessage(compressed []i8, maxOutputBytes int) (R
         if (bfinal != 0) break;
     }
 
-    // Update sliding window if context takeover is enabled.
+    // Update sliding window if context takeover is enabled (copy to avoid aliasing caller's slice).
     if (!inf.noContextTakeover) {
         if (len(out) >= inf.windowSize) {
-            inf.window = out[len(out) - inf.windowSize:];
+            start := len(out) - inf.windowSize;
+            wCopy := allocI8(inf.windowSize);
+            for (i := 0; i < inf.windowSize; i++) wCopy[i] = out[start + i];
+            inf.window = wCopy;
         } else {
             combined := inf.window + out;
             if (len(combined) > inf.windowSize) {
-                inf.window = combined[len(combined) - inf.windowSize:];
+                start := len(combined) - inf.windowSize;
+                wCopy := allocI8(inf.windowSize);
+                for (i := 0; i < inf.windowSize; i++) wCopy[i] = combined[start + i];
+                inf.window = wCopy;
             } else {
                 inf.window = combined;
             }

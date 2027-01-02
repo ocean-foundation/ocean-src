@@ -744,6 +744,7 @@ struct tlsConn {
     state ConnectionState;
     sslMu runtime.FastMutex;
     wbioFlushing bool;
+    wbioFlushGen int;
     wbioWaiters []Waker;
     refCount int;
     closing bool;
@@ -788,6 +789,9 @@ func tlsReleaseWbioLock(c *tlsConn) {
 }
 
 async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
+    c.sslMu.Lock();
+    startGen := c.wbioFlushGen;
+    c.sslMu.Unlock();
     lf := tlsWbioLockFuture{c: c};
     lf.await();
     c.sslMu.Lock();
@@ -797,8 +801,8 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
         return Result<int>.error("http: connection closed");
     }
     wbioOut := drainWbio(c.wbio);
+    advanced := c.wbioFlushGen != startGen;
     c.sslMu.Unlock();
-    flushedN := 0;
     if (len(wbioOut) > 0) {
         rem := remainingTimeoutNs(deadline);
         if (rem < 0) {
@@ -806,12 +810,19 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
             return Result<int>.error("http: timeout exceeded");
         }
         fw := tcpWriteWithTimeout(c.stream, wbioOut, rem).await();
+        if (!fw.hasError() && fw.unwrap() > 0) {
+            c.sslMu.Lock();
+            c.wbioFlushGen++;
+            c.sslMu.Unlock();
+        }
         tlsReleaseWbioLock(c);
         if (fw.hasError()) return Result<int>.error(fw.error());
         return fw;
     }
     tlsReleaseWbioLock(c);
-    return Result<int>.value(flushedN);
+    // If another concurrent caller flushed wbio while we waited, report progress
+    // so WANT_WRITE does not spuriously fail as stalled.
+    return Result<int>.value(advanced ? 1 : 0);
 }
 
 struct alpnSelectArg {
