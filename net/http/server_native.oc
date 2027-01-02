@@ -884,16 +884,22 @@ async func upgradedConnWriteGuarded(c *UpgradedConn, data []i8, timeoutNs int) R
     return gf.await();
 }
 
-async func upgradedReadFromConn(c *asyncConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
-    if (buf.avail() > 0) {
-        return Result<[]i8>.value(buf.takeBytes(maxBytes));
+async func upgradedReadFromConn(u *UpgradedConn, c *asyncConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
+    u.mu.lock();
+    buffered := buf.avail() > 0 ? buf.takeBytes(maxBytes) : []i8{};
+    u.mu.unlock();
+    if (len(buffered) > 0) {
+        return Result<[]i8>.value(buffered);
     }
     return connRead(c, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state, false).await();
 }
 
-async func upgradedReadFromTLS(t *tlsConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
-    if (buf.avail() > 0) {
-        return Result<[]i8>.value(buf.takeBytes(maxBytes));
+async func upgradedReadFromTLS(u *UpgradedConn, t *tlsConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
+    u.mu.lock();
+    buffered := buf.avail() > 0 ? buf.takeBytes(maxBytes) : []i8{};
+    u.mu.unlock();
+    if (len(buffered) > 0) {
+        return Result<[]i8>.value(buffered);
     }
     return tlsUpgradedReadWithState(t, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state).await();
 }
@@ -930,8 +936,9 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
         // concurrent Read/Write/Close cannot use-after-free *tlsConn.
         tlsPtr := c.tls;
         c.tls = zero(*tlsConn);
+        uPtr := u;
         u.readFn = func(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
-            return upgradedReadFromTLS(tlsPtr, bufPtr, maxBytes, timeoutNs, stPtr);
+            return upgradedReadFromTLS(uPtr, tlsPtr, bufPtr, maxBytes, timeoutNs, stPtr);
         };
         u.writeFn = func(data []i8, timeoutNs int) Future<Result<int>> {
             return upgradedWriteToTLS(tlsPtr, data, timeoutNs, stPtr);
@@ -944,8 +951,9 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
         };
         u.hasShutdown = true;
     } else {
+        uPtr := u;
         u.readFn = func(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
-            return upgradedReadFromConn(connPtr, bufPtr, maxBytes, timeoutNs, stPtr);
+            return upgradedReadFromConn(uPtr, connPtr, bufPtr, maxBytes, timeoutNs, stPtr);
         };
         u.writeFn = func(data []i8, timeoutNs int) Future<Result<int>> {
             return upgradedWriteToConn(connPtr, data, timeoutNs, stPtr);
