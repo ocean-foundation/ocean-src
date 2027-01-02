@@ -1527,10 +1527,7 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
             if (extraPad > 0) {
                 ws.creditConnRecvWin(extraPad);
                 q.creditRecvWin(extraPad);
-                if (!h2EnqueueControlFrame(ws, encodeH2WindowUpdate(0, extraPad) + encodeH2WindowUpdate(streamId, extraPad))) {
-                    q.closeWithErr("ws: h2 control queue overflow");
-                    break;
-                }
+                h2EnqueueWindowCredit(ws, streamId, extraPad, extraPad);
             }
             if (len(payload) > 0) {
                 _ = q.push(payload);
@@ -2282,7 +2279,7 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                 unread := q.drainUnreadBytes();
                 if (unread > 0) {
                     wsState.creditConnRecvWin(unread);
-                    h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, unread));
+                    h2EnqueueWindowCredit(wsState, 0, unread, 0);
                 }
                 q.closeWithErr("ws: h2 stream reset by client");
                 q.release();
@@ -2309,7 +2306,8 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                     wsState.removeStreamWin(f.streamId);
                     unread := q.drainUnreadBytes() + flowLen;
                     wsState.creditConnRecvWin(unread);
-                    h2SpawnControlFrame(wsState, encodeH2RstStream(f.streamId, 3) + encodeH2WindowUpdate(0, unread));
+                    h2EnqueueWindowCredit(wsState, 0, unread, 0);
+                    h2SpawnControlFrame(wsState, encodeH2RstStream(f.streamId, 3));
                     q.closeWithErr("ws: h2 stream flow control exceeded");
                     if (wasInMap) q.release();
                     q.release();
@@ -2319,14 +2317,14 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                 if (extraPad > 0) {
                     wsState.creditConnRecvWin(extraPad);
                     q.creditRecvWin(extraPad);
-                    h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, extraPad) + encodeH2WindowUpdate(f.streamId, extraPad));
+                    h2EnqueueWindowCredit(wsState, f.streamId, extraPad, extraPad);
                 }
                 if (len(payload) > 0) {
                     if (!q.push(payload)) {
                         // Stream already hit EOF/closed; replenish connection window so
                         // other multiplexed streams cannot starve.
                         wsState.creditConnRecvWin(len(payload));
-                        h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, len(payload)));
+                        h2EnqueueWindowCredit(wsState, 0, len(payload), 0);
                     }
                 }
                 if ((f.flags & h2FlagEndStream) != 0) {
@@ -2337,7 +2335,7 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                 // Stream already closed; replenish connection-level window asynchronously
                 // so other multiplexed streams cannot stall and reader loop never blocks.
                 wsState.creditConnRecvWin(flowLen);
-                h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, flowLen));
+                h2EnqueueWindowCredit(wsState, 0, flowLen, 0);
             }
         } else if (f.kind == h2FrameHeaders) {
             sid := f.streamId;
@@ -2576,8 +2574,12 @@ async func listenAndServeHTTP2Async(addr string, opts UpgradeOptions, onConn fun
     for (;;) {
         acc := listener.Accept().await();
         if (acc.hasError()) {
-            listener.Close();
-            return Result<bool>.error(acc.error());
+            if (acc.error() == "net: listener closed") {
+                listener.Close();
+                return Result<bool>.error(acc.error());
+            }
+            asyncio.Sleep(5 * time.Millisecond).await();
+            continue;
         }
         runtime.SpawnDetached<Result<bool>>(AcceptHTTP2(acc.unwrap(), opts, onConn));
     }
@@ -2596,8 +2598,12 @@ async func listenAndServeHTTP2TLSAsync(addr string, tlsCfg http.TLSConfig, opts 
     for (;;) {
         acc := listener.Accept().await();
         if (acc.hasError()) {
-            listener.Close();
-            return Result<bool>.error(acc.error());
+            if (acc.error() == "net: listener closed") {
+                listener.Close();
+                return Result<bool>.error(acc.error());
+            }
+            asyncio.Sleep(5 * time.Millisecond).await();
+            continue;
         }
         runtime.SpawnDetached<Result<bool>>(AcceptHTTP2TLS(acc.unwrap(), tlsCfg, opts, onConn));
     }

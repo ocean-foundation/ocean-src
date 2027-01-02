@@ -1590,6 +1590,41 @@ async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeout
     return Result<bool>.value(true);
 }
 
+struct tlsReadChunkResult {
+    data []i8;
+    rc i32;
+    err i32;
+    hasWbio bool;
+    closed bool;
+}
+
+struct tlsReadChunkBudgetFuture {
+    c *tlsConn;
+    maxBytes int;
+    checkWbio bool;
+}
+
+func (f *tlsReadChunkBudgetFuture) poll(cx *Context) Poll<tlsReadChunkResult> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<tlsReadChunkResult>.pending;
+    }
+    f.c.sslMu.Lock();
+    if (f.c.closing) {
+        f.c.sslMu.Unlock();
+        return Poll<tlsReadChunkResult>.ready(tlsReadChunkResult{[]i8{}, 0, 0, false, true});
+    }
+    data, rc, err := sslReadChunk(f.c.ssl, f.maxBytes);
+    hasWbio := false;
+    if (f.checkWbio) {
+        hasWbio = (sslProcs.bioCtrlPending(f.c.wbio) -> int) > 0 || len(f.c.pendingWbio) > 0;
+    }
+    f.c.sslMu.Unlock();
+    cx.ioCalls++;
+    return Poll<tlsReadChunkResult>.ready(tlsReadChunkResult{data, rc, err, hasWbio, false});
+}
+
 async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     if (c.directFd) {
@@ -1597,13 +1632,12 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
             if (state != zero(*serverState) && (state.isClosed() || (idle && state.isShuttingDown()))) {
                 return Result<[]i8>.error(ErrServerClosed);
             }
-            c.sslMu.Lock();
-            if (c.closing) {
-                c.sslMu.Unlock();
-                return Result<[]i8>.error("http: connection closed");
-            }
-            data, rc, err := sslReadChunk(c.ssl, maxBytes);
-            c.sslMu.Unlock();
+            rf := tlsReadChunkBudgetFuture{c: c, maxBytes: maxBytes, checkWbio: false};
+            rr := rf.await();
+            if (rr.closed) return Result<[]i8>.error("http: connection closed");
+            data := rr.data;
+            rc := rr.rc;
+            err := rr.err;
             if (rc > 0) return Result<[]i8>.value(data);
             if (err == sslErrorWantRead) {
                 w := tlsWaitIO(c.stream, false, deadline).await();
@@ -1623,14 +1657,13 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
         if (state != zero(*serverState) && (state.isClosed() || (idle && state.isShuttingDown()))) {
             return Result<[]i8>.error(ErrServerClosed);
         }
-        c.sslMu.Lock();
-        if (c.closing) {
-            c.sslMu.Unlock();
-            return Result<[]i8>.error("http: connection closed");
-        }
-        data, rc, err := sslReadChunk(c.ssl, maxBytes);
-        hasWbio := (sslProcs.bioCtrlPending(c.wbio) -> int) > 0 || len(c.pendingWbio) > 0;
-        c.sslMu.Unlock();
+        rf := tlsReadChunkBudgetFuture{c: c, maxBytes: maxBytes, checkWbio: true};
+        rr := rf.await();
+        if (rr.closed) return Result<[]i8>.error("http: connection closed");
+        data := rr.data;
+        rc := rr.rc;
+        err := rr.err;
+        hasWbio := rr.hasWbio;
         // If plaintext was already obtained and no outbound TLS records are
         // queued, return immediately without waiting on any concurrent flusher.
         if (rc > 0 && !hasWbio) {
