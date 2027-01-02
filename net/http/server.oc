@@ -111,6 +111,9 @@ struct UpgradedConn {
     @private closeFn func() Future<void>;
     @private shutdownFn func();
     @private hasShutdown bool;
+    @private rawTcp net.TcpStream;
+    @private hasRawTcp bool;
+    @private drainBufFn func() []i8;
     @private remoteAddr string;
     @private tls Optional<ConnectionState>;
     @private mu muxLock;
@@ -309,6 +312,22 @@ func (c *UpgradedConn) Free() {
 func (c *UpgradedConn) Shutdown() {
     if (c == zero(*UpgradedConn) || !c.hasShutdown) return;
     c.shutdownFn();
+}
+
+// RawTcpStream returns the underlying net.TcpStream and any already-buffered
+// initial bytes when the upgraded connection is a plain (non-TLS) TCP socket.
+// Returns (_, _, false) for TLS or closed connections.
+func (c *UpgradedConn) RawTcpStream() (net.TcpStream, []i8, bool) {
+    if (c == zero(*UpgradedConn)) return zero(net.TcpStream), []i8{}, false;
+    c.mu.lock();
+    if (c.closed || !c.hasRawTcp) {
+        c.mu.unlock();
+        return zero(net.TcpStream), []i8{}, false;
+    }
+    s := c.rawTcp;
+    drainFn := c.drainBufFn;
+    c.mu.unlock();
+    return s, drainFn(), true;
 }
 
 // RemoteAddr returns the peer's network address, or "" if unknown.

@@ -74,10 +74,17 @@ async func runUpgradedWSConn(
     cb func(*Conn) Future<void>
 ) {
     tr := transportFromUpgradedConn(u, false);
+    initBytes := []i8{};
+    rawS, rawInit, okTcp := u.RawTcpStream();
+    if (okTcp) {
+        tr.hasDirectTcp = true;
+        tr.directTcp = rawS;
+        initBytes = rawInit;
+    }
     conn := newConn(
         tr, true, sp, dc,
         optCopy.MaxMessageBytes, optCopy.MaxFrameBytes,
-        !optCopy.DisableAutoPong, []i8{}
+        !optCopy.DisableAutoPong, initBytes
     );
     _ = runtime.Spawn<bool>(runSafeWSCallbackTask(cb, conn)).await();
     if (!conn.IsClosed()) {

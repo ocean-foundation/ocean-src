@@ -2,6 +2,7 @@
 package ws;
 
 import "asyncio";
+import "mem";
 import "net";
 import "net/http";
 import "runtime";
@@ -82,6 +83,8 @@ struct wsTransport {
     shutdownFn func();
     onDestroyFn func();
     hasOnDestroy bool;
+    hasDirectTcp bool;
+    directTcp net.TcpStream;
     remoteAddr string;
     tls Optional<http.ConnectionState>;
 }
@@ -113,6 +116,8 @@ func transportFromTcpStream(stream net.TcpStream) wsTransport {
         writeTimeoutFn: func(data []i8, timeoutNs int) Future<Result<int>> { return tcpWriteTimeoutAsync(s, data, timeoutNs); },
         closeFn: func() Future<void> { return tcpStreamCloseAsync(s); },
         shutdownFn: func() { s.Shutdown(); },
+        hasDirectTcp: true,
+        directTcp: stream,
         remoteAddr: stream.RemoteAddr(),
         tls: .none
     };
@@ -147,6 +152,8 @@ func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport 
 // are serialized internally so frames never interleave on the wire.
 struct Conn {
     @private transport wsTransport;
+    @private hasDirectTcp bool;
+    @private directTcp net.TcpStream;
     @private ownedUp *http.UpgradedConn;
     @private isServer bool;
     @private subprotocol string;
@@ -158,6 +165,7 @@ struct Conn {
     @private autoPong bool;
     @private readBuf []i8;
     @private readOff int;
+    @private readEnd int;
     @private writeBuf []i8;
     @private inFrag bool;
     @private fragOpcode u8;
@@ -183,6 +191,8 @@ func newConn(
 ) *Conn {
     c := new(Conn);
     c.transport = transport;
+    c.hasDirectTcp = transport.hasDirectTcp;
+    c.directTcp = transport.directTcp;
     c.isServer = isServer;
     c.subprotocol = subprotocol;
     c.deflate = deflate;
@@ -201,6 +211,7 @@ func newConn(
     c.autoPong = autoPong;
     c.readBuf = initialBytes;
     c.readOff = 0;
+    c.readEnd = len(initialBytes);
     c.writeBuf = []i8{};
     c.writeLock = newAsyncWriteLock();
     return c;
@@ -299,24 +310,80 @@ func (c *Conn) destroy() {
 // ---- Low-level Buffered Frame Reader ----
 
 func (c *Conn) bufferedLen() int {
-    return len(c.readBuf) - c.readOff;
+    return c.readEnd - c.readOff;
 }
 
 func (c *Conn) compactBuf() {
+    if (c.hasDirectTcp) {
+        if (c.readOff >= c.readEnd) {
+            c.readOff = 0;
+            c.readEnd = 0;
+            if (len(c.readBuf) > 262144) c.readBuf = []i8{};
+        }
+        return;
+    }
     if (c.readOff == 0) return;
-    rem := len(c.readBuf) - c.readOff;
+    rem := c.readEnd - c.readOff;
     if (rem <= 0) {
         c.readBuf = []i8{};
         c.readOff = 0;
+        c.readEnd = 0;
         return;
     }
-    if (c.readOff >= 4096 && c.readOff * 2 >= len(c.readBuf)) {
-        c.readBuf = c.readBuf[c.readOff:];
+    if (c.readOff >= 4096 && c.readOff * 2 >= c.readEnd) {
+        c.readBuf = c.readBuf[c.readOff:c.readEnd];
         c.readOff = 0;
+        c.readEnd = len(c.readBuf);
     }
 }
 
 async func connEnsureBytes(c *Conn, need int) Result<bool> {
+    if (c.hasDirectTcp) {
+        for (c.bufferedLen() < need) {
+            if (c.IsClosed()) return Result<bool>.error(ErrClosed);
+            rem := c.readEnd - c.readOff;
+            if (rem == 0) {
+                c.readOff = 0;
+                c.readEnd = 0;
+            }
+            if (len(c.readBuf) < need || len(c.readBuf) < 16384) {
+                targetCap := need;
+                if (targetCap < 16384) targetCap = 16384;
+                if (len(c.readBuf) > 0 && targetCap < 131072) targetCap = 131072;
+                newBuf := allocI8(targetCap);
+                if (rem > 0) {
+                    mem.Copy(((c.readBuf.data -> uint) + (c.readOff -> uint)) -> (*const void), newBuf.data -> (*void), rem);
+                }
+                c.readBuf = newBuf;
+                c.readOff = 0;
+                c.readEnd = rem;
+            } else if (len(c.readBuf) - c.readEnd < need - rem) {
+                // Shift unread prefix left to offset 0 (dst < src is forward-safe).
+                if (rem > 0 && c.readOff > 0) {
+                    mem.Copy(((c.readBuf.data -> uint) + (c.readOff -> uint)) -> (*const void), c.readBuf.data -> (*void), rem);
+                }
+                c.readOff = 0;
+                c.readEnd = rem;
+            }
+            dstPtr := ((c.readBuf.data -> uint) + (c.readEnd -> uint)) -> (buffer<i8>);
+            space := len(c.readBuf) - c.readEnd;
+            n, wb, errMsg := c.directTcp.TryReadInto(dstPtr, space);
+            if (errMsg != "") return Result<bool>.error(errMsg);
+            if (!wb) {
+                if (n == 0) return Result<bool>.error("ws: unexpected EOF");
+                c.readEnd += n;
+                continue;
+            }
+            rf := c.directTcp.ReadIntoDirect(dstPtr, space);
+            rRes := rf.await();
+            if (rRes.hasError()) return Result<bool>.error(rRes.error());
+            n2 := rRes.unwrap();
+            if (n2 == 0) return Result<bool>.error("ws: unexpected EOF");
+            c.readEnd += n2;
+        }
+        return Result<bool>.value(true);
+    }
+
     for (c.bufferedLen() < need) {
         if (c.IsClosed()) return Result<bool>.error(ErrClosed);
         want := need - c.bufferedLen();
@@ -326,12 +393,14 @@ async func connEnsureBytes(c *Conn, need int) Result<bool> {
         if (chunkRes.hasError()) return Result<bool>.error(chunkRes.error());
         chunk := chunkRes.unwrap();
         if (len(chunk) == 0) return Result<bool>.error("ws: unexpected EOF");
-        if (c.readOff >= len(c.readBuf)) {
+        if (c.readOff >= c.readEnd) {
             c.readBuf = chunk;
             c.readOff = 0;
+            c.readEnd = len(chunk);
         } else {
             c.compactBuf();
             c.readBuf += chunk;
+            c.readEnd = len(c.readBuf);
         }
     }
     return Result<bool>.value(true);
@@ -450,6 +519,41 @@ func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
     return Poll<Result<bool>>.pending;
 }
 
+// tryWriteUnmaskedDirect attempts a zero-copy vectored sendmsg of an unmasked
+// frame on plain TCP. Returns (remLen, errMsg):
+//   - remLen == 0, errMsg == "": entire frame written immediately.
+//   - remLen > 0, errMsg == "": unwritten tail copied into c.writeBuf[:remLen].
+func tryWriteUnmaskedDirect(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) (int, string) {
+    hdrBuf: [14]i8;
+    emptyMask: [4]u8;
+    plen := len(payload);
+    hdrLen := encodeFrameHeader(&hdrBuf, fin, rsv1, opcode, false, emptyMask, plen);
+    total := hdrLen + plen;
+    nw := 0;
+    wb := false;
+    errMsg := "";
+    if (plen == 0) {
+        nw, wb, errMsg = c.directTcp.TryWriteBuf(hdrBuf.data -> (buffer<const i8>), hdrLen);
+    } else {
+        nw, wb, errMsg = c.directTcp.TryWrite2Buf(hdrBuf.data -> (buffer<const i8>), hdrLen, payload.data -> (buffer<const i8>), plen);
+    }
+    if (errMsg != "") return 0, errMsg;
+    if (!wb && nw == total) return 0, "";
+    remLen := total - nw;
+    if (len(c.writeBuf) < remLen) c.writeBuf = allocI8(remLen);
+    if (nw < hdrLen) {
+        hRem := hdrLen - nw;
+        mem.Copy(((hdrBuf.data -> uint) + (nw -> uint)) -> (*const void), c.writeBuf.data -> (*void), hRem);
+        if (plen > 0) {
+            mem.Copy(payload.data -> (*const void), ((c.writeBuf.data -> uint) + (hRem -> uint)) -> (*void), plen);
+        }
+    } else {
+        pOff := nw - hdrLen;
+        mem.Copy(((payload.data -> uint) + (pOff -> uint)) -> (*const void), c.writeBuf.data -> (*void), remLen);
+    }
+    return remLen, "";
+}
+
 async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) Result<bool> {
     if (c.IsClosed()) {
         c.writeLock.release();
@@ -464,6 +568,43 @@ async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payloa
             return Result<bool>.error(kRes.error());
         }
         maskKey = kRes.unwrap();
+    }
+    if (c.hasDirectTcp) {
+        if (!masked) {
+            remLen, errMsg := tryWriteUnmaskedDirect(c, fin, rsv1, opcode, payload);
+            if (errMsg != "") {
+                c.writeLock.release();
+                return Result<bool>.error(errMsg);
+            }
+            if (remLen == 0) {
+                c.writeLock.release();
+                return Result<bool>.value(true);
+            }
+            gf := wsGuardedWriteFuture{
+                fut: c.directTcp.Write(c.writeBuf[:remLen]),
+                c: c,
+                cancelKey: 0
+            };
+            return gf.await();
+        }
+        wire := encodeFrameInto(&c.writeBuf, fin, rsv1, opcode, true, maskKey, payload);
+        nw, wb, errMsg := c.directTcp.TryWriteBuf(wire.data -> (buffer<const i8>), len(wire));
+        if (errMsg != "") {
+            if (len(c.writeBuf) > 262144) c.writeBuf = []i8{};
+            c.writeLock.release();
+            return Result<bool>.error(errMsg);
+        }
+        if (!wb && nw == len(wire)) {
+            if (len(c.writeBuf) > 262144) c.writeBuf = []i8{};
+            c.writeLock.release();
+            return Result<bool>.value(true);
+        }
+        gf := wsGuardedWriteFuture{
+            fut: c.directTcp.Write(wire[nw:]),
+            c: c,
+            cancelKey: 0
+        };
+        return gf.await();
     }
     wire := encodeFrameInto(&c.writeBuf, fin, rsv1, opcode, masked, maskKey, payload);
     gf := wsGuardedWriteFuture{
@@ -605,7 +746,7 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
                 }
             }
             h, needMore, errCode, errMsg := decodeFrameHeader(
-                c.readBuf, c.readOff, len(c.readBuf),
+                c.readBuf, c.readOff, c.readEnd,
                 c.isServer, c.deflate.Enabled, c.maxFrameBytes
             );
             if (errCode != 0) {
@@ -634,11 +775,18 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
             }
         }
         c.readOff += hdr.headerLen;
-        payload := hdr.payloadLen > 0 ? c.readBuf[c.readOff:c.readOff + hdr.payloadLen] : []i8{};
-        c.readOff += hdr.payloadLen;
-        c.compactBuf();
-        if (hdr.masked && len(payload) > 0) {
-            payload = maskBytes(payload, hdr.maskKey);
+        payload: []i8;
+        if (c.hasDirectTcp) {
+            payload = copyPayloadBytes(c.readBuf, c.readOff, hdr.payloadLen, hdr.masked, hdr.maskKey);
+            c.readOff += hdr.payloadLen;
+            c.compactBuf();
+        } else {
+            payload = hdr.payloadLen > 0 ? c.readBuf[c.readOff:c.readOff + hdr.payloadLen] : []i8{};
+            c.readOff += hdr.payloadLen;
+            c.compactBuf();
+            if (hdr.masked && len(payload) > 0) {
+                payload = maskBytes(payload, hdr.maskKey);
+            }
         }
 
         // Control frames may be interleaved mid-message (§5.4).

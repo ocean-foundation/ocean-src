@@ -56,6 +56,82 @@ func maskBytes(data []i8, key [4]u8) []i8 {
     return data;
 }
 
+// encodeFrameHeader writes an RFC 6455 frame header into dst and returns its length (2..14).
+func encodeFrameHeader(dst *[14]i8, fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, plen int) int {
+    b0: u8 = opcode & 0x0F;
+    if (fin) b0 = b0 | 0x80;
+    if (rsv1) b0 = b0 | 0x40;
+    (*dst)[0] = b0 -> i8;
+
+    maskBit: u8 = masked ? 0x80 : 0x00;
+    pos := 2;
+    if (plen < 126) {
+        (*dst)[1] = (maskBit | (plen -> u8)) -> i8;
+    } else if (plen <= 65535) {
+        (*dst)[1] = (maskBit | 126) -> i8;
+        (*dst)[2] = ((plen >> 8) & 0xFF) -> i8;
+        (*dst)[3] = (plen & 0xFF) -> i8;
+        pos = 4;
+    } else {
+        (*dst)[1] = (maskBit | 127) -> i8;
+        u := plen -> u64;
+        (*dst)[2] = ((u >> 56) & 0xFF) -> i8;
+        (*dst)[3] = ((u >> 48) & 0xFF) -> i8;
+        (*dst)[4] = ((u >> 40) & 0xFF) -> i8;
+        (*dst)[5] = ((u >> 32) & 0xFF) -> i8;
+        (*dst)[6] = ((u >> 24) & 0xFF) -> i8;
+        (*dst)[7] = ((u >> 16) & 0xFF) -> i8;
+        (*dst)[8] = ((u >> 8) & 0xFF) -> i8;
+        (*dst)[9] = (u & 0xFF) -> i8;
+        pos = 10;
+    }
+    if (masked) {
+        (*dst)[pos] = maskKey[0] -> i8;
+        (*dst)[pos + 1] = maskKey[1] -> i8;
+        (*dst)[pos + 2] = maskKey[2] -> i8;
+        (*dst)[pos + 3] = maskKey[3] -> i8;
+        pos += 4;
+    }
+    return pos;
+}
+
+// copyPayloadBytes copies n bytes from src[off:off+n] into a fresh slice,
+// applying RFC 6455 XOR unmasking in a single pass when masked is true.
+func copyPayloadBytes(src []i8, off int, n int, masked bool, maskKey [4]u8) []i8 {
+    if (n <= 0) return []i8{};
+    out := allocI8(n);
+    if (!masked) {
+        mem.Copy(((src.data -> uint) + (off -> uint)) -> (*const void), out.data -> (*void), n);
+        return out;
+    }
+    k0 := maskKey[0];
+    k1 := maskKey[1];
+    k2 := maskKey[2];
+    k3 := maskKey[3];
+    if (k0 == 0 && k1 == 0 && k2 == 0 && k3 == 0) {
+        mem.Copy(((src.data -> uint) + (off -> uint)) -> (*const void), out.data -> (*void), n);
+        return out;
+    }
+    i := 0;
+    if (n >= 8) {
+        w32: u32 = (k0 -> u32) | ((k1 -> u32) << 8) | ((k2 -> u32) << 16) | ((k3 -> u32) << 24);
+        w64: u64 = (w32 -> u64) | ((w32 -> u64) << 32);
+        srcBase := (src.data -> uint) + (off -> uint);
+        dstBase := out.data -> uint;
+        for (i + 8 <= n) {
+            sp := (srcBase + (i -> uint)) -> (*const u64);
+            dp := (dstBase + (i -> uint)) -> (*u64);
+            *dp = (*sp) ^ w64;
+            i += 8;
+        }
+    }
+    for (i < n) {
+        out[i] = ((src[off + i] -> u8) ^ maskKey[i & 3]) -> i8;
+        i++;
+    }
+    return out;
+}
+
 // encodeFrameInto builds a complete RFC 6455 wire frame into *scratch, reusing
 // its backing buffer whenever len(*scratch) >= hdrLen + len(payload).
 // If masked is true, maskKey is written to the header and payload is XOR-masked
