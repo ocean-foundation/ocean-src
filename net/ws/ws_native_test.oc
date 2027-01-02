@@ -1,0 +1,555 @@
+@target(native)
+package ws;
+
+import "asyncio";
+import "io";
+import "net";
+import "net/http";
+import "os";
+import "os/exec";
+import "runtime";
+import "testing";
+import "time";
+
+async func echoWSConn(conn *Conn) {
+    for (;;) {
+        res := conn.ReadMessage().await();
+        if (res.hasError()) break;
+        match (res.unwrap()) {
+            Message.Text(s) => {
+                if (conn.WriteText(s).await().hasError()) break;
+            }
+            Message.Binary(b) => {
+                if (conn.WriteBinary(b).await().hasError()) break;
+            }
+            Message.Close(_, _) => { break; }
+            _ => {}
+        }
+    }
+}
+
+struct testEchoSrv {
+    srv *http.Server;
+    addr string;
+}
+
+func startTestEchoServer(opts UpgradeOptions) testEchoSrv {
+    optCopy := opts;
+    router := http.NewRouter().Get("/ws", func(req *http.Request) Future<http.Response> {
+        return asyncEchoHandler(req, optCopy);
+    });
+    srv := http.NewServer("127.0.0.1:0", router);
+    addr := srv.Listen().unwrap();
+    return testEchoSrv{srv, addr};
+}
+
+async func asyncEchoHandler(req *http.Request, opts UpgradeOptions) http.Response {
+    return Upgrade(req, opts, echoWSConn);
+}
+
+func makeOriginHeader(origin string) http.Header {
+    h: http.Header;
+    h.Set("Origin", origin);
+    return h;
+}
+
+@test
+func TestHTTP1EchoTextBinaryAndLargePayload(t *testing.T) {
+    ts := startTestEchoServer(UpgradeOptions{});
+    err := runtime.BlockOn<string>(testHTTP1EchoFlow(ts.srv, ts.addr));
+    if (err != "") t.Fatal(err);
+}
+
+async func testHTTP1EchoFlow(srv *http.Server, addr string) string {
+    runtime.SpawnDetached<Result<bool>>(srv.Serve());
+    cRes := Dial("ws://" + addr + "/ws").await();
+    if (cRes.hasError()) { _ = srv.Close(); return "dial failed: " + cRes.error(); }
+    conn := cRes.unwrap();
+
+    if (conn.WriteText("hello ocean ws!").await().hasError()) { _ = srv.Close(); return "write text failed"; }
+    m1 := conn.ReadMessage().await();
+    if (m1.hasError()) { _ = srv.Close(); return "read text failed: " + m1.error(); }
+    match (m1.unwrap()) {
+        Message.Text(s) => { if (s != "hello ocean ws!") { _ = srv.Close(); return "unexpected text: " + s; } }
+        _ => { _ = srv.Close(); return "expected Text message"; }
+    }
+
+    bin := []i8{0, 1, 2, 127, -128, -1, 42};
+    if (conn.WriteBinary(bin).await().hasError()) { _ = srv.Close(); return "write binary failed"; }
+    m2 := conn.ReadMessage().await();
+    if (m2.hasError()) { _ = srv.Close(); return "read binary failed: " + m2.error(); }
+    match (m2.unwrap()) {
+        Message.Binary(b) => {
+            if (len(b) != len(bin)) { _ = srv.Close(); return "binary len mismatch"; }
+            for (i := 0; i < len(bin); i++) {
+                if (b[i] != bin[i]) { _ = srv.Close(); return "binary byte mismatch"; }
+            }
+        }
+        _ => { _ = srv.Close(); return "expected Binary message"; }
+    }
+
+    // Large >64 KiB payload (exercises 64-bit length framing)
+    big := allocI8(70000);
+    for (i := 0; i < 70000; i++) big[i] = ('a' + (i % 26)) -> i8;
+    bigStr := big -> string;
+    if (conn.WriteText(bigStr).await().hasError()) { _ = srv.Close(); return "write big failed"; }
+    m3 := conn.ReadMessage().await();
+    if (m3.hasError()) { _ = srv.Close(); return "read big failed: " + m3.error(); }
+    match (m3.unwrap()) {
+        Message.Text(s) => { if (len(s) != 70000 || s != bigStr) { _ = srv.Close(); return "big payload mismatch"; } }
+        _ => { _ = srv.Close(); return "expected big Text message"; }
+    }
+
+    // Ping -> auto-Pong from server
+    if (conn.Ping("ping123" -> []i8).await().hasError()) { _ = srv.Close(); return "ping failed"; }
+    m4 := conn.ReadMessage().await();
+    if (m4.hasError()) { _ = srv.Close(); return "read pong failed: " + m4.error(); }
+    match (m4.unwrap()) {
+        Message.Pong(p) => { if ((p -> string) != "ping123") { _ = srv.Close(); return "pong payload mismatch"; } }
+        _ => { _ = srv.Close(); return "expected Pong message"; }
+    }
+
+    _ = conn.Close(CloseNormalClosure, "done").await();
+    _ = srv.Close();
+    return "";
+}
+
+@test
+func TestPipelinedPostUpgradeFrameAndFragmentation(t *testing.T) {
+    ts := startTestEchoServer(UpgradeOptions{});
+    err := runtime.BlockOn<string>(testPipelinedAndFragmentedFlow(ts.srv, ts.addr));
+    if (err != "") t.Fatal(err);
+}
+
+async func testPipelinedAndFragmentedFlow(srv *http.Server, addr string) string {
+    runtime.SpawnDetached<Result<bool>>(srv.Serve());
+    sRes := net.Dial(addr).await();
+    if (sRes.hasError()) { _ = srv.Close(); return "tcp dial failed: " + sRes.error(); }
+    stream := sRes.unwrap();
+
+    // Send HTTP Upgrade + a pipelined fragmented Text message with an interleaved Ping in one write!
+    key := "dGhlIHNhbXBsZSBub25jZQ==";
+    reqHdr := "GET /ws HTTP/1.1\r\n" +
+        "Host: " + addr + "\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: " + key + "\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+
+    mk := [4]u8{0x12, 0x34, 0x56, 0x78};
+    f1 := encodeFrame(false, false, opcodeText, true, mk, "hello " -> []i8);
+    fPing := encodeFrame(true, false, opcodePing, true, mk, "mid" -> []i8);
+    f2 := encodeFrame(true, false, opcodeContinuation, true, mk, "pipelined!" -> []i8);
+
+    wire := (reqHdr -> []i8) + f1 + fPing + f2;
+    if (stream.Write(wire).await().hasError()) { stream.Close(); _ = srv.Close(); return "write failed"; }
+
+    // Read 101 response + server Pong + echoed Text frame
+    buf := []i8{};
+    headEnd := -1;
+    for (headEnd < 0) {
+        r := stream.Read(4096).await();
+        if (r.hasError() || len(r.unwrap()) == 0) { stream.Close(); _ = srv.Close(); return "read 101 failed"; }
+        buf += r.unwrap();
+        headEnd = findHeaderEndBytes(buf);
+    }
+    respRes := parseHTTP1UpgradeResponse(buf[:headEnd] -> string);
+    if (respRes.hasError() || respRes.unwrap().StatusCode != 101) {
+        stream.Close();
+        _ = srv.Close();
+        return "expected 101 response";
+    }
+
+    tr := transportFromTcpStream(stream);
+    leftover := headEnd + 4 < len(buf) ? buf[headEnd + 4:] : []i8{};
+    conn := newConn(tr, false, "", DeflateConfig{}, 0, 0, true, leftover);
+
+    // Expect Pong ("mid") then reassembled Text ("hello pipelined!")
+    gotPong := false;
+    gotText := false;
+    for (!gotPong || !gotText) {
+        m := conn.ReadMessage().await();
+        if (m.hasError()) { connCloseAsync(conn).await(); _ = srv.Close(); return "read failed: " + m.error(); }
+        match (m.unwrap()) {
+            Message.Pong(p) => {
+                if ((p -> string) != "mid") { connCloseAsync(conn).await(); _ = srv.Close(); return "bad pong"; }
+                gotPong = true;
+            }
+            Message.Text(s) => {
+                if (s != "hello pipelined!") { connCloseAsync(conn).await(); _ = srv.Close(); return "bad reassembled text: " + s; }
+                gotText = true;
+            }
+            _ => { connCloseAsync(conn).await(); _ = srv.Close(); return "unexpected frame"; }
+        }
+    }
+    _ = conn.Close(CloseNormalClosure, "").await();
+    _ = srv.Close();
+    return "";
+}
+
+@test
+func TestOriginSubprotocolAndCompression(t *testing.T) {
+    opts := UpgradeOptions{
+        Subprotocols: []string{"chat.v2", "chat.v1"},
+        EnableCompression: true,
+        ServerNoContextTakeover: false,
+        ClientNoContextTakeover: false
+    };
+    ts := startTestEchoServer(opts);
+    err := runtime.BlockOn<string>(testOriginSubprotoDeflateFlow(ts.srv, ts.addr));
+    if (err != "") t.Fatal(err);
+}
+
+async func testOriginSubprotoDeflateFlow(srv *http.Server, addr string) string {
+    runtime.SpawnDetached<Result<bool>>(srv.Serve());
+    // Cross-origin must be rejected with 403
+    badRes := DialWith("ws://" + addr + "/ws", DialOptions{Header: makeOriginHeader("https://evil.example")}).await();
+    if (!badRes.hasError()) {
+        badRes.unwrap().Conn.CloseNow();
+        _ = srv.Close();
+        return "expected cross-origin dial to be rejected";
+    }
+
+    // Same-origin + subprotocol + permessage-deflate must succeed
+    dRes := DialWith("ws://" + addr + "/ws", DialOptions{
+        Header: makeOriginHeader("http://" + addr),
+        Subprotocols: []string{"chat.v1", "chat.v2"},
+        EnableCompression: true
+    }).await();
+    if (dRes.hasError()) { _ = srv.Close(); return "same-origin dial failed: " + dRes.error(); }
+    dr := dRes.unwrap();
+    conn := dr.Conn;
+    if (conn.Subprotocol() != "chat.v2") { _ = srv.Close(); return "expected subprotocol chat.v2, got " + conn.Subprotocol(); }
+    if (!conn.CompressionEnabled()) { _ = srv.Close(); return "expected permessage-deflate to be enabled"; }
+
+    // Send 3 repetitive messages to exercise context takeover across messages
+    for (i := 0; i < 3; i++) {
+        msg := "compressed-message-" + io.Sprint(i) + ": " +
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        if (conn.WriteText(msg).await().hasError()) { _ = srv.Close(); return "compressed write failed"; }
+        m := conn.ReadMessage().await();
+        if (m.hasError()) { _ = srv.Close(); return "compressed read failed: " + m.error(); }
+        match (m.unwrap()) {
+            Message.Text(s) => { if (s != msg) { _ = srv.Close(); return "compressed echo mismatch"; } }
+            _ => { _ = srv.Close(); return "expected Text"; }
+        }
+    }
+    _ = conn.Close(CloseNormalClosure, "ok").await();
+    _ = srv.Close();
+    return "";
+}
+
+@test
+func TestConcurrentWritersAndStandaloneAccept(t *testing.T) {
+    err := runtime.BlockOn<string>(testConcurrentAndStandaloneFlow());
+    if (err != "") t.Fatal(err);
+}
+
+async func standaloneAcceptEcho(listener net.TcpListener) bool {
+    acc := listener.Accept().await();
+    if (acc.hasError()) return false;
+    cRes := Accept(acc.unwrap(), UpgradeOptions{}).await();
+    if (cRes.hasError()) return false;
+    conn := cRes.unwrap();
+    echoWSConn(conn).await();
+    connCloseAsync(conn).await();
+    conn.destroy();
+    return true;
+}
+
+async func writerWorker(conn *Conn, id int, count int) bool {
+    for (i := 0; i < count; i++) {
+        msg := "w" + io.Sprint(id) + ":" + io.Sprint(i);
+        if (conn.WriteText(msg).await().hasError()) return false;
+    }
+    return true;
+}
+
+async func testConcurrentAndStandaloneFlow() string {
+    lRes := net.Listen("127.0.0.1:0");
+    if (lRes.hasError()) return "listen failed";
+    listener := lRes.unwrap();
+    addr := listener.Addr();
+    srvHandle := runtime.Spawn<bool>(standaloneAcceptEcho(listener));
+
+    cRes := Dial("ws://" + addr + "/raw").await();
+    if (cRes.hasError()) { listener.Close(); return "dial failed: " + cRes.error(); }
+    conn := cRes.unwrap();
+
+    // 4 concurrent writer coroutines x 10 messages = 40 messages
+    w1 := runtime.Spawn<bool>(writerWorker(conn, 1, 10));
+    w2 := runtime.Spawn<bool>(writerWorker(conn, 2, 10));
+    w3 := runtime.Spawn<bool>(writerWorker(conn, 3, 10));
+    w4 := runtime.Spawn<bool>(writerWorker(conn, 4, 10));
+
+    received := 0;
+    for (received < 40) {
+        m := conn.ReadMessage().await();
+        if (m.hasError()) { listener.Close(); return "read failed at " + io.Sprint(received) + ": " + m.error(); }
+        match (m.unwrap()) {
+            Message.Text(s) => {
+                if (len(s) < 4 || s[0] != 'w') return "corrupted frame: " + s;
+                received++;
+            }
+            _ => { return "unexpected frame type"; }
+        }
+    }
+    _ = w1.await();
+    _ = w2.await();
+    _ = w3.await();
+    _ = w4.await();
+    _ = conn.Close(CloseNormalClosure, "done").await();
+    _ = srvHandle.await();
+    listener.Close();
+    return "";
+}
+
+@test
+func TestHTTP2WebSocketRFC8441H2C(t *testing.T) {
+    err := runtime.BlockOn<string>(testH2CFlow());
+    if (err != "") t.Fatal(err);
+}
+
+async func h2EchoHandler(req *http.Request, conn *Conn) {
+    _ = req;
+    echoWSConn(conn).await();
+}
+
+async func h2ServerOneConn(listener net.TcpListener, opts UpgradeOptions) bool {
+    acc := listener.Accept().await();
+    if (acc.hasError()) return false;
+    _ = AcceptHTTP2(acc.unwrap(), opts, h2EchoHandler).await();
+    return true;
+}
+
+async func testH2CFlow() string {
+    lRes := net.Listen("127.0.0.1:0");
+    if (lRes.hasError()) return "listen failed";
+    listener := lRes.unwrap();
+    addr := listener.Addr();
+
+    opts := UpgradeOptions{
+        Subprotocols: []string{"h2-chat"},
+        EnableCompression: true
+    };
+    srvHandle := runtime.Spawn<bool>(h2ServerOneConn(listener, opts));
+
+    dRes := DialWith("ws://" + addr + "/h2ws", DialOptions{
+        HTTP2: true,
+        Subprotocols: []string{"h2-chat"},
+        EnableCompression: true
+    }).await();
+    if (dRes.hasError()) { listener.Close(); return "h2 dial failed: " + dRes.error(); }
+    dr := dRes.unwrap();
+    conn := dr.Conn;
+    if (dr.Response.StatusCode != 200) { listener.Close(); return "expected HTTP/2 200 status"; }
+    if (conn.Subprotocol() != "h2-chat") { listener.Close(); return "expected subprotocol h2-chat"; }
+    if (!conn.CompressionEnabled()) { listener.Close(); return "expected permessage-deflate over h2"; }
+
+    if (conn.WriteText("hello over RFC 8441 HTTP/2!").await().hasError()) return "h2 write failed";
+    m := conn.ReadMessage().await();
+    if (m.hasError()) return "h2 read failed: " + m.error();
+    match (m.unwrap()) {
+        Message.Text(s) => { if (s != "hello over RFC 8441 HTTP/2!") return "h2 echo mismatch: " + s; }
+        _ => { return "expected Text over h2"; }
+    }
+
+    // Exercise HTTP/2 flow control (> 65535 wire bytes requires WINDOW_UPDATE)
+    // using pseudo-random incompressible bytes so even with permessage-deflate
+    // enabled the wire payload exceeds 65,535 bytes.
+    bigH2 := allocI8(80000);
+    rng: u32 = 0x12345678;
+    for (i := 0; i < 80000; i++) {
+        rng = rng ^ (rng << 13);
+        rng = rng ^ (rng >> 17);
+        rng = rng ^ (rng << 5);
+        bigH2[i] = (rng & 0xFF) -> i8;
+    }
+    if (conn.WriteBinary(bigH2).await().hasError()) return "h2 big write failed";
+    mBig := conn.ReadMessage().await();
+    if (mBig.hasError()) return "h2 big read failed: " + mBig.error();
+    match (mBig.unwrap()) {
+        Message.Binary(b) => {
+            if (len(b) != len(bigH2)) return "h2 big len mismatch";
+            for (i := 0; i < len(bigH2); i++) {
+                if (b[i] != bigH2[i]) return "h2 big content mismatch";
+            }
+        }
+        _ => { return "expected Binary over h2"; }
+    }
+
+    _ = conn.Close(CloseNormalClosure, "bye h2").await();
+    _ = srvHandle.await();
+    listener.Close();
+    return "";
+}
+
+func generateTestCertPEM(t *testing.T) (string, string) {
+    if (exec.LookPath("openssl").hasError()) {
+        t.Skip("openssl executable not found on PATH");
+    }
+    dirRes := os.MkdirTemp("ocean-ws-tls-");
+    if (dirRes.hasError()) t.Fatalf("MkdirTemp failed: {}", dirRes.error());
+    dir := dirRes.unwrap();
+    certPath := dir + "/cert.pem";
+    keyPath := dir + "/key.pem";
+    cmd := exec.Command("openssl",
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", keyPath, "-out", certPath,
+        "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"
+    );
+    res := cmd.Run();
+    if (res.hasError()) t.Fatalf("openssl req failed: {}", res.error());
+    certPEM := os.ReadFile(certPath).unwrap();
+    keyPEM := os.ReadFile(keyPath).unwrap();
+    _ = os.RemoveAll(dir);
+    return certPEM, keyPEM;
+}
+
+@test
+func TestWSSAndHTTP2TLSALPN(t *testing.T) {
+    certPEM, keyPEM := generateTestCertPEM(t);
+    err := runtime.BlockOn<string>(testWSSAndH2TLSFlow(certPEM, keyPEM));
+    if (err != "") t.Fatal(err);
+}
+
+async func h2TLSServerOneConn(listener net.TcpListener, tlsCfg http.TLSConfig, opts UpgradeOptions) bool {
+    acc := listener.Accept().await();
+    if (acc.hasError()) return false;
+    _ = AcceptHTTP2TLS(acc.unwrap(), tlsCfg, opts, h2EchoHandler).await();
+    return true;
+}
+
+async func testWSSAndH2TLSFlow(certPEM string, keyPEM string) string {
+    // 1. HTTP/1.1 wss:// over http.Server.ServeTLS
+    router := http.NewRouter().Get("/wss", func(req *http.Request) Future<http.Response> {
+        return asyncEchoHandler(req, UpgradeOptions{EnableCompression: true});
+    });
+    srv := http.NewServer("127.0.0.1:0", router);
+    srv.TLSConfig.CertPEM = certPEM;
+    srv.TLSConfig.KeyPEM = keyPEM;
+    addr := srv.Listen().unwrap();
+    runtime.SpawnDetached<Result<bool>>(srv.ServeTLS("", ""));
+
+    dRes := DialWith("wss://" + addr + "/wss", DialOptions{
+        TLSConfig: http.TLSConfig{InsecureSkipVerify: true},
+        EnableCompression: true,
+        HandshakeTimeout: 5 * time.Second
+    }).await();
+    if (dRes.hasError()) { _ = srv.Close(); return "wss dial failed: " + dRes.error(); }
+    conn := dRes.unwrap().Conn;
+    if (!conn.TLS().hasValue() || !conn.TLS().unwrap().HandshakeComplete) {
+        _ = srv.Close();
+        return "expected TLS ConnectionState on wss://";
+    }
+    if (conn.WriteText("secure websocket!").await().hasError()) { _ = srv.Close(); return "wss write failed"; }
+    m := conn.ReadMessage().await();
+    if (m.hasError()) { _ = srv.Close(); return "wss read failed: " + m.error(); }
+    match (m.unwrap()) {
+        Message.Text(s) => { if (s != "secure websocket!") { _ = srv.Close(); return "wss echo mismatch"; } }
+        _ => { _ = srv.Close(); return "expected Text on wss"; }
+    }
+    _ = conn.Close(CloseNormalClosure, "bye").await();
+    _ = srv.Close();
+
+    // 2. HTTP/2 wss:// with ALPN "h2" (RFC 8441)
+    lRes := net.Listen("127.0.0.1:0");
+    if (lRes.hasError()) return "h2 tls listen failed";
+    listener := lRes.unwrap();
+    h2Addr := listener.Addr();
+    tlsCfg := http.TLSConfig{CertPEM: certPEM, KeyPEM: keyPEM};
+    h2Srv := runtime.Spawn<bool>(h2TLSServerOneConn(listener, tlsCfg, UpgradeOptions{}));
+
+    h2Res := DialWith("wss://" + h2Addr + "/h2wss", DialOptions{
+        HTTP2: true,
+        TLSConfig: http.TLSConfig{InsecureSkipVerify: true},
+        HandshakeTimeout: 5 * time.Second
+    }).await();
+    if (h2Res.hasError()) { listener.Close(); return "h2 wss dial failed: " + h2Res.error(); }
+    h2Conn := h2Res.unwrap().Conn;
+    if (!h2Conn.TLS().hasValue() || h2Conn.TLS().unwrap().NegotiatedProtocol != "h2") {
+        listener.Close();
+        return "expected ALPN h2 on wss:// HTTP/2";
+    }
+    if (h2Conn.WriteText("hello h2 wss!").await().hasError()) return "h2 wss write failed";
+    m2 := h2Conn.ReadMessage().await();
+    if (m2.hasError()) return "h2 wss read failed: " + m2.error();
+    match (m2.unwrap()) {
+        Message.Text(s) => { if (s != "hello h2 wss!") return "h2 wss echo mismatch"; }
+        _ => { return "expected Text on h2 wss"; }
+    }
+    _ = h2Conn.Close(CloseNormalClosure, "").await();
+    _ = h2Srv.await();
+    listener.Close();
+    return "";
+}
+
+@test
+func TestIPv6LoopbackAndLimitsAndInvalidUTF8(t *testing.T) {
+    err := runtime.BlockOn<string>(testIPv6AndLimitsFlow());
+    if (err != "") t.Fatal(err);
+}
+
+async func testIPv6AndLimitsFlow() string {
+    // 1. Test MaxMessageBytes (1009) and Invalid UTF-8 (1007) over HTTP/1.1
+    opts := UpgradeOptions{MaxMessageBytes: 64};
+    ts := startTestEchoServer(opts);
+    runtime.SpawnDetached<Result<bool>>(ts.srv.Serve());
+
+    // Oversized message (> 64 bytes) should cause server to close with 1009
+    c1Res := Dial("ws://" + ts.addr + "/ws").await();
+    if (c1Res.hasError()) { _ = ts.srv.Close(); return "dial c1 failed"; }
+    c1 := c1Res.unwrap();
+    big := allocI8(128);
+    for (i := 0; i < 128; i++) big[i] = 'x';
+    _ = c1.WriteText(big -> string).await();
+    m1 := c1.ReadMessage().await();
+    if (m1.hasError()) { _ = ts.srv.Close(); return "expected Close(1009), got read error: " + m1.error(); }
+    match (m1.unwrap()) {
+        Message.Close(code, _) => {
+            if (code != CloseMessageTooBig) { _ = ts.srv.Close(); return "expected 1009, got " + io.Sprint(code); }
+        }
+        _ => { _ = ts.srv.Close(); return "expected Close(1009)"; }
+    }
+    c1.CloseNow();
+
+    // Invalid UTF-8 text frame should cause server to close with 1007
+    c2Res := Dial("ws://" + ts.addr + "/ws").await();
+    if (c2Res.hasError()) { _ = ts.srv.Close(); return "dial c2 failed"; }
+    c2 := c2Res.unwrap();
+    badUtf8 := []i8{(0xFF -> u8) -> i8, (0xFE -> u8) -> i8};
+    _ = c2.WriteText(badUtf8 -> string).await();
+    m2 := c2.ReadMessage().await();
+    if (m2.hasError()) { _ = ts.srv.Close(); return "expected Close(1007), got read error: " + m2.error(); }
+    match (m2.unwrap()) {
+        Message.Close(code, _) => {
+            if (code != CloseInvalidPayload) { _ = ts.srv.Close(); return "expected 1007, got " + io.Sprint(code); }
+        }
+        _ => { _ = ts.srv.Close(); return "expected Close(1007)"; }
+    }
+    c2.CloseNow();
+    _ = ts.srv.Close();
+
+    // 2. IPv6 loopback (best-effort if host supports IPv6)
+    l6 := net.Listen("[::1]:0");
+    if (!l6.hasError()) {
+        listener6 := l6.unwrap();
+        addr6 := listener6.Addr();
+        srv6 := runtime.Spawn<bool>(standaloneAcceptEcho(listener6));
+        c6Res := Dial("ws://" + addr6 + "/v6").await();
+        if (c6Res.hasError()) { listener6.Close(); return "ipv6 dial failed: " + c6Res.error(); }
+        c6 := c6Res.unwrap();
+        if (c6.WriteText("ipv6-ok").await().hasError()) { listener6.Close(); return "ipv6 write failed"; }
+        m6 := c6.ReadMessage().await();
+        if (m6.hasError()) { listener6.Close(); return "ipv6 read failed"; }
+        match (m6.unwrap()) {
+            Message.Text(s) => { if (s != "ipv6-ok") { listener6.Close(); return "ipv6 mismatch"; } }
+            _ => { listener6.Close(); return "ipv6 expected Text"; }
+        }
+        _ = c6.Close(CloseNormalClosure, "").await();
+        _ = srv6.await();
+        listener6.Close();
+    }
+    return "";
+}

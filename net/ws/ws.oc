@@ -1,0 +1,191 @@
+package ws;
+
+import "net/http";
+
+// Standard RFC 6455 WebSocket close status codes (§7.4.1).
+CloseNormalClosure: const int = 1000;
+CloseGoingAway: const int = 1001;
+CloseProtocolError: const int = 1002;
+CloseUnsupportedData: const int = 1003;
+CloseNoStatusReceived: const int = 1005;
+CloseAbnormalClosure: const int = 1006;
+CloseInvalidPayload: const int = 1007;
+ClosePolicyViolation: const int = 1008;
+CloseMessageTooBig: const int = 1009;
+CloseMandatoryExtension: const int = 1010;
+CloseInternalServerErr: const int = 1011;
+CloseServiceRestart: const int = 1012;
+CloseTryAgainLater: const int = 1013;
+CloseBadGateway: const int = 1014;
+CloseTLSHandshake: const int = 1015;
+
+// Default protocol limits.
+DefaultMaxMessageBytes: const int = 16 * 1024 * 1024; // 16 MiB
+DefaultMaxFrameBytes: const int = 16 * 1024 * 1024;   // 16 MiB
+MaxControlPayloadBytes: const int = 125;
+
+// Error message constants.
+ErrClosed: const string = "ws: connection closed";
+ErrProtocol: const string = "ws: protocol error";
+ErrInvalidUTF8: const string = "ws: invalid UTF-8";
+ErrMessageTooBig: const string = "ws: message too big";
+ErrBadHandshake: const string = "ws: bad handshake";
+ErrUnsupportedWasm: const string = "ws: unsupported on WebAssembly";
+
+// RFC 6455 opcodes.
+opcodeContinuation: const u8 = 0x0;
+opcodeText: const u8 = 0x1;
+opcodeBinary: const u8 = 0x2;
+opcodeClose: const u8 = 0x8;
+opcodePing: const u8 = 0x9;
+opcodePong: const u8 = 0xA;
+
+// Message represents a single WebSocket message or control frame.
+enum Message {
+    Text(string),
+    Binary([]i8),
+    Ping([]i8),
+    Pong([]i8),
+    Close(int, string)
+}
+
+// IsValidWireCloseCode reports whether code is permitted to be sent on the wire
+// in a Close frame per RFC 6455 §7.4.1 and §7.4.2.
+func IsValidWireCloseCode(code int) bool {
+    if (code >= 1000 && code <= 1014) {
+        if (code == 1004 || code == 1005 || code == 1006) return false;
+        return true;
+    }
+    if (code >= 3000 && code <= 4999) return true;
+    return false;
+}
+
+// DeflateConfig holds negotiated permessage-deflate (RFC 7692) parameters.
+struct DeflateConfig {
+    Enabled bool;
+    ServerNoContextTakeover bool;
+    ClientNoContextTakeover bool;
+    ServerMaxWindowBits int; // 8..15 (0 means 15)
+    ClientMaxWindowBits int; // 8..15 (0 means 15)
+}
+
+// UpgradeOptions configures server-side WebSocket handshakes and connections.
+//
+// Origin checking defaults to same-origin (RFC 6455 §10.2): requests without an
+// Origin header are allowed; requests with an Origin header must match the
+// request Host unless AllowedOrigins (which supports "*") or CheckOrigin allows
+// them.
+//
+// AutoPong defaults to true unless DisableAutoPong is set to true.
+struct UpgradeOptions {
+    Subprotocols []string;
+    SelectSubprotocol Optional<func([]string) string>;
+    AllowedOrigins []string;
+    CheckOrigin Optional<func(*http.Request) bool>;
+    Header http.Header;
+    MaxMessageBytes int;
+    MaxFrameBytes int;
+    DisableAutoPong bool;
+    EnableCompression bool;
+    ServerNoContextTakeover bool;
+    ClientNoContextTakeover bool;
+    ServerMaxWindowBits int;
+    ClientMaxWindowBits int;
+    HandshakeTimeout int;
+}
+
+// DialOptions configures client-side WebSocket handshakes and connections.
+//
+// AutoPong defaults to true unless DisableAutoPong is set to true.
+// Set HTTP2 to true to bootstrap WebSockets over HTTP/2 via RFC 8441 Extended
+// CONNECT (ALPN "h2" on wss:// or prior-knowledge h2c on ws://).
+struct DialOptions {
+    Header http.Header;
+    Subprotocols []string;
+    HandshakeTimeout int;
+    TLSConfig http.TLSConfig;
+    MaxMessageBytes int;
+    MaxFrameBytes int;
+    DisableAutoPong bool;
+    EnableCompression bool;
+    ServerNoContextTakeover bool;
+    ClientNoContextTakeover bool;
+    ServerMaxWindowBits int;
+    ClientMaxWindowBits int;
+    HTTP2 bool;
+}
+
+// DialResult holds both the established WebSocket connection and the HTTP
+// handshake response from DialWith.
+struct DialResult {
+    Conn *Conn;
+    Response http.Response;
+}
+
+func effectiveMaxMessageBytes(v int) int {
+    return v > 0 ? v : DefaultMaxMessageBytes;
+}
+
+func effectiveMaxFrameBytes(v int, msgLimit int) int {
+    if (v > 0) return v;
+    return msgLimit > 0 ? msgLimit : DefaultMaxFrameBytes;
+}
+
+func effectiveWindowBits(v int) int {
+    if (v >= 8 && v <= 15) return v;
+    return 15;
+}
+
+func allocI8(n int) []i8 {
+    if (n <= 0) return []i8{};
+    if (n <= 16384) {
+        buf: [n]i8;
+        return buf[:n];
+    }
+    chunk: [16384]i8;
+    out := chunk[:16384];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
+    return out;
+}
+
+func allocU8(n int) []u8 {
+    if (n <= 0) return []u8{};
+    if (n <= 16384) {
+        buf: [n]u8;
+        return buf[:n];
+    }
+    chunk: [16384]u8;
+    out := chunk[:16384];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
+    return out;
+}
+
+func allocInt(n int) []int {
+    if (n <= 0) return []int{};
+    if (n <= 4096) {
+        buf: [n]int;
+        return buf[:n];
+    }
+    chunk: [4096]int;
+    out := chunk[:4096];
+    for (len(out) * 2 <= n) {
+        out += out;
+    }
+    rem := n - len(out);
+    if (rem > 0) {
+        out += out[:rem];
+    }
+    return out;
+}

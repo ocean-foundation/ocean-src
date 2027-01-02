@@ -1,0 +1,238 @@
+@target(native)
+package ws;
+
+import "net/http";
+import "testing";
+
+@test
+func TestSHA1AndAcceptKey(t *testing.T) {
+    // RFC 6455 §1.3 canonical test vector
+    accept := computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
+    if (accept != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+        t.Fatalf("unexpected Sec-WebSocket-Accept: {}", accept);
+    }
+    if (!isValidWebSocketKey("dGhlIHNhbXBsZSBub25jZQ==")) {
+        t.Fatal("expected valid 16-byte base64 key");
+    }
+    if (isValidWebSocketKey("short")) {
+        t.Fatal("expected short key to be rejected");
+    }
+}
+
+@test
+func TestFrameEncodeDecodeAndMasking(t *testing.T) {
+    key := [4]u8{0x37, 0xfa, 0x21, 0x3d};
+    // 7-bit, 16-bit, and >65535 payloads
+    sizes := []int{0, 1, 7, 8, 15, 125, 126, 300, 65536};
+    for (si := 0; si < len(sizes); si++) {
+        sz := sizes[si];
+        payload := allocI8(sz);
+        for (i := 0; i < sz; i++) payload[i] = ((i * 31 + 7) & 0x7F) -> i8;
+
+        for (mi := 0; mi < 2; mi++) {
+            masked := mi == 1;
+            wire := encodeFrame(true, false, opcodeBinary, masked, key, payload);
+            hdr, needMore, errCode, errMsg := decodeFrameHeader(wire, 0, len(wire), masked, false, 1024 * 1024);
+            if (needMore != 0 || errCode != 0) {
+                t.Fatalf("size={} masked={}: decode failed: needMore={} code={} msg={}", sz, masked, needMore, errCode, errMsg);
+            }
+            if (!hdr.fin || hdr.opcode != opcodeBinary || hdr.payloadLen != sz || hdr.masked != masked) {
+                t.Fatalf("size={} masked={}: header mismatch", sz, masked);
+            }
+            got := wire[hdr.headerLen:hdr.headerLen + hdr.payloadLen];
+            if (masked) got = maskBytes(got, hdr.maskKey);
+            if (len(got) != sz) t.Fatalf("payload len mismatch");
+            for (i := 0; i < sz; i++) {
+                if (got[i] != payload[i]) t.Fatalf("byte mismatch at {} for size {}", i, sz);
+            }
+        }
+    }
+}
+
+@test
+func TestFrameProtocolViolations(t *testing.T) {
+    // Non-minimal 16-bit length (length=10 encoded with 126)
+    nonMin16 := []i8{(0x81 -> u8) -> i8, 126, 0, 10};
+    _, _, code1, _ := decodeFrameHeader(nonMin16, 0, len(nonMin16), false, false, 1024);
+    if (code1 != CloseProtocolError) t.Fatalf("expected 1002 for non-minimal 16-bit length, got {}", code1);
+
+    // Non-minimal 64-bit length (length=200 encoded with 127)
+    nonMin64 := []i8{(0x81 -> u8) -> i8, 127, 0, 0, 0, 0, 0, 0, 0, (200 -> u8) -> i8};
+    _, _, code2, _ := decodeFrameHeader(nonMin64, 0, len(nonMin64), false, false, 1024);
+    if (code2 != CloseProtocolError) t.Fatalf("expected 1002 for non-minimal 64-bit length, got {}", code2);
+
+    // 64-bit length with MSB=1
+    msb64 := []i8{(0x81 -> u8) -> i8, 127, (0x80 -> u8) -> i8, 0, 0, 0, 0, 0, 0, 1};
+    _, _, code3, _ := decodeFrameHeader(msb64, 0, len(msb64), false, false, 1024);
+    if (code3 != CloseProtocolError) t.Fatalf("expected 1002 for MSB=1 64-bit length, got {}", code3);
+
+    // RSV2 set
+    rsv2 := []i8{(0xA1 -> u8) -> i8, 0};
+    _, _, code4, _ := decodeFrameHeader(rsv2, 0, len(rsv2), false, true, 1024);
+    if (code4 != CloseProtocolError) t.Fatalf("expected 1002 for RSV2, got {}", code4);
+
+    // RSV1 set when compression disabled
+    rsv1 := []i8{(0xC1 -> u8) -> i8, 0};
+    _, _, code5, _ := decodeFrameHeader(rsv1, 0, len(rsv1), false, false, 1024);
+    if (code5 != CloseProtocolError) t.Fatalf("expected 1002 for unexpected RSV1, got {}", code5);
+
+    // Fragmented Ping (FIN=0, opcode=9)
+    fragPing := []i8{0x09, 0};
+    _, _, code6, _ := decodeFrameHeader(fragPing, 0, len(fragPing), false, false, 1024);
+    if (code6 != CloseProtocolError) t.Fatalf("expected 1002 for fragmented control frame, got {}", code6);
+
+    // Control frame payload > 125
+    bigPing := []i8{(0x89 -> u8) -> i8, 126, 0, (126 -> u8) -> i8};
+    _, _, code7, _ := decodeFrameHeader(bigPing, 0, len(bigPing), false, false, 1024);
+    if (code7 != CloseProtocolError) t.Fatalf("expected 1002 for >125 control payload, got {}", code7);
+
+    // Frame exceeding MaxFrameBytes -> 1009
+    bigData := []i8{(0x82 -> u8) -> i8, 126, 0x04, 0x00}; // 1024 bytes
+    _, _, code8, _ := decodeFrameHeader(bigData, 0, len(bigData), false, false, 512);
+    if (code8 != CloseMessageTooBig) t.Fatalf("expected 1009 for oversized frame, got {}", code8);
+
+    // Unmasked client frame -> 1002
+    unmasked := []i8{(0x81 -> u8) -> i8, 5};
+    _, _, code9, _ := decodeFrameHeader(unmasked, 0, len(unmasked), true, false, 1024);
+    if (code9 != CloseProtocolError) t.Fatalf("expected 1002 for unmasked client frame, got {}", code9);
+}
+
+@test
+func TestCloseCodeValidation(t *testing.T) {
+    if (!IsValidWireCloseCode(CloseNormalClosure)) t.Fatal("1000 should be valid");
+    if (!IsValidWireCloseCode(CloseGoingAway)) t.Fatal("1001 should be valid");
+    if (!IsValidWireCloseCode(3000) || !IsValidWireCloseCode(4999)) t.Fatal("3000..4999 should be valid");
+    if (IsValidWireCloseCode(999) || IsValidWireCloseCode(1004) || IsValidWireCloseCode(1005) ||
+        IsValidWireCloseCode(1006) || IsValidWireCloseCode(1015) || IsValidWireCloseCode(2999) ||
+        IsValidWireCloseCode(5000)) {
+        t.Fatal("reserved/out-of-range close codes must be rejected");
+    }
+
+    enc := encodeClosePayload(CloseNormalClosure, "bye").unwrap();
+    code, reason, errCode, _ := decodeClosePayload(enc);
+    if (errCode != 0 || code != CloseNormalClosure || reason != "bye") {
+        t.Fatalf("close round-trip failed: code={} reason={} err={}", code, reason, errCode);
+    }
+
+    // 1-byte close payload -> 1002
+    _, _, ec1, _ := decodeClosePayload([]i8{0x03});
+    if (ec1 != CloseProtocolError) t.Fatalf("expected 1002 for 1-byte close, got {}", ec1);
+
+    // Invalid UTF-8 in close reason -> 1007
+    badUtf8 := []i8{0x03, (0xE8 -> u8) -> i8, (0xFF -> u8) -> i8, (0xFE -> u8) -> i8};
+    _, _, ec2, _ := decodeClosePayload(badUtf8);
+    if (ec2 != CloseInvalidPayload) t.Fatalf("expected 1007 for invalid UTF-8 close reason, got {}", ec2);
+}
+
+@test
+func TestOriginChecking(t *testing.T) {
+    opts := UpgradeOptions{};
+    req: http.Request;
+    req.Host = "app.example:8080";
+
+    // No Origin header (non-browser client) -> allowed by default
+    if (!checkRequestOrigin(&req, &opts)) t.Fatal("absent Origin should be allowed");
+
+    // Same-origin -> allowed
+    req.Header.Set("Origin", "https://app.example:8080");
+    if (!checkRequestOrigin(&req, &opts)) t.Fatal("same-origin should be allowed");
+
+    // Cross-origin -> rejected by default
+    req.Header.Set("Origin", "https://evil.example");
+    if (checkRequestOrigin(&req, &opts)) t.Fatal("cross-origin should be rejected by default");
+
+    // AllowedOrigins explicit allow
+    optsAllow := UpgradeOptions{AllowedOrigins: []string{"https://evil.example"}};
+    if (!checkRequestOrigin(&req, &optsAllow)) t.Fatal("explicit AllowedOrigins should allow");
+
+    // AllowedOrigins wildcard
+    optsWild := UpgradeOptions{AllowedOrigins: []string{"*"}};
+    if (!checkRequestOrigin(&req, &optsWild)) t.Fatal("wildcard AllowedOrigins should allow");
+}
+
+@test
+func TestPermessageDeflateRoundTripAndLimits(t *testing.T) {
+    // Context takeover enabled across multiple messages
+    def := newFlateDeflater(15, false);
+    inf := newFlateInflater(15, false);
+
+    msgs := []string{
+        "",
+        "hello",
+        "hello hello hello hello hello hello hello hello hello hello!",
+        "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. " +
+            "Repeating dictionary context from previous message: hello hello hello hello!"
+    };
+    for (i := 0; i < len(msgs); i++) {
+        raw := msgs[i] -> []i8;
+        comp := def.deflateMessage(raw);
+        res, tooBig := inf.inflateMessage(comp, 1024 * 1024);
+        if (tooBig || res.hasError()) {
+            t.Fatalf("msg {} inflate failed: {}", i, res.hasError() ? res.error() : "tooBig");
+        }
+        got := res.unwrap() -> string;
+        if (got != msgs[i]) {
+            t.Fatalf("msg {} mismatch: got len {}, want len {}", i, len(got), len(msgs[i]));
+        }
+    }
+
+    // No context takeover
+    defNC := newFlateDeflater(12, true);
+    infNC := newFlateInflater(12, true);
+    bigRep := "";
+    for (i := 0; i < 100; i++) bigRep += "Ocean WebSocket permessage-deflate compression test! ";
+    c2 := defNC.deflateMessage(bigRep -> []i8);
+    if (len(c2) >= len(bigRep) / 4) {
+        t.Fatalf("expected strong compression ratio, got {} from {}", len(c2), len(bigRep));
+    }
+    res2, tooBig2 := infNC.inflateMessage(c2, 1024 * 1024);
+    if (tooBig2 || res2.hasError() || (res2.unwrap() -> string) != bigRep) {
+        t.Fatal("no_context_takeover round-trip failed");
+    }
+
+    // Decompression bomb protection: enforce maxOutputBytes during inflate
+    infBomb := newFlateInflater(15, true);
+    _, bombTooBig := infBomb.inflateMessage(c2, 100);
+    if (!bombTooBig) {
+        t.Fatal("expected decompression bomb limit to trigger tooBig");
+    }
+}
+
+@test
+func TestDeflateHeaderNegotiation(t *testing.T) {
+    opts := UpgradeOptions{EnableCompression: true, ServerNoContextTakeover: true};
+    h: http.Header;
+    h.Set("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits");
+    cfg, hdr := negotiateServerDeflate(h, &opts);
+    if (!cfg.Enabled || !cfg.ServerNoContextTakeover) {
+        t.Fatal("expected permessage-deflate with server_no_context_takeover");
+    }
+    if (hdr == "") t.Fatal("expected non-empty Sec-WebSocket-Extensions response header");
+
+    // Duplicate parameter must be rejected
+    hBad: http.Header;
+    hBad.Set("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover; server_no_context_takeover");
+    cfgBad, _ := negotiateServerDeflate(hBad, &opts);
+    if (cfgBad.Enabled) t.Fatal("duplicate parameter should be rejected");
+}
+
+@test
+func TestParseWSURL(t *testing.T) {
+    u1 := parseWSURL("ws://example.com/chat?room=1#frag").unwrap();
+    if (u1.isTLS || u1.host != "example.com" || u1.port != "80" || u1.hostHeader != "example.com" || u1.requestTarget != "/chat?room=1") {
+        t.Fatalf("unexpected ws:// parse: host={} port={} target={}", u1.host, u1.port, u1.requestTarget);
+    }
+    u2 := parseWSURL("wss://[::1]:8443/ws").unwrap();
+    if (!u2.isTLS || u2.host != "::1" || u2.port != "8443" || u2.dialAddr != "[::1]:8443" || u2.requestTarget != "/ws") {
+        t.Fatalf("unexpected wss:// IPv6 parse: dial={} target={}", u2.dialAddr, u2.requestTarget);
+    }
+    if (!parseWSURL("http://example.com/ws").hasError()) {
+        t.Fatal("http:// scheme should be rejected");
+    }
+    if (!parseWSURL("ws://127.0.0.1:8080/chat HTTP/1.1\r\nX-Injected: 1").hasError()) {
+        t.Fatal("URL with spaces/CRLF must be rejected");
+    }
+    if (!parseWSURL("ws://127.0.0.1:99999/ws").hasError()) {
+        t.Fatal("out-of-range port must be rejected");
+    }
+}

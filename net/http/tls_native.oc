@@ -30,15 +30,20 @@ sslVerifyPeer: const i32 = 1;
 sslVerifyFailIfNoPeerCert: const i32 = 2;
 sslErrorWantRead: const i32 = 2;
 sslErrorWantWrite: const i32 = 3;
+sslCtrlSetTlsextHostname: const i32 = 55;
 tlsExtNameTypeHostName: const i32 = 0;
 tls12ProtoVersion: const int = 0x0303;
 tls13ProtoVersion: const int = 0x0304;
+sslTlsextErrOk: const i32 = 0;
+sslTlsextErrNoack: const i32 = 3;
+opensslNpnNegotiated: const i32 = 1;
 
 @target(!windows) { type cLong = int; type cULong = uint; }
 @target(windows) { type cLong = i32; type cULong = u32; }
 
 @target(static) {
     extern *void TLS_server_method();
+    extern *void TLS_client_method();
     extern *void SSL_CTX_new(*void method);
     extern void SSL_CTX_free(*void ctx);
     extern i32 SSL_CTX_use_certificate_chain_file(*void ctx, buffer<const i8> file);
@@ -48,13 +53,22 @@ tls13ProtoVersion: const int = 0x0304;
     extern i32 SSL_CTX_check_private_key(*void ctx);
     extern cLong SSL_CTX_ctrl(*void ctx, i32 cmd, cLong larg, *void parg);
     extern i32 SSL_CTX_load_verify_locations(*void ctx, buffer<const i8> caFile, buffer<const i8> caPath);
+    extern i32 SSL_CTX_set_default_verify_paths(*void ctx);
     extern *void SSL_CTX_get_cert_store(*void ctx);
     extern void SSL_CTX_set_verify(*void ctx, i32 mode, *void callback);
+    extern i32 SSL_CTX_set_alpn_protos(*void ctx, buffer<const u8> protos, u32 protosLen);
+    extern void SSL_CTX_set_alpn_select_cb(*void ctx, *void cb, *void arg);
+    extern i32 SSL_select_next_proto(*buffer<u8> out, *u8 outlen, buffer<const u8> server, u32 serverLen, buffer<const u8> client, u32 clientLen);
     extern *void SSL_new(*void ctx);
     extern void SSL_free(*void ssl);
     extern void SSL_set_bio(*void ssl, *void rbio, *void wbio);
     extern i32 SSL_set_fd(*void ssl, i32 fd);
+    extern cLong SSL_ctrl(*void ssl, i32 cmd, cLong larg, *void parg);
+    extern *void SSL_get0_param(*void ssl);
+    extern i32 X509_VERIFY_PARAM_set1_host(*void param, buffer<const i8> name, uint namelen);
+    extern i32 X509_VERIFY_PARAM_set1_ip_asc(*void param, buffer<const i8> ipasc);
     extern i32 SSL_accept(*void ssl);
+    extern i32 SSL_connect(*void ssl);
     extern i32 SSL_read(*void ssl, buffer<i8> buf, i32 num);
     extern i32 SSL_pending(*void ssl);
     extern i32 SSL_write(*void ssl, buffer<const i8> buf, i32 num);
@@ -87,6 +101,7 @@ tls13ProtoVersion: const int = 0x0304;
 struct opensslAPI {
     loaded bool;
     tlsServerMethod extern func() *void;
+    tlsClientMethod extern func() *void;
     ctxNew extern func(*void) *void;
     ctxFree extern func(*void) void;
     ctxUseCertChainFile extern func(*void, buffer<const i8>) i32;
@@ -96,14 +111,23 @@ struct opensslAPI {
     ctxCheckPrivateKey extern func(*void) i32;
     ctxCtrl extern func(*void, i32, cLong, *void) cLong;
     ctxLoadVerifyLocations extern func(*void, buffer<const i8>, buffer<const i8>) i32;
+    ctxSetDefaultVerifyPaths extern func(*void) i32;
     ctxGetCertStore extern func(*void) *void;
     ctxSetVerify extern func(*void, i32, *void) void;
+    ctxSetAlpnProtos extern func(*void, buffer<const u8>, u32) i32;
+    ctxSetAlpnSelectCb extern func(*void, *void, *void) void;
+    selectNextProto extern func(*buffer<u8>, *u8, buffer<const u8>, u32, buffer<const u8>, u32) i32;
     sslNew extern func(*void) *void;
     sslFree extern func(*void) void;
     sslSetBio extern func(*void, *void, *void) void;
     sslSetFd extern func(*void, i32) i32;
     sslSetReadAhead extern func(*void, i32) void;
+    sslCtrl extern func(*void, i32, cLong, *void) cLong;
+    sslGet0Param extern func(*void) *void;
+    x509ParamSet1Host extern func(*void, buffer<const i8>, uint) i32;
+    x509ParamSet1IpAsc extern func(*void, buffer<const i8>) i32;
     sslAccept extern func(*void) i32;
+    sslConnect extern func(*void) i32;
     sslRead extern func(*void, buffer<i8>, i32) i32;
     sslPending extern func(*void) i32;
     sslWrite extern func(*void, buffer<const i8>, i32) i32;
@@ -183,6 +207,7 @@ func lookupSym(handle *void, name string) *void {
         sslInitMutex.Lock(); defer sslInitMutex.Unlock();
         if (sslProcs.loaded) return true;
         sslProcs.tlsServerMethod = &extern.TLS_server_method;
+        sslProcs.tlsClientMethod = &extern.TLS_client_method;
         sslProcs.ctxNew = &extern.SSL_CTX_new;
         sslProcs.ctxFree = &extern.SSL_CTX_free;
         sslProcs.ctxUseCertChainFile = &extern.SSL_CTX_use_certificate_chain_file;
@@ -192,13 +217,22 @@ func lookupSym(handle *void, name string) *void {
         sslProcs.ctxCheckPrivateKey = &extern.SSL_CTX_check_private_key;
         sslProcs.ctxCtrl = &extern.SSL_CTX_ctrl;
         sslProcs.ctxLoadVerifyLocations = &extern.SSL_CTX_load_verify_locations;
+        sslProcs.ctxSetDefaultVerifyPaths = &extern.SSL_CTX_set_default_verify_paths;
         sslProcs.ctxGetCertStore = &extern.SSL_CTX_get_cert_store;
         sslProcs.ctxSetVerify = &extern.SSL_CTX_set_verify;
+        sslProcs.ctxSetAlpnProtos = &extern.SSL_CTX_set_alpn_protos;
+        sslProcs.ctxSetAlpnSelectCb = &extern.SSL_CTX_set_alpn_select_cb;
+        sslProcs.selectNextProto = &extern.SSL_select_next_proto;
         sslProcs.sslNew = &extern.SSL_new;
         sslProcs.sslFree = &extern.SSL_free;
         sslProcs.sslSetBio = &extern.SSL_set_bio;
         sslProcs.sslSetFd = &extern.SSL_set_fd;
+        sslProcs.sslCtrl = &extern.SSL_ctrl;
+        sslProcs.sslGet0Param = &extern.SSL_get0_param;
+        sslProcs.x509ParamSet1Host = &extern.X509_VERIFY_PARAM_set1_host;
+        sslProcs.x509ParamSet1IpAsc = &extern.X509_VERIFY_PARAM_set1_ip_asc;
         sslProcs.sslAccept = &extern.SSL_accept;
+        sslProcs.sslConnect = &extern.SSL_connect;
         sslProcs.sslRead = &extern.SSL_read;
         sslProcs.sslPending = &extern.SSL_pending;
         sslProcs.sslWrite = &extern.SSL_write;
@@ -425,6 +459,26 @@ func loadOpenSSL() bool {
         if ((pCipherName -> int) != 0) sslProcs.sslCipherGetName = pCipherName -> (extern func(*void) buffer<const i8>);
         pAlpn := lookupSym(handle, "SSL_get0_alpn_selected");
         if ((pAlpn -> int) != 0) sslProcs.sslGetAlpnSelected = pAlpn -> (extern func(*void, *buffer<const i8>, *u32) void);
+        pClientMethod := lookupSym(handle, "TLS_client_method");
+        if ((pClientMethod -> int) != 0) sslProcs.tlsClientMethod = pClientMethod -> (extern func() *void);
+        pConnect := lookupSym(handle, "SSL_connect");
+        if ((pConnect -> int) != 0) sslProcs.sslConnect = pConnect -> (extern func(*void) i32);
+        pSslCtrl := lookupSym(handle, "SSL_ctrl");
+        if ((pSslCtrl -> int) != 0) sslProcs.sslCtrl = pSslCtrl -> (extern func(*void, i32, cLong, *void) cLong);
+        pDefVerify := lookupSym(handle, "SSL_CTX_set_default_verify_paths");
+        if ((pDefVerify -> int) != 0) sslProcs.ctxSetDefaultVerifyPaths = pDefVerify -> (extern func(*void) i32);
+        pGetParam := lookupSym(handle, "SSL_get0_param");
+        if ((pGetParam -> int) != 0) sslProcs.sslGet0Param = pGetParam -> (extern func(*void) *void);
+        pSetAlpnProtos := lookupSym(handle, "SSL_CTX_set_alpn_protos");
+        if ((pSetAlpnProtos -> int) != 0) sslProcs.ctxSetAlpnProtos = pSetAlpnProtos -> (extern func(*void, buffer<const u8>, u32) i32);
+        pSetAlpnCb := lookupSym(handle, "SSL_CTX_set_alpn_select_cb");
+        if ((pSetAlpnCb -> int) != 0) sslProcs.ctxSetAlpnSelectCb = pSetAlpnCb -> (extern func(*void, *void, *void) void);
+        pSelectProto := lookupSym(handle, "SSL_select_next_proto");
+        if ((pSelectProto -> int) != 0) sslProcs.selectNextProto = pSelectProto -> (extern func(*buffer<u8>, *u8, buffer<const u8>, u32, buffer<const u8>, u32) i32);
+        pSet1Host := lookupCryptoSym(handle, cryptoHandle, "X509_VERIFY_PARAM_set1_host");
+        if ((pSet1Host -> int) != 0) sslProcs.x509ParamSet1Host = pSet1Host -> (extern func(*void, buffer<const i8>, uint) i32);
+        pSet1Ip := lookupCryptoSym(handle, cryptoHandle, "X509_VERIFY_PARAM_set1_ip_asc");
+        if ((pSet1Ip -> int) != 0) sslProcs.x509ParamSet1IpAsc = pSet1Ip -> (extern func(*void, buffer<const i8>) i32);
 
         pX509Free := lookupCryptoSym(handle, cryptoHandle, "X509_free");
         if ((pX509Free -> int) != 0) sslProcs.x509Free = pX509Free -> (extern func(*void) void);
@@ -684,9 +738,131 @@ struct tlsConn {
     ssl *void;
     rbio *void;
     wbio *void;
+    ownedCtx *void;
+    ownedAlpn *alpnSelectArg;
     directFd bool;
     state ConnectionState;
+    sslMu runtime.FastMutex;
+    wbioFlushing bool;
+    wbioFlushGen int;
+    wbioWaiters []Waker;
+    pendingWbio []i8;
+    writeCorrupt bool;
+    refCount int;
+    closing bool;
+    ownerClosed bool;
+    closeWaiters []Waker;
     rawBuf buffer<i8, 16384>;
+}
+
+struct tlsWbioLockFuture {
+    c *tlsConn;
+}
+
+func (f *tlsWbioLockFuture) poll(cx *Context) Poll<bool> {
+    c := f.c;
+    c.sslMu.Lock();
+    if (c.closing || c.writeCorrupt) {
+        c.sslMu.Unlock();
+        return Poll<bool>.ready(false);
+    }
+    if (!c.wbioFlushing) {
+        c.wbioFlushing = true;
+        c.sslMu.Unlock();
+        return Poll<bool>.ready(true);
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.wbioWaiters); i++) {
+        if ((c.wbioWaiters[i].data -> int) == wkKey) {
+            c.wbioWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.wbioWaiters.append(wk);
+    c.sslMu.Unlock();
+    return Poll<bool>.pending;
+}
+
+func tlsReleaseWbioLock(c *tlsConn) {
+    c.sslMu.Lock();
+    c.wbioFlushing = false;
+    toWake := c.wbioWaiters;
+    c.wbioWaiters = []Waker{};
+    c.sslMu.Unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
+async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
+    c.sslMu.Lock();
+    if (c.writeCorrupt) {
+        c.sslMu.Unlock();
+        return Result<int>.error("http: TLS write stream corrupted");
+    }
+    startGen := c.wbioFlushGen;
+    c.sslMu.Unlock();
+
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) return Result<int>.error("http: timeout exceeded");
+    lf := tlsWbioLockFuture{c: c};
+    if (rem > 0) {
+        lr := asyncio.Timeout<bool>(rem, lf).await();
+        if (lr.hasError()) return Result<int>.error("http: timeout exceeded");
+        if (!lr.unwrap()) return Result<int>.error("http: connection closed");
+    } else {
+        if (!lf.await()) return Result<int>.error("http: connection closed");
+    }
+
+    rem = remainingTimeoutNs(deadline);
+    if (rem < 0) {
+        tlsReleaseWbioLock(c);
+        return Result<int>.error("http: timeout exceeded");
+    }
+    c.sslMu.Lock();
+    if (c.closing) {
+        c.sslMu.Unlock();
+        tlsReleaseWbioLock(c);
+        return Result<int>.error("http: connection closed");
+    }
+    if (c.writeCorrupt) {
+        c.sslMu.Unlock();
+        tlsReleaseWbioLock(c);
+        return Result<int>.error("http: TLS write stream corrupted");
+    }
+    fresh := drainWbio(c.wbio);
+    if (len(fresh) > 0) {
+        if (len(c.pendingWbio) == 0) c.pendingWbio = fresh;
+        else c.pendingWbio += fresh;
+    }
+    wbioOut := c.pendingWbio;
+    advanced := c.wbioFlushGen != startGen;
+    c.sslMu.Unlock();
+    if (len(wbioOut) > 0) {
+        fw := tcpWriteWithTimeout(c.stream, wbioOut, rem).await();
+        c.sslMu.Lock();
+        c.pendingWbio = []i8{};
+        if (fw.hasError()) {
+            // Do not resend ciphertext after an uncertain partial TCP write;
+            // mark the TLS write stream unusable while keeping Close cleanup intact.
+            c.writeCorrupt = true;
+        } else if (fw.unwrap() > 0) {
+            c.wbioFlushGen++;
+        }
+        c.sslMu.Unlock();
+        tlsReleaseWbioLock(c);
+        if (fw.hasError()) return Result<int>.error(fw.error());
+        return fw;
+    }
+    tlsReleaseWbioLock(c);
+    // If another concurrent caller flushed wbio while we waited, report progress
+    // so WANT_WRITE does not spuriously fail as stalled.
+    return Result<int>.value(advanced ? 1 : 0);
+}
+
+struct alpnSelectArg {
+    wire []u8;
 }
 
 func cStringToOcean(raw buffer<const i8>) string {
@@ -849,12 +1025,105 @@ async func tlsWaitIO(stream net.TcpStream, write bool, deadline int) Result<bool
     return Result<bool>.value(true);
 }
 
-async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
+struct tlsHandshakeCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    conn *tlsConn;
+    srvCtx *tlsServerContext;
+    alpnArg *alpnSelectArg;
+}
+
+func (st *tlsHandshakeCancelState) setConn(c *tlsConn) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (!st.done) st.conn = c;
+    st.mu.Unlock();
+}
+
+func (st *tlsHandshakeCancelState) setServerCtx(srvCtx *tlsServerContext, alpnArg *alpnSelectArg) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (!st.done) {
+        st.srvCtx = srvCtx;
+        st.alpnArg = alpnArg;
+    }
+    st.mu.Unlock();
+}
+
+func (st *tlsHandshakeCancelState) disarm() {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    st.conn = zero(*tlsConn);
+    st.srvCtx = zero(*tlsServerContext);
+    st.alpnArg = zero(*alpnSelectArg);
+    st.mu.Unlock();
+}
+
+func cancelTlsHandshakeOp(st *tlsHandshakeCancelState) {
+    if (st == zero(*tlsHandshakeCancelState)) return;
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    conn := st.conn;
+    srvCtx := st.srvCtx;
+    alpnArg := st.alpnArg;
+    st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
+    if (conn != zero(*tlsConn)) {
+        conn.freeOnly();
+        free(conn);
+    }
+    if (srvCtx != zero(*tlsServerContext)) srvCtx.close();
+    if (alpnArg != zero(*alpnSelectArg)) free(alpnArg);
+}
+
+struct tlsGuardedHandshakeFuture {
+    fut Future<Result<*UpgradedConn>>;
+    st *tlsHandshakeCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedHandshakeFuture) poll(cx *Context) Poll<Result<*UpgradedConn>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsHandshakeOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<*UpgradedConn>>.ready(Result<*UpgradedConn>.error("http: TLS handshake canceled"));
+        }
+    }
+    return res;
+}
+
+async func tlsAcceptConnWithCancel(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState, hsSt *tlsHandshakeCancelState) Result<*tlsConn> {
     ssl := sslProcs.sslNew(ctx.ctx);
     if ((ssl -> int) == 0) return Result<*tlsConn>.error("http: SSL_new failed");
     conn := new(tlsConn);
     conn.stream = stream;
     conn.ssl = ssl;
+    conn.refCount = 1;
 
     rawFd := stream.RawFd();
     if (rawFd >= 0 && (sslProcs.sslSetFd -> int) != 0) {
@@ -880,10 +1149,11 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
         conn.rbio = rbio;
         conn.wbio = wbio;
     }
+    hsSt.setConn(conn);
 
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     for (;;) {
-        if (state.isClosed() || state.isShuttingDown()) {
+        if (state != zero(*serverState) && (state.isClosed() || state.isShuttingDown())) {
             conn.freeOnly();
             free(conn);
             return Result<*tlsConn>.error(ErrServerClosed);
@@ -948,6 +1218,10 @@ async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs 
     }
     populateTLSState(conn);
     return Result<*tlsConn>.value(conn);
+}
+
+async func tlsAcceptConn(ctx *tlsServerContext, stream net.TcpStream, timeoutNs int, state *serverState) Result<*tlsConn> {
+    return tlsAcceptConnWithCancel(ctx, stream, timeoutNs, state, zero(*tlsHandshakeCancelState)).await();
 }
 
 async func tlsFlushBioFast(c *tlsConn, deadline int) Result<int> {
@@ -1316,14 +1590,54 @@ async func tlsWriteBufAsync(c *tlsConn, ptr buffer<const i8>, total int, timeout
     return Result<bool>.value(true);
 }
 
+struct tlsReadChunkResult {
+    data []i8;
+    rc i32;
+    err i32;
+    hasWbio bool;
+    closed bool;
+}
+
+struct tlsReadChunkBudgetFuture {
+    c *tlsConn;
+    maxBytes int;
+    checkWbio bool;
+}
+
+func (f *tlsReadChunkBudgetFuture) poll(cx *Context) Poll<tlsReadChunkResult> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<tlsReadChunkResult>.pending;
+    }
+    f.c.sslMu.Lock();
+    if (f.c.closing) {
+        f.c.sslMu.Unlock();
+        return Poll<tlsReadChunkResult>.ready(tlsReadChunkResult{[]i8{}, 0, 0, false, true});
+    }
+    data, rc, err := sslReadChunk(f.c.ssl, f.maxBytes);
+    hasWbio := false;
+    if (f.checkWbio) {
+        hasWbio = (sslProcs.bioCtrlPending(f.c.wbio) -> int) > 0 || len(f.c.pendingWbio) > 0;
+    }
+    f.c.sslMu.Unlock();
+    cx.ioCalls++;
+    return Poll<tlsReadChunkResult>.ready(tlsReadChunkResult{data, rc, err, hasWbio, false});
+}
+
 async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverState, idle bool) Result<[]i8> {
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
     if (c.directFd) {
         for (;;) {
-            if (state.isClosed() || (idle && state.isShuttingDown())) {
+            if (state != zero(*serverState) && (state.isClosed() || (idle && state.isShuttingDown()))) {
                 return Result<[]i8>.error(ErrServerClosed);
             }
-            data, rc, err := sslReadChunk(c.ssl, maxBytes);
+            rf := tlsReadChunkBudgetFuture{c: c, maxBytes: maxBytes, checkWbio: false};
+            rr := rf.await();
+            if (rr.closed) return Result<[]i8>.error("http: connection closed");
+            data := rr.data;
+            rc := rr.rc;
+            err := rr.err;
             if (rc > 0) return Result<[]i8>.value(data);
             if (err == sslErrorWantRead) {
                 w := tlsWaitIO(c.stream, false, deadline).await();
@@ -1340,28 +1654,98 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
         }
     }
     for (;;) {
-        if (state.isClosed() || (idle && state.isShuttingDown())) {
+        if (state != zero(*serverState) && (state.isClosed() || (idle && state.isShuttingDown()))) {
             return Result<[]i8>.error(ErrServerClosed);
         }
-        data, rc, err := sslReadChunk(c.ssl, maxBytes);
-        flushed := tlsFlushBio(c, deadline).await();
-        if (flushed.hasError()) return Result<[]i8>.error(flushed.error());
+        rf := tlsReadChunkBudgetFuture{c: c, maxBytes: maxBytes, checkWbio: true};
+        rr := rf.await();
+        if (rr.closed) return Result<[]i8>.error("http: connection closed");
+        data := rr.data;
+        rc := rr.rc;
+        err := rr.err;
+        hasWbio := rr.hasWbio;
+        // If plaintext was already obtained and no outbound TLS records are
+        // queued, return immediately without waiting on any concurrent flusher.
+        if (rc > 0 && !hasWbio) {
+            return Result<[]i8>.value(data);
+        }
+        flushedN := 0;
+        if (hasWbio) {
+            flushedRes := tlsFlushWbioSerialized(c, deadline).await();
+            if (flushedRes.hasError()) {
+                if (rc > 0) return Result<[]i8>.value(data);
+                return Result<[]i8>.error(flushedRes.error());
+            }
+            flushedN = flushedRes.unwrap();
+        }
         if (rc > 0) {
             return Result<[]i8>.value(data);
         }
         if (err == sslErrorWantRead) {
-            fed := tlsFeedBio(c, deadline).await();
-            if (fed.hasError()) return Result<[]i8>.error(fed.error());
-            if (fed.unwrap() == 0) return Result<[]i8>.value([]i8{});
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) return Result<[]i8>.error("http: timeout exceeded");
+            rawRes := tcpReadWithTimeout(c.stream, 16384, rem).await();
+            if (rawRes.hasError()) return Result<[]i8>.error(rawRes.error());
+            raw := rawRes.unwrap();
+            if (len(raw) == 0) return Result<[]i8>.value([]i8{});
+            c.sslMu.Lock();
+            wOff := 0;
+            for (wOff < len(raw)) {
+                nw := sslProcs.bioWrite(c.rbio, (&raw[wOff]) -> (buffer<const i8>), (len(raw) - wOff) -> i32) -> int;
+                if (nw <= 0) { c.sslMu.Unlock(); return Result<[]i8>.error("http: TLS BIO_write failed"); }
+                wOff += nw;
+            }
+            c.sslMu.Unlock();
             continue;
         }
         if (err == sslErrorWantWrite) {
-            if (flushed.unwrap() == 0) return Result<[]i8>.error("http: TLS read stalled on write");
+            if (flushedN == 0) return Result<[]i8>.error("http: TLS read stalled on write");
             continue;
         }
         if (rc == 0) return Result<[]i8>.value([]i8{});
         return Result<[]i8>.error("http: TLS read failed");
     }
+}
+
+struct tlsWriteOnceResult {
+    rc i32;
+    err i32;
+    closed bool;
+}
+
+struct tlsWriteOnceBudgetFuture {
+    c *tlsConn;
+    ptr buffer<const i8>;
+    n int;
+}
+
+func (f *tlsWriteOnceBudgetFuture) poll(cx *Context) Poll<tlsWriteOnceResult> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<tlsWriteOnceResult>.pending;
+    }
+    f.c.sslMu.Lock();
+    if (f.c.closing || f.c.writeCorrupt) {
+        f.c.sslMu.Unlock();
+        return Poll<tlsWriteOnceResult>.ready(tlsWriteOnceResult{0, 0, true});
+    }
+    rc, err := sslWriteOnce(f.c.ssl, f.ptr, f.n);
+    f.c.sslMu.Unlock();
+    cx.ioCalls++;
+    return Poll<tlsWriteOnceResult>.ready(tlsWriteOnceResult{rc, err, false});
+}
+
+func tlsAbortWriteConn(c *tlsConn) {
+    c.sslMu.Lock();
+    c.writeCorrupt = true;
+    c.closing = true;
+    stStream := c.stream;
+    wbioWake := c.wbioWaiters;
+    c.wbioWaiters = []Waker{};
+    c.sslMu.Unlock();
+    stStream.Shutdown();
+    for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
 }
 
 async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<bool> {
@@ -1370,59 +1754,107 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
     sent := 0;
     total := len(data);
     if (c.directFd) {
+        writePending := false;
         for (sent < total) {
-            if (state.isClosed()) return Result<bool>.error(ErrServerClosed);
+            if (state != zero(*serverState) && state.isClosed()) {
+                if (writePending) tlsAbortWriteConn(c);
+                return Result<bool>.error(ErrServerClosed);
+            }
             rem := remainingTimeoutNs(deadline);
-            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+            if (rem < 0) {
+                if (writePending) tlsAbortWriteConn(c);
+                return Result<bool>.error("http: timeout exceeded");
+            }
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
-            twf := tlsWriteDirectFuture{c: c, ptr: (&data[sent]) -> (buffer<const i8>), capN: chunk -> i32};
-            if (rem <= 0) {
-                got := twf.await();
-                if (got <= 0) return Result<bool>.error("http: TLS write failed");
-                sent += got;
-            } else {
-                res := asyncio.Timeout<int>(rem, twf).await();
-                if (res.hasError()) return Result<bool>.error("http: timeout exceeded");
-                got := res.unwrap();
-                if (got <= 0) return Result<bool>.error("http: TLS write failed");
-                sent += got;
+            wf := tlsWriteOnceBudgetFuture{c: c, ptr: ((data.data -> uint) + (sent -> uint)) -> (buffer<const i8>), n: chunk};
+            wr := wf.await();
+            if (wr.closed) return Result<bool>.error("http: connection closed");
+            rc := wr.rc;
+            err := wr.err;
+            if (rc > 0) {
+                writePending = false;
+                sent += rc -> int;
+                continue;
             }
+            if (err == sslErrorWantWrite) {
+                writePending = true;
+                w := tlsWaitIO(c.stream, true, deadline).await();
+                if (w.hasError()) {
+                    // Abandoning a pending SSL_write leaves OpenSSL expecting
+                    // the same record on retry; invalidate the connection so a
+                    // subsequent Write cannot silently send stale bytes.
+                    tlsAbortWriteConn(c);
+                    return Result<bool>.error(w.error());
+                }
+                continue;
+            }
+            if (err == sslErrorWantRead) {
+                writePending = true;
+                w := tlsWaitIO(c.stream, false, deadline).await();
+                if (w.hasError()) {
+                    tlsAbortWriteConn(c);
+                    return Result<bool>.error(w.error());
+                }
+                continue;
+            }
+            tlsAbortWriteConn(c);
+            return Result<bool>.error("http: TLS write failed");
         }
         if (remainingTimeoutNs(deadline) < 0) return Result<bool>.error("http: timeout exceeded");
         return Result<bool>.value(true);
     }
+    writePending := false;
     for (sent < total) {
-        if (state.isClosed()) {
+        if (state != zero(*serverState) && state.isClosed()) {
+            if (writePending) tlsAbortWriteConn(c);
             return Result<bool>.error(ErrServerClosed);
         }
         chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
-        rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
-        flushed := tlsFlushBio(c, deadline).await();
-        if (flushed.hasError()) {
-            return Result<bool>.error(flushed.error());
+        wf := tlsWriteOnceBudgetFuture{c: c, ptr: ((data.data -> uint) + (sent -> uint)) -> (buffer<const i8>), n: chunk};
+        wr := wf.await();
+        if (wr.closed) return Result<bool>.error("http: connection closed");
+        rc := wr.rc;
+        err := wr.err;
+        flushedRes := tlsFlushWbioSerialized(c, deadline).await();
+        if (flushedRes.hasError()) {
+            tlsAbortWriteConn(c);
+            return Result<bool>.error(flushedRes.error());
         }
+        flushedN := flushedRes.unwrap();
         if (rc > 0) {
+            writePending = false;
             sent += rc -> int;
             continue;
         }
         if (err == sslErrorWantRead) {
-            fed := tlsFeedBio(c, deadline).await();
-            if (fed.hasError()) {
-                return Result<bool>.error(fed.error());
+            writePending = true;
+            rem := remainingTimeoutNs(deadline);
+            if (rem < 0) { tlsAbortWriteConn(c); return Result<bool>.error("http: timeout exceeded"); }
+            rawRes := tcpReadWithTimeout(c.stream, 16384, rem).await();
+            if (rawRes.hasError()) { tlsAbortWriteConn(c); return Result<bool>.error(rawRes.error()); }
+            raw := rawRes.unwrap();
+            if (len(raw) == 0) { tlsAbortWriteConn(c); return Result<bool>.error("http: TLS write EOF"); }
+            c.sslMu.Lock();
+            wOff := 0;
+            for (wOff < len(raw)) {
+                nw := sslProcs.bioWrite(c.rbio, (&raw[wOff]) -> (buffer<const i8>), (len(raw) - wOff) -> i32) -> int;
+                if (nw <= 0) { c.sslMu.Unlock(); tlsAbortWriteConn(c); return Result<bool>.error("http: TLS BIO_write failed"); }
+                wOff += nw;
             }
-            if (fed.unwrap() == 0) {
-                return Result<bool>.error("http: TLS write EOF");
-            }
+            c.sslMu.Unlock();
             continue;
         }
         if (err == sslErrorWantWrite) {
-            if (flushed.unwrap() == 0) {
+            writePending = true;
+            if (flushedN == 0) {
+                tlsAbortWriteConn(c);
                 return Result<bool>.error("http: TLS write stalled");
             }
             continue;
         }
+        tlsAbortWriteConn(c);
         return Result<bool>.error("http: TLS write failed");
     }
     return Result<bool>.value(true);
@@ -1436,6 +1868,15 @@ func (c *tlsConn) freeOnly() {
         c.rbio = zero(*void);
         c.wbio = zero(*void);
     }
+    if ((c.ownedCtx -> int) != 0) {
+        sslProcs.ctxFree(c.ownedCtx);
+        c.ownedCtx = zero(*void);
+    }
+    if (c.ownedAlpn != zero(*alpnSelectArg)) {
+        free(c.ownedAlpn);
+        c.ownedAlpn = zero(*alpnSelectArg);
+    }
+    c.sslMu.Destroy();
 }
 
 async func tlsCloseAsync(c *tlsConn) {
@@ -1476,4 +1917,588 @@ async func tlsCloseAsync(c *tlsConn) {
         c.freeOnly();
     }
     free(c);
+}
+
+func sslCtrl(ssl *void, cmd i32, value int, parg *void) bool {
+    if ((sslProcs.sslCtrl -> int) == 0) return false;
+    @target(!windows) { return sslProcs.sslCtrl(ssl, cmd, value, parg) != 0; }
+    @target(windows) { return sslProcs.sslCtrl(ssl, cmd, value -> i32, parg) != 0; }
+}
+
+func encodeAlpnWire(protos []string) []u8 {
+    wire := []u8{};
+    for (i := 0; i < len(protos); i++) {
+        p := protos[i];
+        n := len(p);
+        if (n == 0 || n > 255) continue;
+        wire.append(n -> u8);
+        for (j := 0; j < n; j++) {
+            wire.append(p[j] -> u8);
+        }
+    }
+    return wire;
+}
+
+extern func alpnSelectCallback(ssl *void, out *buffer<u8>, outlen *u8, inBuf buffer<const u8>, inlen u32, arg *void) i32 {
+    _ = ssl;
+    if ((arg -> int) == 0 || (sslProcs.selectNextProto -> int) == 0) return sslTlsextErrNoack;
+    a := arg -> (*alpnSelectArg);
+    if (len(a.wire) == 0) return sslTlsextErrNoack;
+    rc := sslProcs.selectNextProto(out, outlen, a.wire.data, len(a.wire) -> u32, inBuf, inlen);
+    if (rc == opensslNpnNegotiated) return sslTlsextErrOk;
+    return sslTlsextErrNoack;
+}
+
+func looksLikeIPLiteral(host string) bool {
+    if (len(host) == 0) return false;
+    if (index(host, ":") >= 0) return true;
+    dots := 0;
+    for (i := 0; i < len(host); i++) {
+        c := host[i];
+        if (c == '.') dots++;
+        else if (c < '0' || c > '9') return false;
+    }
+    return dots == 3;
+}
+
+func sslConnectOnce(ssl *void) (i32, i32) {
+    clearSSLErrors();
+    rc := sslProcs.sslConnect(ssl);
+    if (rc == 1) return rc, 0;
+    err := sslProcs.sslGetError(ssl, rc);
+    if (err != sslErrorWantRead && err != sslErrorWantWrite) clearSSLErrors();
+    return rc, err;
+}
+
+func tlsAcquireRef(c *tlsConn) bool {
+    c.sslMu.Lock();
+    if (c.closing || c.refCount <= 0) {
+        c.sslMu.Unlock();
+        return false;
+    }
+    c.refCount++;
+    c.sslMu.Unlock();
+    return true;
+}
+
+struct tlsDrainRefsFuture {
+    c *tlsConn;
+}
+
+func (f *tlsDrainRefsFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.sslMu.Lock();
+    if (c.refCount <= 1) {
+        c.sslMu.Unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeWaiters); i++) {
+        if ((c.closeWaiters[i].data -> int) == wkKey) {
+            c.closeWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeWaiters.append(wk);
+    c.sslMu.Unlock();
+    return Poll<void>.pending;
+}
+
+async func tlsReleaseRef(c *tlsConn) {
+    c.sslMu.Lock();
+    c.refCount--;
+    shouldWake := c.refCount <= 1 && len(c.closeWaiters) > 0;
+    toWake := []Waker{};
+    if (shouldWake) {
+        toWake = c.closeWaiters;
+        c.closeWaiters = []Waker{};
+    }
+    shouldFree := c.refCount == 0;
+    c.sslMu.Unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    if (shouldFree) {
+        st := c.stream;
+        tlsCloseAsync(c).await();
+        st.Close();
+    }
+}
+
+tlsCleanupTag: const int = (7 << 60) | (1 << 56);
+tlsCleanupMask: const int = (1 << 56) - 1;
+tlsCleanupMu: runtime.FastMutex;
+nextTlsCleanupId: int = 1;
+
+func allocTlsCleanupKey() int {
+    tlsCleanupMu.Lock();
+    id := nextTlsCleanupId;
+    nextTlsCleanupId++;
+    tlsCleanupMu.Unlock();
+    return tlsCleanupTag | (id & tlsCleanupMask);
+}
+
+struct tlsOpCancelState {
+    mu runtime.FastMutex;
+    done bool;
+    canceled bool;
+    c *tlsConn;
+    isWrite bool;
+}
+
+func cancelTlsOp(st *tlsOpCancelState) {
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        return;
+    }
+    st.done = true;
+    c := st.c;
+    isW := st.isWrite;
+    st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
+    if (c != zero(*tlsConn)) {
+        c.sslMu.Lock();
+        if (isW) c.writeCorrupt = true;
+        c.closing = true;
+        stStream := c.stream;
+        wbioWake := c.wbioWaiters;
+        c.wbioWaiters = []Waker{};
+        c.refCount--;
+        closeWake := []Waker{};
+        if (c.refCount <= 1 && len(c.closeWaiters) > 0) {
+            closeWake = c.closeWaiters;
+            c.closeWaiters = []Waker{};
+        }
+        c.sslMu.Unlock();
+        stStream.Shutdown();
+        for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
+        for (i := 0; i < len(closeWake); i++) closeWake[i].wake();
+    }
+}
+
+struct tlsGuardedReadFuture {
+    fut Future<Result<[]i8>>;
+    st *tlsOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: TLS read canceled"));
+        }
+    }
+    return res;
+}
+
+struct tlsGuardedWriteFuture {
+    fut Future<Result<bool>>;
+    st *tlsOpCancelState;
+    cleanupKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *tlsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
+    wk := cx.Waker();
+    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+        f.wk = wk;
+        f.hasWaker = true;
+        stPtr := f.st;
+        if ((wk.data -> int) != 0) {
+            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelTlsOp(stPtr); });
+        }
+    }
+    res := f.fut.poll(cx);
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+            f.hasWaker = false;
+        }
+        f.st.mu.Lock();
+        alreadyCanceled := f.st.done;
+        f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
+        f.st.mu.Unlock();
+        if (alreadyCanceled) {
+            return Poll<Result<bool>>.ready(Result<bool>.error("http: TLS write canceled"));
+        }
+    }
+    return res;
+}
+
+async func tlsUpgradedReadWithState(c *tlsConn, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
+    if (!tlsAcquireRef(c)) return Result<[]i8>.error("http: connection closed");
+    st := new(tlsOpCancelState);
+    st.c = c;
+    st.isWrite = false;
+    gf := tlsGuardedReadFuture{
+        fut: tlsReadAsync(c, maxBytes, timeoutNs, state, false),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    wasCanceled := st.canceled;
+    st.mu.Destroy();
+    free(st);
+    if (!wasCanceled) tlsReleaseRef(c).await();
+    return res;
+}
+
+async func tlsUpgradedWriteWithState(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<int> {
+    if (!tlsAcquireRef(c)) return Result<int>.error("http: connection closed");
+    st := new(tlsOpCancelState);
+    st.c = c;
+    st.isWrite = true;
+    gf := tlsGuardedWriteFuture{
+        fut: tlsWriteAllAsync(c, data, timeoutNs, state),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    w := gf.await();
+    wasCanceled := st.canceled;
+    st.mu.Destroy();
+    free(st);
+    if (!wasCanceled) tlsReleaseRef(c).await();
+    if (w.hasError()) return Result<int>.error(w.error());
+    return Result<int>.value(len(data));
+}
+
+async func tlsUpgradedRead(c *tlsConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    return tlsUpgradedReadWithState(c, maxBytes, timeoutNs, zero(*serverState)).await();
+}
+
+async func tlsUpgradedWrite(c *tlsConn, data []i8, timeoutNs int) Result<int> {
+    return tlsUpgradedWriteWithState(c, data, timeoutNs, zero(*serverState)).await();
+}
+
+async func tlsUpgradedClose(c *tlsConn) {
+    c.sslMu.Lock();
+    if (c.ownerClosed) {
+        c.sslMu.Unlock();
+        return;
+    }
+    c.ownerClosed = true;
+    c.closing = true;
+    st := c.stream;
+    wbioWake := c.wbioWaiters;
+    c.wbioWaiters = []Waker{};
+    c.sslMu.Unlock();
+    st.Shutdown();
+    for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
+    // Wait for all in-flight Read/Write operations to release their refs before
+    // tearing down SSL* and closing the underlying socket FD.
+    df := tlsDrainRefsFuture{c: c};
+    df.await();
+    tlsReleaseRef(c).await();
+}
+
+func wrapTLSConnAsUpgraded(c *tlsConn) *UpgradedConn {
+    c.refCount = 1;
+    c.closing = false;
+    connPtr := c;
+    streamCopy := c.stream;
+    u := new(UpgradedConn);
+    u.remoteAddr = c.stream.RemoteAddr();
+    u.tls = Optional<ConnectionState>.value(c.state);
+    u.readFn = func(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
+        return tlsUpgradedRead(connPtr, maxBytes, timeoutNs);
+    };
+    u.writeFn = func(data []i8, timeoutNs int) Future<Result<int>> {
+        return tlsUpgradedWrite(connPtr, data, timeoutNs);
+    };
+    u.closeFn = func() Future<void> {
+        return tlsUpgradedClose(connPtr);
+    };
+    u.shutdownFn = func() {
+        streamCopy.Shutdown();
+    };
+    u.hasShutdown = true;
+    return u;
+}
+
+async func tlsClientHandshakeInnerAsync(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int, hsSt *tlsHandshakeCancelState) Result<*UpgradedConn> {
+    if (!loadOpenSSL() || (sslProcs.tlsClientMethod -> int) == 0 || (sslProcs.sslConnect -> int) == 0) {
+        return Result<*UpgradedConn>.error("http: OpenSSL client TLS unavailable");
+    }
+    if (index(cfg.RootCAFile, "\0") >= 0 || index(cfg.CertFile, "\0") >= 0 || index(cfg.KeyFile, "\0") >= 0) {
+        return Result<*UpgradedConn>.error("http: TLS path contains NUL");
+    }
+    if (cfg.MinVersion == TLSVersion.TLS13 && cfg.MaxVersion == TLSVersion.TLS12) {
+        return Result<*UpgradedConn>.error("http: TLS min version exceeds max version");
+    }
+    method := sslProcs.tlsClientMethod();
+    if ((method -> int) == 0) return Result<*UpgradedConn>.error("http: TLS_client_method failed");
+    ctx := sslProcs.ctxNew(method);
+    if ((ctx -> int) == 0) return Result<*UpgradedConn>.error("http: SSL_CTX_new failed");
+    _ = sslCtxCtrl(ctx, sslCtrlMode, 3, zero(*void));
+    minVer := cfg.MinVersion != TLSVersion.Default ? tlsVersionCode(cfg.MinVersion) : tls12ProtoVersion;
+    if (!sslCtxCtrl(ctx, sslCtrlSetMinProtoVersion, minVer, zero(*void))) {
+        sslProcs.ctxFree(ctx);
+        return Result<*UpgradedConn>.error("http: failed to set TLS minimum version");
+    }
+    if (cfg.MaxVersion != TLSVersion.Default && !sslCtxCtrl(ctx, sslCtrlSetMaxProtoVersion, tlsVersionCode(cfg.MaxVersion), zero(*void))) {
+        sslProcs.ctxFree(ctx);
+        return Result<*UpgradedConn>.error("http: failed to set TLS maximum version");
+    }
+    if (cfg.RootCAFile != "") {
+        caBuf := (cfg.RootCAFile + "\0") -> []i8;
+        if (sslProcs.ctxLoadVerifyLocations(ctx, caBuf.data, zero(buffer<const i8>)) != 1) {
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to load root CA file");
+        }
+    } else if (!cfg.InsecureSkipVerify && (sslProcs.ctxSetDefaultVerifyPaths -> int) != 0) {
+        _ = sslProcs.ctxSetDefaultVerifyPaths(ctx);
+    }
+    if (cfg.CertPEM != "") {
+        if (!loadCertChainPEM(ctx, cfg.CertPEM)) {
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to load client certificate PEM");
+        }
+    } else if (cfg.CertFile != "") {
+        cb := (cfg.CertFile + "\0") -> []i8;
+        if (sslProcs.ctxUseCertChainFile(ctx, cb.data) != 1) {
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to load client certificate file");
+        }
+    }
+    if (cfg.KeyPEM != "") {
+        if (!loadPrivateKeyPEM(ctx, cfg.KeyPEM)) {
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to load client private key PEM");
+        }
+    } else if (cfg.KeyFile != "") {
+        if ((sslProcs.bioNewMemBuf -> int) != 0 && (sslProcs.pemReadBioPrivateKey -> int) != 0 &&
+            (sslProcs.ctxUsePrivateKey -> int) != 0) {
+            keyData := os.ReadFile(cfg.KeyFile);
+            if (keyData.hasError() || !loadPrivateKeyPEM(ctx, keyData.unwrap())) {
+                sslProcs.ctxFree(ctx);
+                return Result<*UpgradedConn>.error("http: failed to load client private key file");
+            }
+        } else {
+            kb := (cfg.KeyFile + "\0") -> []i8;
+            if (sslProcs.ctxUsePrivateKeyFile(ctx, kb.data, sslFiletypePEM) != 1) {
+                sslProcs.ctxFree(ctx);
+                return Result<*UpgradedConn>.error("http: failed to load client private key file");
+            }
+        }
+    }
+    if (!cfg.InsecureSkipVerify) {
+        sslProcs.ctxSetVerify(ctx, sslVerifyPeer, zero(*void));
+    } else {
+        sslProcs.ctxSetVerify(ctx, 0, zero(*void));
+    }
+    if (len(alpn) > 0 && (sslProcs.ctxSetAlpnProtos -> int) != 0) {
+        wire := encodeAlpnWire(alpn);
+        if (len(wire) > 0) {
+            _ = sslProcs.ctxSetAlpnProtos(ctx, wire.data, len(wire) -> u32);
+        }
+    }
+
+    ssl := sslProcs.sslNew(ctx);
+    if ((ssl -> int) == 0) {
+        sslProcs.ctxFree(ctx);
+        return Result<*UpgradedConn>.error("http: SSL_new failed");
+    }
+
+    targetHost := cfg.ServerName != "" ? cfg.ServerName : serverName;
+    if (!cfg.InsecureSkipVerify) {
+        if (targetHost == "" || index(targetHost, "\0") >= 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: invalid TLS server name for verification");
+        }
+        if ((sslProcs.sslGet0Param -> int) == 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: OpenSSL peer verification API unavailable");
+        }
+        param := sslProcs.sslGet0Param(ssl);
+        if ((param -> int) == 0) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: SSL_get0_param failed");
+        }
+        verifySetOk := false;
+        if (looksLikeIPLiteral(targetHost)) {
+            if ((sslProcs.x509ParamSet1IpAsc -> int) != 0) {
+                ipBuf := (targetHost + "\0") -> []i8;
+                verifySetOk = sslProcs.x509ParamSet1IpAsc(param, ipBuf.data) == 1;
+            }
+        } else if ((sslProcs.x509ParamSet1Host -> int) != 0) {
+            hBuf := (targetHost + "\0") -> []i8;
+            verifySetOk = sslProcs.x509ParamSet1Host(param, hBuf.data, len(targetHost) -> uint) == 1;
+        }
+        if (!verifySetOk) {
+            sslProcs.sslFree(ssl);
+            sslProcs.ctxFree(ctx);
+            return Result<*UpgradedConn>.error("http: failed to set TLS peer hostname/IP verification");
+        }
+    }
+    if (targetHost != "" && index(targetHost, "\0") < 0 && !looksLikeIPLiteral(targetHost)) {
+        sniBuf := (targetHost + "\0") -> []i8;
+        _ = sslCtrl(ssl, sslCtrlSetTlsextHostname, tlsExtNameTypeHostName -> int, (sniBuf.data) -> (*void));
+    }
+
+    conn := new(tlsConn);
+    conn.stream = stream;
+    conn.ssl = ssl;
+    conn.refCount = 1;
+    conn.ownedCtx = ctx;
+
+    rawFd := stream.RawFd();
+    if (rawFd >= 0 && (sslProcs.sslSetFd -> int) != 0) {
+        if (sslProcs.sslSetFd(ssl, rawFd -> i32) == 1) {
+            conn.directFd = true;
+            if ((sslProcs.sslSetReadAhead -> int) != 0) {
+                sslProcs.sslSetReadAhead(ssl, 1);
+            }
+        }
+    }
+    if (!conn.directFd) {
+        rbio := sslProcs.bioNew(sslProcs.bioSMem());
+        wbio := sslProcs.bioNew(sslProcs.bioSMem());
+        if ((rbio -> int) == 0 || (wbio -> int) == 0) {
+            if ((rbio -> int) != 0) _ = sslProcs.bioFree(rbio);
+            if ((wbio -> int) != 0) _ = sslProcs.bioFree(wbio);
+            conn.freeOnly();
+            free(conn);
+            return Result<*UpgradedConn>.error("http: BIO_new failed");
+        }
+        sslProcs.sslSetBio(ssl, rbio, wbio);
+        conn.rbio = rbio;
+        conn.wbio = wbio;
+    }
+    hsSt.setConn(conn);
+
+    deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
+    for (;;) {
+        rc, err := sslConnectOnce(ssl);
+        if (conn.directFd) {
+            if (rc == 1) break;
+            if (err == sslErrorWantRead) {
+                w := tlsWaitIO(stream, false, deadline).await();
+                if (w.hasError()) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error(w.error()); }
+                continue;
+            }
+            if (err == sslErrorWantWrite) {
+                w := tlsWaitIO(stream, true, deadline).await();
+                if (w.hasError()) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error(w.error()); }
+                continue;
+            }
+            conn.freeOnly();
+            free(conn);
+            return Result<*UpgradedConn>.error("http: TLS client handshake failed");
+        }
+        flushed := tlsFlushBio(conn, deadline).await();
+        if (flushed.hasError()) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error(flushed.error()); }
+        if (rc == 1) break;
+        if (err == sslErrorWantRead) {
+            fed := tlsFeedBio(conn, deadline).await();
+            if (fed.hasError()) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error(fed.error()); }
+            if (fed.unwrap() == 0) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error("http: TLS client handshake EOF"); }
+            continue;
+        }
+        if (err == sslErrorWantWrite) {
+            if (flushed.unwrap() == 0) { conn.freeOnly(); free(conn); return Result<*UpgradedConn>.error("http: TLS client handshake stalled"); }
+            continue;
+        }
+        conn.freeOnly();
+        free(conn);
+        return Result<*UpgradedConn>.error("http: TLS client handshake failed");
+    }
+    populateTLSState(conn);
+    hsSt.disarm();
+    return Result<*UpgradedConn>.value(wrapTLSConnAsUpgraded(conn));
+}
+
+async func tlsClientHandshakeAsync(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+    st := new(tlsHandshakeCancelState);
+    gf := tlsGuardedHandshakeFuture{
+        fut: tlsClientHandshakeInnerAsync(stream, serverName, cfg, alpn, timeoutNs, st),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
+}
+
+func tlsClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsClientHandshakeAsync(stream, serverName, cfg, alpn, timeoutNs);
+}
+
+async func tlsServerHandshakeInnerAsync(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int, hsSt *tlsHandshakeCancelState) Result<*UpgradedConn> {
+    ctxRes := newTLSServerContext(cfg, cfg.CertFile, cfg.KeyFile);
+    if (ctxRes.hasError()) return Result<*UpgradedConn>.error(ctxRes.error());
+    srvCtx := ctxRes.unwrap();
+    alpnArg := zero(*alpnSelectArg);
+    if (len(alpn) > 0 && (sslProcs.ctxSetAlpnSelectCb -> int) != 0 && (sslProcs.selectNextProto -> int) != 0) {
+        wire := encodeAlpnWire(alpn);
+        if (len(wire) > 0) {
+            alpnArg = new(alpnSelectArg);
+            alpnArg.wire = wire;
+            sslProcs.ctxSetAlpnSelectCb(srvCtx.ctx, (&extern.alpnSelectCallback) -> (*void), alpnArg -> (*void));
+        }
+    }
+    hsSt.setServerCtx(srvCtx, alpnArg);
+    tRes := tlsAcceptConnWithCancel(srvCtx, stream, timeoutNs, zero(*serverState), hsSt).await();
+    if (tRes.hasError()) {
+        hsSt.disarm();
+        srvCtx.close();
+        if (alpnArg != zero(*alpnSelectArg)) free(alpnArg);
+        return Result<*UpgradedConn>.error(tRes.error());
+    }
+    conn := tRes.unwrap();
+    hsSt.disarm();
+    // Transfer ownership of SSL_CTX and alpnArg to tlsConn so they are freed on close.
+    conn.ownedCtx = srvCtx.ctx;
+    srvCtx.ctx = zero(*void);
+    srvCtx.close();
+    conn.ownedAlpn = alpnArg;
+    return Result<*UpgradedConn>.value(wrapTLSConnAsUpgraded(conn));
+}
+
+async func tlsServerHandshakeAsync(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Result<*UpgradedConn> {
+    st := new(tlsHandshakeCancelState);
+    gf := tlsGuardedHandshakeFuture{
+        fut: tlsServerHandshakeInnerAsync(stream, cfg, alpn, timeoutNs, st),
+        st: st,
+        cleanupKey: allocTlsCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
+}
+
+func tlsServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsServerHandshakeAsync(stream, cfg, alpn, timeoutNs);
 }

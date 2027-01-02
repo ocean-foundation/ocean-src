@@ -218,6 +218,38 @@ func (h *Header) Del(key string) {
     if (out < len(h.items)) h.items = h.items[:out];
 }
 
+// Keys returns the distinct lowercase header names present in h.
+func (h Header) Keys() []string {
+    out := []string{};
+    seen := make(map[string]bool);
+    if (h.hasCt || h.ct != "") {
+        seen["content-type"] = true;
+        out.append("content-type");
+    }
+    if (h.hasHost || h.host != "") {
+        seen["host"] = true;
+        out.append("host");
+    }
+    if (h.k1 != "") {
+        _, ok := seen[h.k1];
+        if (!ok) {
+            seen[h.k1] = true;
+            out.append(h.k1);
+        }
+    }
+    for (i := 0; i < len(h.items); i++) {
+        k := h.items[i].key;
+        if (k != "") {
+            _, ok := seen[k];
+            if (!ok) {
+                seen[k] = true;
+                out.append(k);
+            }
+        }
+    }
+    return out;
+}
+
 // TLSVersion selects a TLS protocol version.
 enum TLSVersion {
     Default,
@@ -390,6 +422,7 @@ struct Response {
     Body string;
     TLS Optional<ConnectionState>;
     @private stream Optional<func(*BodyWriter) Future<void>>;
+    @private upgrade Optional<func(*UpgradedConn) Future<void>>;
     @private staticBody *string;
 }
 

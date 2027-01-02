@@ -7,6 +7,7 @@ import "net";
 struct muxLock {}
 func (l *muxLock) lock() {}
 func (l *muxLock) unlock() {}
+func (l *muxLock) destroy() {}
 
 struct stripedRWLock {}
 func (l *stripedRWLock) rlock() int { return 0; }
@@ -56,4 +57,36 @@ func serverShutdown(s *Server, timeout int) Future<Result<bool>> {
 func runHandlerWithTimeout(req *Request, next Next, timeoutNs int) Future<Response> {
     _ = timeoutNs;
     return next.Run(req);
+}
+
+async func wasmTLSErr() Result<*UpgradedConn> {
+    return Result<*UpgradedConn>.error("http: TLS handshake is not supported on WebAssembly");
+}
+
+func tlsClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    _ = stream; _ = serverName; _ = cfg; _ = alpn; _ = timeoutNs;
+    return wasmTLSErr();
+}
+
+func tlsServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    _ = stream; _ = cfg; _ = alpn; _ = timeoutNs;
+    return wasmTLSErr();
+}
+
+async func upgradedConnReadGuarded(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<[]i8>.error("http: connection closed");
+    res := c.readFn(maxBytes, timeoutNs).await();
+    c.finishOp();
+    return res;
+}
+
+async func upgradedConnWriteGuarded(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) {
+        c.finishOp();
+        return Result<int>.value(0);
+    }
+    res := c.writeFn(data, timeoutNs).await();
+    c.finishOp();
+    return res;
 }

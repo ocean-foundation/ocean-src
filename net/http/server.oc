@@ -3,6 +3,7 @@ package http;
 import "io";
 import "mem";
 import "net";
+import "runtime";
 
 // Standard HTTP methods.
 MethodGet: const string = "GET";
@@ -41,6 +42,7 @@ StatusUnsupportedMediaType: const int = 415;
 StatusRangeNotSatisfiable: const int = 416;
 StatusTeapot: const int = 418;
 StatusUnprocessableEntity: const int = 422;
+StatusUpgradeRequired: const int = 426;
 StatusTooManyRequests: const int = 429;
 StatusRequestHeaderFieldsTooLarge: const int = 431;
 StatusInternalServerError: const int = 500;
@@ -84,6 +86,7 @@ func StatusText(code int) string {
         case 416: return "Range Not Satisfiable";
         case 418: return "I'm a teapot";
         case 422: return "Unprocessable Entity";
+        case 426: return "Upgrade Required";
         case 429: return "Too Many Requests";
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
@@ -93,6 +96,264 @@ func StatusText(code int) string {
         case 504: return "Gateway Timeout";
         default: return "";
     }
+}
+
+// ---- Async Upgraded Connection ----
+
+// UpgradedConn is a bidirectional async byte stream hijacked from an HTTP/1.1
+// connection via 101 Switching Protocols (or established by TLSClientHandshake /
+// TLSServerHandshake). When passed to an UpgradeResponse callback, *UpgradedConn
+// is borrowed for the duration of the callback and closed automatically when the
+// callback returns.
+struct UpgradedConn {
+    @private readFn func(int, int) Future<Result<[]i8>>;
+    @private writeFn func([]i8, int) Future<Result<int>>;
+    @private closeFn func() Future<void>;
+    @private shutdownFn func();
+    @private hasShutdown bool;
+    @private rawTcp net.TcpStream;
+    @private hasRawTcp bool;
+    @private drainBufFn func() []i8;
+    @private remoteAddr string;
+    @private tls Optional<ConnectionState>;
+    @private mu muxLock;
+    @private closed bool;
+    @private closeClaimed bool;
+    @private closeDone bool;
+    @private activeOps int;
+    @private closeWaiters []Waker;
+    @private closeDoneWaiters []Waker;
+}
+
+func (c *UpgradedConn) isClosed() bool {
+    c.mu.lock();
+    v := c.closed;
+    c.mu.unlock();
+    return v;
+}
+
+func (c *UpgradedConn) admitOp() bool {
+    c.mu.lock();
+    if (c.closed) {
+        c.mu.unlock();
+        return false;
+    }
+    c.activeOps++;
+    c.mu.unlock();
+    return true;
+}
+
+func (c *UpgradedConn) finishOp() {
+    c.mu.lock();
+    if (c.activeOps > 0) c.activeOps--;
+    toWake := []Waker{};
+    if (c.activeOps == 0 && len(c.closeWaiters) > 0) {
+        toWake = c.closeWaiters;
+        c.closeWaiters = []Waker{};
+    }
+    c.mu.unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
+func (c *UpgradedConn) abortFromCancel() {
+    c.Shutdown();
+    c.finishOp();
+}
+
+struct upgradedDrainOpsFuture {
+    c *UpgradedConn;
+}
+
+func (f *upgradedDrainOpsFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.mu.lock();
+    if (c.activeOps <= 0) {
+        c.mu.unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeWaiters); i++) {
+        if ((c.closeWaiters[i].data -> int) == wkKey) {
+            c.closeWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeWaiters.append(wk);
+    c.mu.unlock();
+    return Poll<void>.pending;
+}
+
+struct upgradedCloseDoneFuture {
+    c *UpgradedConn;
+}
+
+func (f *upgradedCloseDoneFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.mu.lock();
+    if (c.closeDone) {
+        c.mu.unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeDoneWaiters); i++) {
+        if ((c.closeDoneWaiters[i].data -> int) == wkKey) {
+            c.closeDoneWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeDoneWaiters.append(wk);
+    c.mu.unlock();
+    return Poll<void>.pending;
+}
+
+async func upgradedConnRunCloseDetached(c *UpgradedConn) bool {
+    c.closeFn().await();
+    c.mu.lock();
+    c.closeDone = true;
+    toWake := c.closeDoneWaiters;
+    c.closeDoneWaiters = []Waker{};
+    c.mu.unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+    return true;
+}
+
+async func upgradedConnCloseAsync(c *UpgradedConn) {
+    if (c == zero(*UpgradedConn)) return;
+    c.mu.lock();
+    if (c.closeDone) {
+        c.mu.unlock();
+        return;
+    }
+    c.closed = true;
+    alreadyClaimed := c.closeClaimed;
+    c.mu.unlock();
+    if (alreadyClaimed) {
+        cdf := upgradedCloseDoneFuture{c: c};
+        cdf.await();
+        return;
+    }
+    // Wake any blocked Read/Write operations and wait for all admitted
+    // operations to exit before invoking closeFn (which frees TLS state).
+    // If this Close() is canceled during df.await(), closeClaimed stays false
+    // so a subsequent Close() can finish teardown.
+    c.Shutdown();
+    df := upgradedDrainOpsFuture{c: c};
+    df.await();
+    c.mu.lock();
+    if (c.closeDone) {
+        c.mu.unlock();
+        return;
+    }
+    shouldSpawn := false;
+    if (!c.closeClaimed) {
+        c.closeClaimed = true;
+        shouldSpawn = true;
+    }
+    c.mu.unlock();
+    if (shouldSpawn) {
+        // Run closeFn in an uncancellable detached task so canceling Close()
+        // while closeFn awaits TLS ref drain cannot strand closeDone=false.
+        runtime.SpawnDetached<bool>(upgradedConnRunCloseDetached(c));
+    }
+    cdf := upgradedCloseDoneFuture{c: c};
+    cdf.await();
+}
+
+// Read reads up to maxBytes asynchronously from the upgraded connection.
+// Any bytes already buffered after the HTTP upgrade request are returned first.
+func (c *UpgradedConn) Read(maxBytes int) Future<Result<[]i8>> {
+    return upgradedConnReadGuarded(c, maxBytes, 0);
+}
+
+// ReadWithTimeout reads up to maxBytes asynchronously with a nanosecond timeout
+// (0 means no timeout).
+func (c *UpgradedConn) ReadWithTimeout(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
+    return upgradedConnReadGuarded(c, maxBytes, timeoutNs);
+}
+
+// Write writes all bytes in data asynchronously to the upgraded connection.
+func (c *UpgradedConn) Write(data []i8) Future<Result<int>> {
+    return upgradedConnWriteGuarded(c, data, 0);
+}
+
+// WriteWithTimeout writes all bytes in data asynchronously with a nanosecond
+// timeout (0 means no timeout).
+func (c *UpgradedConn) WriteWithTimeout(data []i8, timeoutNs int) Future<Result<int>> {
+    return upgradedConnWriteGuarded(c, data, timeoutNs);
+}
+
+// WriteString writes all bytes in text asynchronously to the upgraded connection.
+func (c *UpgradedConn) WriteString(text string) Future<Result<int>> {
+    return upgradedConnWriteGuarded(c, text -> []i8, 0);
+}
+
+// Close closes the upgraded connection. It is safe to call more than once.
+func (c *UpgradedConn) Close() Future<void> {
+    return upgradedConnCloseAsync(c);
+}
+
+// Free releases the UpgradedConn struct and its internal mutex. Call only after
+// Close() has completed and no concurrent Read/Write operations remain. Do not
+// call Free() on a borrowed *UpgradedConn passed to an UpgradeResponse callback.
+func (c *UpgradedConn) Free() {
+    if (c == zero(*UpgradedConn)) return;
+    c.mu.destroy();
+    free(c);
+}
+
+// Shutdown immediately wakes any blocked Read or Write calls on the underlying
+// socket without freeing the connection.
+func (c *UpgradedConn) Shutdown() {
+    if (c == zero(*UpgradedConn) || !c.hasShutdown) return;
+    c.shutdownFn();
+}
+
+// RawTcpStream returns the underlying net.TcpStream and any already-buffered
+// initial bytes when the upgraded connection is a plain (non-TLS) TCP socket.
+// Returns (_, _, false) for TLS or closed connections.
+func (c *UpgradedConn) RawTcpStream() (net.TcpStream, []i8, bool) {
+    if (c == zero(*UpgradedConn)) return zero(net.TcpStream), []i8{}, false;
+    c.mu.lock();
+    if (c.closed || !c.hasRawTcp) {
+        c.mu.unlock();
+        return zero(net.TcpStream), []i8{}, false;
+    }
+    s := c.rawTcp;
+    initBytes := c.drainBufFn();
+    c.mu.unlock();
+    return s, initBytes, true;
+}
+
+// RemoteAddr returns the peer's network address, or "" if unknown.
+func (c *UpgradedConn) RemoteAddr() string {
+    if (c == zero(*UpgradedConn)) return "";
+    return c.remoteAddr;
+}
+
+// TLS returns the negotiated TLS connection state, if the connection uses TLS.
+func (c *UpgradedConn) TLS() Optional<ConnectionState> {
+    if (c == zero(*UpgradedConn)) return .none;
+    return c.tls;
+}
+
+// TLSClientHandshake performs an asynchronous TLS client handshake over stream,
+// returning an *UpgradedConn wrapping the TLS connection. The caller owns the
+// returned *UpgradedConn and should call Close() when done.
+func TLSClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsClientHandshake(stream, serverName, cfg, alpn, timeoutNs);
+}
+
+// TLSServerHandshake performs an asynchronous TLS server handshake over stream,
+// returning an *UpgradedConn wrapping the TLS connection. The caller owns the
+// returned *UpgradedConn and should call Close() when done.
+func TLSServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsServerHandshake(stream, cfg, alpn, timeoutNs);
 }
 
 // ---- Async Streaming BodyWriter ----
@@ -339,9 +600,25 @@ func (r Response) WithBody(body string) Response {
     return r;
 }
 
+// UpgradeResponse returns a 101 Switching Protocols response that hijacks the
+// underlying connection and invokes onUpgrade after writing the response head.
+func UpgradeResponse(onUpgrade func(*UpgradedConn) Future<void>) Response {
+    r := NewResponse(StatusSwitchingProtocols, "");
+    r.upgrade = Optional<func(*UpgradedConn) Future<void>>.value(onUpgrade);
+    return r;
+}
+
 // WithStream attaches an async chunked streaming producer to r.
 func (r Response) WithStream(producer func(*BodyWriter) Future<void>) Response {
     r.stream = Optional<func(*BodyWriter) Future<void>>.value(producer);
+    return r;
+}
+
+// WithUpgrade converts r into a 101 Switching Protocols upgrade response driven
+// by onUpgrade.
+func (r Response) WithUpgrade(onUpgrade func(*UpgradedConn) Future<void>) Response {
+    r = r.WithStatus(StatusSwitchingProtocols);
+    r.upgrade = Optional<func(*UpgradedConn) Future<void>>.value(onUpgrade);
     return r;
 }
 
@@ -494,7 +771,7 @@ async func stripPrefixAsync(pfx string, next Handler, req *Request) Response {
     r2.URL = rawQuery != "" ? stripped + "?" + rawQuery : stripped;
     req.cleanupReqs.append(r2);
     res := next.Serve(r2).await();
-    if (!res.stream.hasValue()) {
+    if (!res.stream.hasValue() && !res.upgrade.hasValue()) {
         for (i := len(req.cleanupReqs) - 1; i >= 0; i--) {
             if (req.cleanupReqs[i] == r2) {
                 req.cleanupReqs.remove(i);
@@ -1754,7 +2031,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
                         w.writePtr(&hdrCRLF);
                     }
                 }
-            } else if (!(*k1 == "connection" && !keepAlive) && safeValuePtr(v1)) {
+            } else if (!(*k1 == "connection" && !keepAlive && code != StatusSwitchingProtocols) && safeValuePtr(v1)) {
                 if (*k1 == "content-type") hasCT = true;
                 if (*k1 == "connection") hasConn = true;
                 w.writePtr(k1);
@@ -1779,7 +2056,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
             w.writePtr(&hdrCRLF);
             continue;
         }
-        if (item.key == "connection" && !keepAlive) continue;
+        if (item.key == "connection" && !keepAlive && code != StatusSwitchingProtocols) continue;
         if (!safeValuePtr(&item.value)) continue;
         if (item.key == "content-type") hasCT = true;
         if (item.key == "connection") hasConn = true;
@@ -1798,7 +2075,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
         w.writeInt(bodyLen);
         w.writePtr(&hdrCRLF);
     }
-    if (!hasConn) {
+    if (!hasConn && code != StatusSwitchingProtocols) {
         w.writePtr(keepAlive ? &hdrConnKeepLine : &hdrConnCloseLine);
     }
     w.writePtr(&hdrCRLF);

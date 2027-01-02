@@ -1,0 +1,69 @@
+@target(wasm)
+package ws;
+
+import "net";
+import "net/http";
+
+// Conn stub on WebAssembly.
+struct Conn {}
+
+func (c *Conn) Subprotocol() string { _ = c; return ""; }
+func (c *Conn) RemoteAddr() string { _ = c; return ""; }
+func (c *Conn) TLS() Optional<http.ConnectionState> { _ = c; return .none; }
+func (c *Conn) CompressionEnabled() bool { _ = c; return false; }
+func (c *Conn) IsClosed() bool { _ = c; return true; }
+func (c *Conn) CloseNow() { _ = c; }
+func (c *Conn) Free() { _ = c; }
+
+async func wasmMsgErr() Result<Message> { return Result<Message>.error(ErrUnsupportedWasm); }
+async func wasmBoolErr() Result<bool> { return Result<bool>.error(ErrUnsupportedWasm); }
+async func wasmConnErr() Result<*Conn> { return Result<*Conn>.error(ErrUnsupportedWasm); }
+async func wasmDialResErr() Result<DialResult> { return Result<DialResult>.error(ErrUnsupportedWasm); }
+
+func (c *Conn) ReadMessage() Future<Result<Message>> { _ = c; return wasmMsgErr(); }
+func (c *Conn) WriteText(text string) Future<Result<bool>> { _ = c; _ = text; return wasmBoolErr(); }
+func (c *Conn) WriteBinary(data []i8) Future<Result<bool>> { _ = c; _ = data; return wasmBoolErr(); }
+func (c *Conn) Ping(data []i8) Future<Result<bool>> { _ = c; _ = data; return wasmBoolErr(); }
+func (c *Conn) Pong(data []i8) Future<Result<bool>> { _ = c; _ = data; return wasmBoolErr(); }
+func (c *Conn) Close(code int, reason string) Future<Result<bool>> { _ = c; _ = code; _ = reason; return wasmBoolErr(); }
+func (c *Conn) WriteMessage(msg Message) Future<Result<bool>> { _ = c; _ = msg; return wasmBoolErr(); }
+
+func Upgrade(req *http.Request, opts UpgradeOptions, onConn func(*Conn) Future<void>) http.Response {
+    _ = req; _ = opts; _ = onConn;
+    return http.ErrorResponse(http.StatusNotImplemented, ErrUnsupportedWasm);
+}
+
+func Accept(stream net.TcpStream, opts UpgradeOptions) Future<Result<*Conn>> {
+    _ = stream; _ = opts;
+    return wasmConnErr();
+}
+
+func DialWith(url string, opts DialOptions) Future<Result<DialResult>> {
+    _ = url; _ = opts;
+    return wasmDialResErr();
+}
+
+func Dial(url string) Future<Result<*Conn>> {
+    _ = url;
+    return wasmConnErr();
+}
+
+func AcceptHTTP2(stream net.TcpStream, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    _ = stream; _ = opts; _ = onConn;
+    return wasmBoolErr();
+}
+
+func AcceptHTTP2TLS(stream net.TcpStream, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    _ = stream; _ = tlsCfg; _ = opts; _ = onConn;
+    return wasmBoolErr();
+}
+
+func ListenAndServeHTTP2(addr string, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    _ = addr; _ = opts; _ = onConn;
+    return wasmBoolErr();
+}
+
+func ListenAndServeHTTP2TLS(addr string, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    _ = addr; _ = tlsCfg; _ = opts; _ = onConn;
+    return wasmBoolErr();
+}

@@ -336,6 +336,10 @@ converts the other float types to and from their bits,
   cancellation, incremental framing, and response limits. Uses libcurl 7.68+
   (TLS + asynchronous DNS) across seven native targets. Wasm compilation uses
   a host-supplied RoundTripper instead of native libcurl/thread imports.
+- [`net/ws`](net/ws/README.md): async WebSocket client and server implementing
+  RFC 6455, `permessage-deflate` (RFC 7692), and HTTP/2 Extended CONNECT
+  (RFC 8441), with `net/http` upgrade integration, same-origin defaults, and
+  `ws://`/`wss://` support.
 - [`encoding/json`](encoding/json/README.md): JSON Marshal, Unmarshal, Valid,
   precise Number values, heterogeneous arrays, objects, and struct encoding.
 - [`os/exec`](os/exec/README.md): Command, LookPath, Run, Output, and

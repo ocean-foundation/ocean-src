@@ -1,6 +1,7 @@
 @target(native)
 package net;
 
+import "asyncio";
 import "io";
 import "runtime";
 import "sync";
@@ -25,10 +26,25 @@ func ioBudgetExhausted(cx *Context) bool {
     extern i32 fcntl(i32 fd, i32 cmd, ...);
     extern i32 shutdown(i32 fd, i32 how);
     extern i32 close(i32 fd);
+    extern i32 getaddrinfo(buffer<const i8> node, buffer<const i8> service, *const void hints, **void res);
+    extern void freeaddrinfo(*void res);
+    extern u32 if_nametoindex(buffer<const i8> ifname);
 }
 
 @target(linux) {
     struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
+    struct cAddrInfo {
+        flags i32;
+        family i32;
+        socktype i32;
+        protocol i32;
+        addrlen u32;
+        addr *void;
+        canonname *void;
+        next *cAddrInfo;
+    }
+    afInet6: const i32 = 10;
     struct linuxIovec { base *const void; len uint; }
     struct linuxMsgHdr {
         name *void;
@@ -53,6 +69,18 @@ func ioBudgetExhausted(cx *Context) bool {
 
 @target(macos) {
     struct sockaddrIn { length u8; family u8; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { length u8; family u8; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
+    struct cAddrInfo {
+        flags i32;
+        family i32;
+        socktype i32;
+        protocol i32;
+        addrlen u32;
+        canonname *void;
+        addr *void;
+        next *cAddrInfo;
+    }
+    afInet6: const i32 = 30;
     extern i32 poll(*posixPollFd fds, u32 nfds, i32 timeout);
     extern *i32 __error();
     solSocket: const i32 = 65535;
@@ -67,6 +95,18 @@ func ioBudgetExhausted(cx *Context) bool {
     extern *void LoadLibraryA(buffer<const i8> name);
     extern *void GetProcAddress(*void module, buffer<const i8> name);
     struct sockaddrIn { family u16; port u16; addr u32; zero buffer<u8, 8>; }
+    struct sockaddrIn6 { family u16; port u16; flowinfo u32; addr buffer<u8, 16>; scopeId u32; }
+    struct cAddrInfo {
+        flags i32;
+        family i32;
+        socktype i32;
+        protocol i32;
+        addrlen uint;
+        canonname *void;
+        addr *void;
+        next *cAddrInfo;
+    }
+    afInet6: const i32 = 23;
     struct pollFd { fd u64; events i16; revents i16; }
     pollIn: const i16 = 256;
     pollOut: const i16 = 16;
@@ -91,6 +131,8 @@ func ioBudgetExhausted(cx *Context) bool {
         send extern func(u64, buffer<const i8>, i32, i32) i32;
         closeSock extern func(u64) i32;
         ioctlSock extern func(u64, u32, *u32) i32;
+        getAddrInfo extern func(buffer<const i8>, buffer<const i8>, *const void, **void) i32;
+        freeAddrInfo extern func(*void) void;
     }
     ws2Mutex: sync.Mutex;
     ws2: ws2API;
@@ -115,6 +157,8 @@ func ioBudgetExhausted(cx *Context) bool {
         pSend := extern.GetProcAddress(lib, (("send\0") -> []i8).data);
         pClose := extern.GetProcAddress(lib, (("closesocket\0") -> []i8).data);
         pIoctl := extern.GetProcAddress(lib, (("ioctlsocket\0") -> []i8).data);
+        pGetAI := extern.GetProcAddress(lib, (("getaddrinfo\0") -> []i8).data);
+        pFreeAI := extern.GetProcAddress(lib, (("freeaddrinfo\0") -> []i8).data);
         if ((pStart -> int) == 0 || (pErr -> int) == 0 || (pSock -> int) == 0 || (pOpt -> int) == 0 ||
             (pGOpt -> int) == 0 || (pBind -> int) == 0 || (pListen -> int) == 0 || (pAccept -> int) == 0 ||
             (pConnect -> int) == 0 || (pName -> int) == 0 || (pPoll -> int) == 0 || (pRecv -> int) == 0 ||
@@ -134,6 +178,8 @@ func ioBudgetExhausted(cx *Context) bool {
         ws2.send = pSend -> (extern func(u64, buffer<const i8>, i32, i32) i32);
         ws2.closeSock = pClose -> (extern func(u64) i32);
         ws2.ioctlSock = pIoctl -> (extern func(u64, u32, *u32) i32);
+        if ((pGetAI -> int) != 0) ws2.getAddrInfo = pGetAI -> (extern func(buffer<const i8>, buffer<const i8>, *const void, **void) i32);
+        if ((pFreeAI -> int) != 0) ws2.freeAddrInfo = pFreeAI -> (extern func(*void) void);
         data: wsaDataBuf;
         if (ws2.wsaStartup(0x0202, (&data) -> (*void)) != 0) return false;
         ws2.loaded = true;
@@ -240,23 +286,306 @@ func formatIPv4(addr u32) string {
     return io.Sprint(a) + "." + io.Sprint(b) + "." + io.Sprint(c) + "." + io.Sprint(d);
 }
 
+func hexNibble(c i8) int {
+    if (c >= '0' && c <= '9') return (c - '0') -> int;
+    if (c >= 'a' && c <= 'f') return 10 + ((c - 'a') -> int);
+    if (c >= 'A' && c <= 'F') return 10 + ((c - 'A') -> int);
+    return -1;
+}
+
+struct parsedIPv6 {
+    ip [16]u8;
+    scopeId u32;
+    zone string;
+}
+
+func resolveZoneScopeId(zone string) Result<u32> {
+    if (zone == "") return Result<u32>.value(0 -> u32);
+    // Numeric scope ID works on all platforms.
+    allDigits := true;
+    val: u64 = 0;
+    for (i := 0; i < len(zone); i++) {
+        c := zone[i];
+        if (c < '0' || c > '9') { allDigits = false; break; }
+        val = val * 10 + ((c - '0') -> u64);
+        if (val > 4294967295) return Result<u32>.error("net: IPv6 scope ID out of range");
+    }
+    if (allDigits) return Result<u32>.value(val -> u32);
+    for (i := 0; i < len(zone); i++) {
+        if (zone[i] == '\0') return Result<u32>.error("net: IPv6 zone contains NUL");
+    }
+    @target(linux, macos) {
+        zBuf := (zone + "\0") -> []i8;
+        idx := extern.if_nametoindex(zBuf.data);
+        if (idx == 0) return Result<u32>.error("net: unknown IPv6 zone interface " + zone);
+        return Result<u32>.value(idx);
+    }
+    @target(windows) {
+        return Result<u32>.error("net: non-numeric IPv6 zone requires numeric scope ID on Windows");
+    }
+}
+
+func parseIPv6WithZone(host string) Result<parsedIPv6> {
+    out: [16]u8;
+    if (len(host) < 2) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+    pct := -1;
+    for (i := 0; i < len(host); i++) {
+        if (host[i] == '%') { pct = i; break; }
+    }
+    zone := "";
+    scopeId: u32 = 0;
+    if (pct >= 0) {
+        zone = host[pct + 1:];
+        if (zone == "") return Result<parsedIPv6>.error("net: empty IPv6 zone ID");
+        scopeId = try resolveZoneScopeId(zone);
+        host = host[:pct];
+    }
+    if (len(host) < 2) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+
+    groups: [8]u16;
+    nGroups := 0;
+    compressAt := -1;
+    i := 0;
+    n := len(host);
+    if (host[0] == ':') {
+        if (n < 2 || host[1] != ':') return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        compressAt = 0;
+        i = 2;
+    }
+    for (i < n) {
+        if (nGroups >= 8) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        if (host[i] == ':') {
+            if (compressAt >= 0) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+            compressAt = nGroups;
+            i++;
+            continue;
+        }
+        hasDot := false;
+        segEnd := i;
+        for (segEnd < n && host[segEnd] != ':') {
+            if (host[segEnd] == '.') hasDot = true;
+            segEnd++;
+        }
+        if (hasDot) {
+            if (segEnd != n || nGroups > 6) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+            v4 := try parseIPv4(host[i:n]);
+            groups[nGroups] = (((v4 & 0xff) << 8) | ((v4 >> 8) & 0xff)) -> u16;
+            groups[nGroups + 1] = ((((v4 >> 16) & 0xff) << 8) | ((v4 >> 24) & 0xff)) -> u16;
+            nGroups += 2;
+            i = n;
+            break;
+        }
+        segLen := segEnd - i;
+        if (segLen < 1 || segLen > 4) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        val: u16 = 0;
+        for (k := i; k < segEnd; k++) {
+            d := hexNibble(host[k]);
+            if (d < 0) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+            val = (val << 4) | (d -> u16);
+        }
+        groups[nGroups] = val;
+        nGroups++;
+        i = segEnd;
+        if (i < n) {
+            if (host[i] != ':') return Result<parsedIPv6>.error("net: invalid IPv6 address");
+            i++;
+            if (i == n) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        }
+    }
+    finalGroups: [8]u16;
+    if (compressAt >= 0) {
+        if (nGroups >= 8) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        zeros := 8 - nGroups;
+        for (k := 0; k < compressAt; k++) finalGroups[k] = groups[k];
+        for (k := compressAt; k < nGroups; k++) finalGroups[k + zeros] = groups[k];
+    } else {
+        if (nGroups != 8) return Result<parsedIPv6>.error("net: invalid IPv6 address");
+        for (k := 0; k < 8; k++) finalGroups[k] = groups[k];
+    }
+    for (k := 0; k < 8; k++) {
+        out[k * 2] = ((finalGroups[k] >> 8) & 0xff) -> u8;
+        out[k * 2 + 1] = (finalGroups[k] & 0xff) -> u8;
+    }
+    return Result<parsedIPv6>.value(parsedIPv6{out, scopeId, zone});
+}
+
+func formatHex16(v u16) string {
+    if (v == 0) return "0";
+    digits := "0123456789abcdef";
+    rev := []i8{};
+    x := v -> int;
+    for (x > 0) {
+        rev.append(digits[x & 15]);
+        x = x >> 4;
+    }
+    out := []i8{};
+    for (i := len(rev) - 1; i >= 0; i--) out.append(rev[i]);
+    return out -> string;
+}
+
+func formatIPv6(addr [16]u8) string {
+    groups: [8]u16;
+    for (k := 0; k < 8; k++) {
+        groups[k] = (((addr[k * 2] -> u16) << 8) | (addr[k * 2 + 1] -> u16));
+    }
+    bestStart := -1;
+    bestLen := 0;
+    curStart := -1;
+    curLen := 0;
+    for (k := 0; k < 8; k++) {
+        if (groups[k] == 0) {
+            if (curStart < 0) { curStart = k; curLen = 1; }
+            else curLen++;
+            if (curLen > bestLen) { bestStart = curStart; bestLen = curLen; }
+        } else {
+            curStart = -1;
+            curLen = 0;
+        }
+    }
+    if (bestLen < 2) bestStart = -1;
+    out := "";
+    k := 0;
+    for (k < 8) {
+        if (k == bestStart) {
+            out += "::";
+            k += bestLen;
+            continue;
+        }
+        if (k > 0 && k != bestStart + bestLen) out += ":";
+        out += formatHex16(groups[k]);
+        k++;
+    }
+    return out;
+}
+
+struct hostPortPair {
+    host string;
+    port u16;
+    bracketed bool;
+}
+
+func splitHostPort(addr string) Result<hostPortPair> {
+    if (len(addr) == 0) return Result<hostPortPair>.error("net: missing port in address");
+    if (addr[0] == '[') {
+        closeIdx := -1;
+        for (i := 1; i < len(addr); i++) {
+            if (addr[i] == ']') { closeIdx = i; break; }
+        }
+        if (closeIdx < 0 || closeIdx + 1 >= len(addr) || addr[closeIdx + 1] != ':') {
+            return Result<hostPortPair>.error("net: invalid bracketed host:port");
+        }
+        host := addr[1:closeIdx];
+        portStr := addr[closeIdx + 2:];
+        port := try parseUintDecimal(portStr);
+        if (port < 0 || port > 65535) return Result<hostPortPair>.error("net: invalid port");
+        return Result<hostPortPair>.value(hostPortPair{host, port -> u16, true});
+    }
+    colon := -1;
+    for (i := len(addr) - 1; i >= 0; i--) {
+        if (addr[i] == ':') { colon = i; break; }
+    }
+    if (colon < 0) return Result<hostPortPair>.error("net: missing port in address");
+    host := addr[:colon];
+    portStr := addr[colon + 1:];
+    port := try parseUintDecimal(portStr);
+    if (port < 0 || port > 65535) return Result<hostPortPair>.error("net: invalid port");
+    return Result<hostPortPair>.value(hostPortPair{host, port -> u16, false});
+}
+
+struct resolvedEndpoint {
+    isV6 bool;
+    ip4 u32;
+    ip6 [16]u8;
+    scopeId u32;
+    port u16;
+    addrStr string;
+}
+
+func formatIPv6AddrPort(ip [16]u8, scopeId u32, zone string, port u16) string {
+    s := "[" + formatIPv6(ip);
+    if (zone != "") s += "%" + zone;
+    else if (scopeId != 0) s += "%" + io.Sprint(scopeId -> int);
+    return s + "]:" + io.Sprint(port -> int);
+}
+
+func makeSockaddrIn6(ip [16]u8, port u16, scopeId u32) sockaddrIn6 {
+    sa: sockaddrIn6;
+    @target(macos) {
+        sa.length = 28;
+        sa.family = afInet6 -> u8;
+    }
+    @target(linux, windows) {
+        sa.family = afInet6 -> u16;
+    }
+    sa.port = htons(port);
+    for (i := 0; i < 16; i++) sa.addr[i] = ip[i];
+    sa.scopeId = scopeId;
+    return sa;
+}
+
+func resolveEndpointsSync(host string, port u16) Result<[]resolvedEndpoint> {
+    for (i := 0; i < len(host); i++) {
+        if (host[i] == '\0') return Result<[]resolvedEndpoint>.error("net: host contains NUL");
+    }
+    @target(windows) {
+        if (!loadWinsock() || (ws2.getAddrInfo -> int) == 0 || (ws2.freeAddrInfo -> int) == 0) {
+            return Result<[]resolvedEndpoint>.error("net: DNS resolution unavailable");
+        }
+    }
+    hints: cAddrInfo;
+    hints.socktype = 1; // SOCK_STREAM
+    nodeBuf := (host + "\0") -> []i8;
+    svcBuf := (io.Sprint(port -> int) + "\0") -> []i8;
+    resPtr := zero(*void);
+    rc: i32 = -1;
+    @target(linux, macos) {
+        rc = extern.getaddrinfo(nodeBuf.data, svcBuf.data, (&hints) -> (*const void), &resPtr);
+    }
+    @target(windows) {
+        rc = ws2.getAddrInfo(nodeBuf.data, svcBuf.data, (&hints) -> (*const void), &resPtr);
+    }
+    if (rc != 0 || (resPtr -> int) == 0) {
+        return Result<[]resolvedEndpoint>.error("net: DNS resolution failed for " + host);
+    }
+    defer func() {
+        @target(linux, macos) { extern.freeaddrinfo(resPtr); }
+        @target(windows) { ws2.freeAddrInfo(resPtr); }
+    }();
+    out := []resolvedEndpoint{};
+    cur := resPtr -> (*cAddrInfo);
+    for ((cur -> int) != 0) {
+        if ((cur.addr -> int) != 0) {
+            if (cur.family == 2 && (cur.addrlen -> int) >= 16) {
+                sa := *(cur.addr -> (*sockaddrIn));
+                p := ntohs(sa.port);
+                s := formatIPv4(sa.addr) + ":" + io.Sprint(p -> int);
+                out.append(resolvedEndpoint{false, sa.addr, [16]u8{}, 0 -> u32, p, s});
+            } else if (cur.family == afInet6 && (cur.addrlen -> int) >= 28) {
+                sa6 := *(cur.addr -> (*sockaddrIn6));
+                ip6: [16]u8;
+                for (i := 0; i < 16; i++) ip6[i] = sa6.addr[i];
+                p := ntohs(sa6.port);
+                s := formatIPv6AddrPort(ip6, sa6.scopeId, "", p);
+                out.append(resolvedEndpoint{true, 0 -> u32, ip6, sa6.scopeId, p, s});
+            }
+        }
+        cur = cur.next;
+    }
+    if (len(out) == 0) {
+        return Result<[]resolvedEndpoint>.error("net: no addresses resolved for " + host);
+    }
+    return Result<[]resolvedEndpoint>.value(out);
+}
+
 struct parsedAddr {
     ip u32;
     port u16;
 }
 
 func parseHostPort(addr string) Result<parsedAddr> {
-    colon := -1;
-    for (i := len(addr) - 1; i >= 0; i--) {
-        if (addr[i] == ':') { colon = i; break; }
-    }
-    if (colon < 0) return Result<parsedAddr>.error("net: missing port in address");
-    host := addr[:colon];
-    portStr := addr[colon + 1:];
-    port := try parseUintDecimal(portStr);
-    if (port < 0 || port > 65535) return Result<parsedAddr>.error("net: invalid port");
-    ip := try parseIPv4(host);
-    return Result<parsedAddr>.value(parsedAddr{ip, port -> u16});
+    hp := try splitHostPort(addr);
+    ip := try parseIPv4(hp.host);
+    return Result<parsedAddr>.value(parsedAddr{ip, hp.port});
 }
 
 func makeSockaddrIn(ip u32, port u16) sockaddrIn {
@@ -411,15 +740,29 @@ func (s TcpStream) Close() {
     closeSockId(s.id);
 }
 
-// Listen binds and listens for TCP connections on addr (e.g. "127.0.0.1:0").
+// Listen binds and listens for TCP connections on addr (e.g. "127.0.0.1:0" or "[::1]:0").
 func Listen(addr string) Result<TcpListener> {
     @target(windows) {
         if (!loadWinsock()) return Result<TcpListener>.error("net: failed to initialize Winsock");
     }
-    parsed := try parseHostPort(addr);
+    hp := try splitHostPort(addr);
+    isV6 := hp.bracketed;
+    ip4: u32 = 0;
+    ip6: [16]u8;
+    scope6: u32 = 0;
+    zone6 := "";
+    if (isV6) {
+        p6 := try parseIPv6WithZone(hp.host);
+        ip6 = p6.ip;
+        scope6 = p6.scopeId;
+        zone6 = p6.zone;
+    } else {
+        ip4 = try parseIPv4(hp.host);
+    }
+    family := isV6 ? afInet6 : 2;
     fd := -1;
     @target(linux, macos) {
-        fd = extern.socket(2, 1, 0) -> int; // AF_INET, SOCK_STREAM
+        fd = extern.socket(family, 1, 0) -> int; // AF_INET/AF_INET6, SOCK_STREAM
         if (fd < 0) return Result<TcpListener>.error("net: socket failed");
         one: i32 = 1;
         _ = extern.setsockopt(fd -> i32, solSocket, soReuseAddr, (&one) -> (*const void), 4);
@@ -428,7 +771,7 @@ func Listen(addr string) Result<TcpListener> {
         }
     }
     @target(windows) {
-        raw := ws2.sock(2, 1, 0);
+        raw := ws2.sock(family, 1, 0);
         if (raw == (~(0 -> u64))) return Result<TcpListener>.error("net: socket failed");
         fd = raw -> int;
         one: i32 = 1;
@@ -438,16 +781,28 @@ func Listen(addr string) Result<TcpListener> {
         closeRawSock(fd);
         return Result<TcpListener>.error("net: failed to set non-blocking mode");
     }
-    sa := makeSockaddrIn(parsed.ip, parsed.port);
     bindOk := false;
     listenOk := false;
-    @target(linux, macos) {
-        bindOk = extern.bind(fd -> i32, (&sa) -> (*const void), 16) == 0;
-        if (bindOk) listenOk = extern.listen(fd -> i32, 4096) == 0;
-    }
-    @target(windows) {
-        bindOk = ws2.bind(fd -> u64, (&sa) -> (*const void), 16) == 0;
-        if (bindOk) listenOk = ws2.listen(fd -> u64, 128) == 0;
+    if (isV6) {
+        sa6 := makeSockaddrIn6(ip6, hp.port, scope6);
+        @target(linux, macos) {
+            bindOk = extern.bind(fd -> i32, (&sa6) -> (*const void), 28) == 0;
+            if (bindOk) listenOk = extern.listen(fd -> i32, 4096) == 0;
+        }
+        @target(windows) {
+            bindOk = ws2.bind(fd -> u64, (&sa6) -> (*const void), 28) == 0;
+            if (bindOk) listenOk = ws2.listen(fd -> u64, 128) == 0;
+        }
+    } else {
+        sa := makeSockaddrIn(ip4, hp.port);
+        @target(linux, macos) {
+            bindOk = extern.bind(fd -> i32, (&sa) -> (*const void), 16) == 0;
+            if (bindOk) listenOk = extern.listen(fd -> i32, 4096) == 0;
+        }
+        @target(windows) {
+            bindOk = ws2.bind(fd -> u64, (&sa) -> (*const void), 16) == 0;
+            if (bindOk) listenOk = ws2.listen(fd -> u64, 128) == 0;
+        }
     }
     if (!bindOk) {
         closeRawSock(fd);
@@ -457,16 +812,32 @@ func Listen(addr string) Result<TcpListener> {
         closeRawSock(fd);
         return Result<TcpListener>.error("net: listen failed");
     }
-    boundSa: sockaddrIn;
-    @target(linux, macos) {
-        slen: u32 = 16;
-        _ = extern.getsockname(fd -> i32, (&boundSa) -> (*void), &slen);
+    boundAddr := "";
+    if (isV6) {
+        boundSa6: sockaddrIn6;
+        @target(linux, macos) {
+            slen: u32 = 28;
+            _ = extern.getsockname(fd -> i32, (&boundSa6) -> (*void), &slen);
+        }
+        @target(windows) {
+            slen: i32 = 28;
+            _ = ws2.getSockName(fd -> u64, (&boundSa6) -> (*void), &slen);
+        }
+        bip6: [16]u8;
+        for (i := 0; i < 16; i++) bip6[i] = boundSa6.addr[i];
+        boundAddr = formatIPv6AddrPort(bip6, boundSa6.scopeId, zone6, ntohs(boundSa6.port));
+    } else {
+        boundSa: sockaddrIn;
+        @target(linux, macos) {
+            slen: u32 = 16;
+            _ = extern.getsockname(fd -> i32, (&boundSa) -> (*void), &slen);
+        }
+        @target(windows) {
+            slen: i32 = 16;
+            _ = ws2.getSockName(fd -> u64, (&boundSa) -> (*void), &slen);
+        }
+        boundAddr = formatIPv4(boundSa.addr) + ":" + io.Sprint(ntohs(boundSa.port) -> int);
     }
-    @target(windows) {
-        slen: i32 = 16;
-        _ = ws2.getSockName(fd -> u64, (&boundSa) -> (*void), &slen);
-    }
-    boundAddr := formatIPv4(boundSa.addr) + ":" + io.Sprint(ntohs(boundSa.port) -> int);
     id := allocSockHandle(fd);
     return Result<TcpListener>.value(TcpListener{id, boundAddr});
 }
@@ -495,18 +866,18 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     fd := h.fd;
 
     clientFd := -1;
-    sa: sockaddrIn;
+    saBuf: buffer<u8, 128>;
     @target(linux) {
-        slen: u32 = 16;
-        clientFd = extern.accept4(fd -> i32, (&sa) -> (*void), &slen, sockNonblockCloexec) -> int;
+        slen: u32 = 128;
+        clientFd = extern.accept4(fd -> i32, (&saBuf[0]) -> (*void), &slen, sockNonblockCloexec) -> int;
     }
     @target(macos) {
-        slen: u32 = 16;
-        clientFd = extern.accept(fd -> i32, (&sa) -> (*void), &slen) -> int;
+        slen: u32 = 128;
+        clientFd = extern.accept(fd -> i32, (&saBuf[0]) -> (*void), &slen) -> int;
     }
     @target(windows) {
-        slen: i32 = 16;
-        raw := ws2.accept(fd -> u64, (&sa) -> (*void), &slen);
+        slen: i32 = 128;
+        raw := ws2.accept(fd -> u64, (&saBuf[0]) -> (*void), &slen);
         if (raw != (~(0 -> u64))) clientFd = raw -> int;
     }
     if (clientFd >= 0) {
@@ -526,7 +897,19 @@ func (f *acceptFuture) poll(cx *Context) Poll<Result<TcpStream>> {
                 _ = ws2.setSockOpt(clientFd -> u64, 6, 1, (&one) -> (*const void), 4); // IPPROTO_TCP, TCP_NODELAY
             }
         }
-        peer := (sa.addr == 0x0100007f ? "127.0.0.1:" : formatIPv4(sa.addr) + ":") + io.Sprint(ntohs(sa.port) -> int);
+        fam: i32 = 0;
+        @target(macos) { fam = saBuf[1] -> i32; }
+        @target(linux, windows) { fam = ((saBuf[0] -> u16) | ((saBuf[1] -> u16) << 8)) -> i32; }
+        peer := "";
+        if (fam == afInet6) {
+            sa6 := *((&saBuf[0]) -> (*sockaddrIn6));
+            pip6: [16]u8;
+            for (i := 0; i < 16; i++) pip6[i] = sa6.addr[i];
+            peer = formatIPv6AddrPort(pip6, sa6.scopeId, "", ntohs(sa6.port));
+        } else {
+            sa := *((&saBuf[0]) -> (*sockaddrIn));
+            peer = (sa.addr == 0x0100007f ? "127.0.0.1:" : formatIPv4(sa.addr) + ":") + io.Sprint(ntohs(sa.port) -> int);
+        }
         cid := allocSockHandle(clientFd);
         cx.ioCalls++;
         return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, peer}));
@@ -585,8 +968,7 @@ func cancelPendingDial(id int, expectedWkKey int) {
 }
 
 struct dialFuture {
-    addr string;
-    resolvedAddr string;
+    ep resolvedEndpoint;
     started bool;
     dialId int;
     registeredWaker Waker;
@@ -624,20 +1006,14 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
                 return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to initialize Winsock"));
             }
         }
-        parsed := parseHostPort(f.addr);
-        if (parsed.hasError()) {
-            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error(parsed.error()));
-        }
-        p := parsed.unwrap();
-        resolved := formatIPv4(p.ip) + ":" + io.Sprint(p.port -> int);
-        f.resolvedAddr = resolved;
+        family := f.ep.isV6 ? afInet6 : 2;
         fd := -1;
         @target(linux, macos) {
-            fd = extern.socket(2, 1, 0) -> int;
+            fd = extern.socket(family, 1, 0) -> int;
             if (fd < 0) return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: socket failed"));
         }
         @target(windows) {
-            raw := ws2.sock(2, 1, 0);
+            raw := ws2.sock(family, 1, 0);
             if (raw == (~(0 -> u64))) return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: socket failed"));
             fd = raw -> int;
         }
@@ -645,22 +1021,38 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
             closeRawSock(fd);
             return Poll<Result<TcpStream>>.ready(Result<TcpStream>.error("net: failed to set non-blocking mode"));
         }
+        one: i32 = 1;
+        @target(linux, macos) {
+            _ = extern.setsockopt(fd -> i32, 6, 1, (&one) -> (*const void), 4); // TCP_NODELAY
+        }
         @target(macos) {
-            one: i32 = 1;
             _ = extern.setsockopt(fd -> i32, solSocket, soNoSigPipe, (&one) -> (*const void), 4);
         }
-        sa := makeSockaddrIn(p.ip, p.port);
-        rc: i32 = -1;
-        @target(linux, macos) {
-            rc = extern.connect(fd -> i32, (&sa) -> (*const void), 16);
-        }
         @target(windows) {
-            rc = ws2.connect(fd -> u64, (&sa) -> (*const void), 16);
+            _ = ws2.setSockOpt(fd -> u64, 6, 1, (&one) -> (*const void), 4); // TCP_NODELAY
+        }
+        rc: i32 = -1;
+        if (f.ep.isV6) {
+            sa6 := makeSockaddrIn6(f.ep.ip6, f.ep.port, f.ep.scopeId);
+            @target(linux, macos) {
+                rc = extern.connect(fd -> i32, (&sa6) -> (*const void), 28);
+            }
+            @target(windows) {
+                rc = ws2.connect(fd -> u64, (&sa6) -> (*const void), 28);
+            }
+        } else {
+            sa := makeSockaddrIn(f.ep.ip4, f.ep.port);
+            @target(linux, macos) {
+                rc = extern.connect(fd -> i32, (&sa) -> (*const void), 16);
+            }
+            @target(windows) {
+                rc = ws2.connect(fd -> u64, (&sa) -> (*const void), 16);
+            }
         }
         if (rc == 0) {
             cid := allocSockHandle(fd);
             cx.ioCalls++;
-            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, resolved}));
+            return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.ep.addrStr}));
         }
         err := lastSockErr();
         if (isInProgress(err)) {
@@ -738,12 +1130,50 @@ func (f *dialFuture) poll(cx *Context) Poll<Result<TcpStream>> {
     reactorDeregister(fd);
     cid := allocSockHandle(fd);
     cx.ioCalls++;
-    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.resolvedAddr}));
+    return Poll<Result<TcpStream>>.ready(Result<TcpStream>.value(TcpStream{cid, f.ep.addrStr}));
 }
 
-// Dial connects asynchronously to a TCP address (e.g. "127.0.0.1:8080").
+async func dialErrAsync(msg string) Result<TcpStream> {
+    return Result<TcpStream>.error(msg);
+}
+
+async func dialResolveAsync(host string, port u16) Result<TcpStream> {
+    h := host;
+    p := port;
+    res := asyncio.SpawnBlocking<Result<[]resolvedEndpoint>>(func() Result<[]resolvedEndpoint> {
+        return resolveEndpointsSync(h, p);
+    }).await();
+    if (res.hasError()) return Result<TcpStream>.error(res.error());
+    eps := res.unwrap();
+    lastErr := "net: connect failed";
+    for (i := 0; i < len(eps); i++) {
+        df := dialFuture{eps[i], false, 0, Waker{}};
+        connRes := df.await();
+        if (!connRes.hasError()) return connRes;
+        lastErr = connRes.error();
+    }
+    return Result<TcpStream>.error(lastErr);
+}
+
+// Dial connects asynchronously to a TCP address (IPv4, bracketed IPv6, or hostname:port).
 func Dial(addr string) Future<Result<TcpStream>> {
-    return dialFuture{addr, "", false, 0, Waker{}};
+    hpRes := splitHostPort(addr);
+    if (hpRes.hasError()) return dialErrAsync(hpRes.error());
+    hp := hpRes.unwrap();
+    if (hp.bracketed) {
+        ip6Res := parseIPv6WithZone(hp.host);
+        if (ip6Res.hasError()) return dialErrAsync(ip6Res.error());
+        p6 := ip6Res.unwrap();
+        ep := resolvedEndpoint{true, 0 -> u32, p6.ip, p6.scopeId, hp.port, formatIPv6AddrPort(p6.ip, p6.scopeId, p6.zone, hp.port)};
+        return dialFuture{ep, false, 0, Waker{}};
+    }
+    ip4Res := parseIPv4(hp.host);
+    if (!ip4Res.hasError()) {
+        ip4 := ip4Res.unwrap();
+        ep := resolvedEndpoint{false, ip4, [16]u8{}, 0 -> u32, hp.port, formatIPv4(ip4) + ":" + io.Sprint(hp.port -> int)};
+        return dialFuture{ep, false, 0, Waker{}};
+    }
+    return dialResolveAsync(hp.host, hp.port);
 }
 
 struct readFuture {
