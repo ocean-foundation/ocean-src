@@ -1046,8 +1046,10 @@ async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2
                 _ = q.push(payload);
             }
             if ((f.flags & h2FlagEndStream) != 0) {
+                // Half-closed (remote): signal EOF to reader while keeping the
+                // HTTP/2 connection open so outbound writes (e.g. Close echo) and
+                // control frames (WINDOW_UPDATE/PING/SETTINGS) continue working.
                 q.closeWithErr("");
-                break;
             }
         } else if (f.kind == h2FrameWindowUpdate) {
             inc, ok := parseWindowUpdateIncrement(f.payload);
@@ -1194,7 +1196,13 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
                     ((f.payload[i + 5] -> u8) -> u32);
                 if (id == h2SettingEnableConnectProtocol && val == 1) {
                     enableConnect = true;
-                } else if (id == h2SettingInitialWindowSize && (val -> int) <= h2MaxWindowSize) {
+                } else if (id == h2SettingInitialWindowSize) {
+                    if ((val -> int) > h2MaxWindowSize) {
+                        free(reader);
+                        tr.closeFn().await();
+                        if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
+                        return Result<DialResult>.error("ws: h2 invalid INITIAL_WINDOW_SIZE");
+                    }
                     peerInitWin = val -> int;
                 }
             }
