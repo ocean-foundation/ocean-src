@@ -159,7 +159,6 @@ struct Conn {
     @private readBuf []i8;
     @private readOff int;
     @private writeBuf []i8;
-    @private writeCleanupKey int;
     @private inFrag bool;
     @private fragOpcode u8;
     @private fragCompressed bool;
@@ -203,7 +202,6 @@ func newConn(
     c.readBuf = initialBytes;
     c.readOff = 0;
     c.writeBuf = []i8{};
-    c.writeCleanupKey = allocWsWriteCleanupKey();
     c.writeLock = newAsyncWriteLock();
     return c;
 }
@@ -345,33 +343,33 @@ wsWriteCleanupTag: const int = (7 << 60) | (2 << 56);
 wsWriteCleanupMask: const int = (1 << 56) - 1;
 wsWriteCleanupMu: runtime.FastMutex;
 nextWsWriteCleanupId: int = 1;
+wsPendingWrites: map[int]*Conn;
+wsPendingWritesInit: bool = false;
 
-func allocWsWriteCleanupKey() int {
+func registerPendingWsWrite(c *Conn) int {
     wsWriteCleanupMu.Lock();
+    if (!wsPendingWritesInit) {
+        wsPendingWrites = map[int]*Conn{};
+        wsPendingWritesInit = true;
+    }
     id := nextWsWriteCleanupId;
     nextWsWriteCleanupId++;
+    key := wsWriteCleanupTag | (id & wsWriteCleanupMask);
+    wsPendingWrites[key] = c;
     wsWriteCleanupMu.Unlock();
-    return wsWriteCleanupTag | (id & wsWriteCleanupMask);
+    return key;
 }
 
-struct wsWriteCancelState {
-    mu runtime.FastMutex;
-    done bool;
-    c *Conn;
-}
-
-func cancelWsWriteOp(st *wsWriteCancelState) {
-    st.mu.Lock();
-    if (st.done) {
-        st.mu.Unlock();
+func cancelWsWriteOp(key int) {
+    wsWriteCleanupMu.Lock();
+    if (!wsPendingWritesInit) {
+        wsWriteCleanupMu.Unlock();
         return;
     }
-    st.done = true;
-    c := st.c;
-    st.mu.Unlock();
-    st.mu.Destroy();
-    free(st);
-    if (c != zero(*Conn)) {
+    c, ok := wsPendingWrites[key];
+    if (ok) delete(wsPendingWrites, key);
+    wsWriteCleanupMu.Unlock();
+    if (ok && c != zero(*Conn)) {
         // Cancellation mid-write may leave a partial frame on the wire; abort
         // the transport before releasing writeLock so no subsequent writer can
         // interleave onto a corrupted stream.
@@ -383,30 +381,37 @@ func cancelWsWriteOp(st *wsWriteCancelState) {
 struct wsGuardedWriteFuture {
     fut Future<Result<int>>;
     c *Conn;
-    st *wsWriteCancelState;
-    cleanupKey int;
+    cancelKey int;
     hasWaker bool;
     wk Waker;
 }
 
 func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
-    match (f.fut.poll(cx)) {
+    polledOk := false;
+    defer func() {
+        if (!polledOk && f.cancelKey == 0) {
+            f.c.CloseNow();
+            f.c.writeLock.release();
+        }
+    }();
+    res := f.fut.poll(cx);
+    polledOk = true;
+    match (res) {
         Poll<Result<int>>.ready(wRes) => {
             if (f.hasWaker) {
-                runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
+                runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
                 f.hasWaker = false;
             }
-            alreadyCanceled := false;
-            if (f.st != zero(*wsWriteCancelState)) {
-                f.st.mu.Lock();
-                alreadyCanceled = f.st.done;
-                f.st.done = true;
-                f.st.mu.Unlock();
-                f.st.mu.Destroy();
-                free(f.st);
-                f.st = zero(*wsWriteCancelState);
+            stillOwned := true;
+            if (f.cancelKey != 0) {
+                wsWriteCleanupMu.Lock();
+                _, ok := wsPendingWrites[f.cancelKey];
+                if (ok) delete(wsPendingWrites, f.cancelKey);
+                wsWriteCleanupMu.Unlock();
+                f.cancelKey = 0;
+                stillOwned = ok;
             }
-            if (alreadyCanceled) {
+            if (!stillOwned) {
                 return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
             }
             if (len(f.c.writeBuf) > 262144) f.c.writeBuf = []i8{};
@@ -416,20 +421,30 @@ func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
         }
         Poll<Result<int>>.pending => {}
     }
-    // Lazily allocate cancel state and register waker cleanup only when the
-    // transport write actually suspends (zero overhead on immediate writes).
-    if (f.st == zero(*wsWriteCancelState)) {
-        f.st = new(wsWriteCancelState);
-        f.st.c = f.c;
-    }
+    // Lazily register waker cleanup only when the transport write actually
+    // suspends (zero global mutex or cleanup overhead on immediate writes).
     wk := cx.Waker();
-    if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
-        if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cleanupKey);
-        f.wk = wk;
-        f.hasWaker = true;
-        stPtr := f.st;
-        if ((wk.data -> int) != 0) {
-            runtime.RegisterWakerCleanup(wk, f.cleanupKey, func() { cancelWsWriteOp(stPtr); });
+    if ((wk.data -> int) != 0) {
+        if (f.cancelKey == 0) {
+            f.cancelKey = registerPendingWsWrite(f.c);
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelWsWriteOp(key); });
+        } else if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+            if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            wsWriteCleanupMu.Lock();
+            _, alive := wsPendingWrites[f.cancelKey];
+            wsWriteCleanupMu.Unlock();
+            if (!alive) {
+                f.hasWaker = false;
+                f.cancelKey = 0;
+                return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
+            }
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelWsWriteOp(key); });
         }
     }
     return Poll<Result<bool>>.pending;
@@ -454,8 +469,7 @@ async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payloa
     gf := wsGuardedWriteFuture{
         fut: c.transport.writeFn(wire),
         c: c,
-        st: zero(*wsWriteCancelState),
-        cleanupKey: c.writeCleanupKey
+        cancelKey: 0
     };
     return gf.await();
 }
