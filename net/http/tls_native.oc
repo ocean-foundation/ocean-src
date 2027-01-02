@@ -1829,7 +1829,8 @@ async func tlsReleaseRef(c *tlsConn) {
     }
 }
 
-tlsCleanupTag: const int = 5 << 60;
+tlsCleanupTag: const int = (7 << 60) | (1 << 56);
+tlsCleanupMask: const int = (1 << 56) - 1;
 tlsCleanupMu: runtime.FastMutex;
 nextTlsCleanupId: int = 1;
 
@@ -1838,7 +1839,7 @@ func allocTlsCleanupKey() int {
     id := nextTlsCleanupId;
     nextTlsCleanupId++;
     tlsCleanupMu.Unlock();
-    return tlsCleanupTag | id;
+    return tlsCleanupTag | (id & tlsCleanupMask);
 }
 
 struct tlsOpCancelState {
@@ -1859,6 +1860,8 @@ func cancelTlsOp(st *tlsOpCancelState) {
     c := st.c;
     isW := st.isWrite;
     st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
     if (c != zero(*tlsConn)) {
         c.sslMu.Lock();
         if (isW) c.writeCorrupt = true;

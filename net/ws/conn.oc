@@ -350,7 +350,8 @@ async func connWriteFrameLocked(c *Conn, fin bool, rsv1 bool, opcode u8, payload
     return Result<bool>.value(true);
 }
 
-wsWriteCleanupTag: const int = 6 << 60;
+wsWriteCleanupTag: const int = (7 << 60) | (2 << 56);
+wsWriteCleanupMask: const int = (1 << 56) - 1;
 wsWriteCleanupMu: runtime.FastMutex;
 nextWsWriteCleanupId: int = 1;
 
@@ -359,7 +360,7 @@ func allocWsWriteCleanupKey() int {
     id := nextWsWriteCleanupId;
     nextWsWriteCleanupId++;
     wsWriteCleanupMu.Unlock();
-    return wsWriteCleanupTag | id;
+    return wsWriteCleanupTag | (id & wsWriteCleanupMask);
 }
 
 struct wsWriteCancelState {
@@ -377,6 +378,8 @@ func cancelWsWriteOp(st *wsWriteCancelState) {
     st.done = true;
     c := st.c;
     st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
     if (c != zero(*Conn)) {
         // Cancellation mid-write may leave a partial frame on the wire; abort
         // the transport before releasing writeLock so no subsequent writer can

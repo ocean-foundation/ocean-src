@@ -691,6 +691,8 @@ func cancelH2QueueReadOp(st *h2QueueReadCancelState) {
     st.done = true;
     q := st.q;
     st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
     if (q != zero(*h2StreamQueue)) {
         q.release();
     }
@@ -1097,7 +1099,8 @@ func (f *h2WindowReserveFuture) poll(cx *Context) Poll<Result<int>> {
     return Poll<Result<int>>.pending;
 }
 
-h2WriteCleanupTag: const int = 7 << 60;
+h2WriteCleanupTag: const int = (7 << 60) | (3 << 56);
+h2WriteCleanupMask: const int = (1 << 56) - 1;
 h2WriteCleanupMu: runtime.FastMutex;
 nextH2WriteCleanupId: int = 1;
 
@@ -1106,12 +1109,14 @@ func allocH2WriteCleanupKey() int {
     id := nextH2WriteCleanupId;
     nextH2WriteCleanupId++;
     h2WriteCleanupMu.Unlock();
-    return h2WriteCleanupTag | id;
+    return h2WriteCleanupTag | (id & h2WriteCleanupMask);
 }
 
 struct h2WriteCancelState {
     mu runtime.FastMutex;
     done bool;
+    canceled bool;
+    hasLock bool;
     ws *h2WriteState;
 }
 
@@ -1123,14 +1128,21 @@ func cancelH2WriteOp(st *h2WriteCancelState) {
     }
     st.done = true;
     ws := st.ws;
+    hadLock := st.hasLock;
+    st.hasLock = false;
     st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
     if (ws != zero(*h2WriteState)) {
-        // Cancellation mid-frame may leave a partial HTTP/2 frame on the wire;
-        // abort the connection before releasing wlock so no subsequent writer
-        // corrupts framing.
-        ws.markClosedAndWake();
-        ws.tr.shutdownFn();
-        ws.wlock.release();
+        if (hadLock) {
+            // Cancellation mid-frame may leave a partial HTTP/2 frame on the wire;
+            // abort the connection before releasing wlock so no subsequent writer
+            // corrupts framing.
+            ws.markClosedAndWake();
+            ws.tr.shutdownFn();
+            ws.wlock.release();
+        }
+        runtime.SpawnDetached<bool>(h2ReleaseWriteStateDetached(ws));
     }
 }
 
@@ -1162,34 +1174,59 @@ func (f *h2GuardedRawWriteFuture) poll(cx *Context) Poll<Result<int>> {
         f.st.mu.Lock();
         alreadyCanceled := f.st.done;
         f.st.done = true;
+        if (alreadyCanceled) f.st.canceled = true;
         f.st.mu.Unlock();
         if (alreadyCanceled) {
             return Poll<Result<int>>.ready(Result<int>.error(ErrClosed));
         }
-        f.st.ws.wlock.release();
     }
     return res;
 }
 
-async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
+async func h2SendRawInner(ws *h2WriteState, raw []i8, st *h2WriteCancelState) Result<int> {
     ws.wlock.acquire().await();
     ws.mu.Lock();
     c := ws.closed;
     ws.mu.Unlock();
     if (c) {
         ws.wlock.release();
-        return Result<bool>.error(ErrClosed);
+        return Result<int>.error(ErrClosed);
     }
+    st.mu.Lock();
+    if (st.done) {
+        st.mu.Unlock();
+        ws.wlock.release();
+        return Result<int>.error(ErrClosed);
+    }
+    st.hasLock = true;
+    st.mu.Unlock();
+    wRes := ws.tr.writeFn(raw).await();
+    st.mu.Lock();
+    shouldUnlock := st.hasLock && !st.done;
+    st.hasLock = false;
+    st.mu.Unlock();
+    if (shouldUnlock) {
+        ws.wlock.release();
+    }
+    return wRes;
+}
+
+async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
+    if (!ws.tryRetain()) return Result<bool>.error(ErrClosed);
     st := new(h2WriteCancelState);
     st.ws = ws;
     gf := h2GuardedRawWriteFuture{
-        fut: ws.tr.writeFn(raw),
+        fut: h2SendRawInner(ws, raw, st),
         st: st,
         cleanupKey: allocH2WriteCleanupKey()
     };
     wRes := gf.await();
+    wasCanceled := st.canceled;
     st.mu.Destroy();
     free(st);
+    if (!wasCanceled) {
+        h2ReleaseWriteState(ws).await();
+    }
     if (wRes.hasError()) return Result<bool>.error(wRes.error());
     return Result<bool>.value(true);
 }
@@ -1216,6 +1253,8 @@ func cancelH2StreamSendOp(st *h2StreamSendCancelState) {
     st.done = true;
     ws := st.ws;
     st.mu.Unlock();
+    st.mu.Destroy();
+    free(st);
     if (ws != zero(*h2WriteState)) {
         runtime.SpawnDetached<bool>(h2ReleaseWriteStateDetached(ws));
     }
