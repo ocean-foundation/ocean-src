@@ -57,3 +57,17 @@ func runHandlerWithTimeout(req *Request, next Next, timeoutNs int) Future<Respon
     _ = timeoutNs;
     return next.Run(req);
 }
+
+async func wasmTLSErr() Result<*UpgradedConn> {
+    return Result<*UpgradedConn>.error("http: TLS handshake is not supported on WebAssembly");
+}
+
+func tlsClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    _ = stream; _ = serverName; _ = cfg; _ = alpn; _ = timeoutNs;
+    return wasmTLSErr();
+}
+
+func tlsServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    _ = stream; _ = cfg; _ = alpn; _ = timeoutNs;
+    return wasmTLSErr();
+}

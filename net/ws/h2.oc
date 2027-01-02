@@ -1,0 +1,1224 @@
+@target(native)
+package ws;
+
+import "io";
+import "net";
+import "net/http";
+import "runtime";
+
+// RFC 8441 (Bootstrapping WebSockets with HTTP/2) & RFC 9113 / RFC 7541 support.
+
+h2Preface: const string = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+h2FrameData: const u8 = 0x0;
+h2FrameHeaders: const u8 = 0x1;
+h2FramePriority: const u8 = 0x2;
+h2FrameRstStream: const u8 = 0x3;
+h2FrameSettings: const u8 = 0x4;
+h2FramePing: const u8 = 0x6;
+h2FrameGoAway: const u8 = 0x7;
+h2FrameWindowUpdate: const u8 = 0x8;
+h2FrameContinuation: const u8 = 0x9;
+
+h2FlagEndStream: const u8 = 0x1;
+h2FlagAck: const u8 = 0x1;
+h2FlagEndHeaders: const u8 = 0x4;
+h2FlagPadded: const u8 = 0x8;
+h2FlagPriority: const u8 = 0x20;
+
+h2SettingHeaderTableSize: const u16 = 0x1;
+h2SettingInitialWindowSize: const u16 = 0x4;
+h2SettingMaxFrameSize: const u16 = 0x5;
+h2SettingEnableConnectProtocol: const u16 = 0x8; // RFC 8441 §3
+
+h2MaxPayloadSize: const int = 16384;
+
+// ---- HPACK Static Table (RFC 7541 Appendix A, 1-indexed) ----
+
+struct hpackPair {
+    name string;
+    value string;
+}
+
+func hpackStaticEntry(idx int) (string, string, bool) {
+    switch (idx) {
+        case 1: return ":authority", "", true;
+        case 2: return ":method", "GET", true;
+        case 3: return ":method", "POST", true;
+        case 4: return ":path", "/", true;
+        case 5: return ":path", "/index.html", true;
+        case 6: return ":scheme", "http", true;
+        case 7: return ":scheme", "https", true;
+        case 8: return ":status", "200", true;
+        case 9: return ":status", "204", true;
+        case 10: return ":status", "206", true;
+        case 11: return ":status", "304", true;
+        case 12: return ":status", "400", true;
+        case 13: return ":status", "404", true;
+        case 14: return ":status", "500", true;
+        case 15: return "accept-charset", "", true;
+        case 16: return "accept-encoding", "gzip, deflate", true;
+        case 17: return "accept-language", "", true;
+        case 18: return "accept-ranges", "", true;
+        case 19: return "accept", "", true;
+        case 20: return "access-control-allow-origin", "", true;
+        case 21: return "age", "", true;
+        case 22: return "allow", "", true;
+        case 23: return "authorization", "", true;
+        case 24: return "cache-control", "", true;
+        case 25: return "content-disposition", "", true;
+        case 26: return "content-encoding", "", true;
+        case 27: return "content-language", "", true;
+        case 28: return "content-length", "", true;
+        case 29: return "content-location", "", true;
+        case 30: return "content-range", "", true;
+        case 31: return "content-type", "", true;
+        case 32: return "cookie", "", true;
+        case 33: return "date", "", true;
+        case 34: return "etag", "", true;
+        case 35: return "expect", "", true;
+        case 36: return "expires", "", true;
+        case 37: return "from", "", true;
+        case 38: return "host", "", true;
+        case 39: return "if-match", "", true;
+        case 40: return "if-modified-since", "", true;
+        case 41: return "if-none-match", "", true;
+        case 42: return "if-range", "", true;
+        case 43: return "if-unmodified-since", "", true;
+        case 44: return "last-modified", "", true;
+        case 45: return "link", "", true;
+        case 46: return "location", "", true;
+        case 47: return "max-forwards", "", true;
+        case 48: return "proxy-authenticate", "", true;
+        case 49: return "proxy-authorization", "", true;
+        case 50: return "range", "", true;
+        case 51: return "referer", "", true;
+        case 52: return "refresh", "", true;
+        case 53: return "retry-after", "", true;
+        case 54: return "server", "", true;
+        case 55: return "set-cookie", "", true;
+        case 56: return "strict-transport-security", "", true;
+        case 57: return "transfer-encoding", "", true;
+        case 58: return "user-agent", "", true;
+        case 59: return "vary", "", true;
+        case 60: return "via", "", true;
+        case 61: return "www-authenticate", "", true;
+        default: return "", "", false;
+    }
+}
+
+// ---- HPACK Huffman Decoder (RFC 7541 Appendix B) ----
+
+// Compact canonical RFC 7541 Appendix B Huffman codes for ASCII/byte symbols.
+// Codes are stored in canonical (length, code) order for table-free decoding.
+hpackHuffCodes: const [256]u32 = {
+    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
+    0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,
+    0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3,
+    0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb,
+    0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa,
+    0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,
+    0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+    0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc,
+    0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+    0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72,
+    0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22,
+    0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26,
+    0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a, 0x7,
+    0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78,
+    0x79, 0x7a, 0x7b, 0x7ffe, 0x7fc, 0x3ffd, 0x1ffd, 0xffffffc,
+    0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4, 0x3fffd5, 0x7fffd9,
+    0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb, 0x7fffdf,
+    0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
+    0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef,
+    0x3fffda, 0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde,
+    0x7fffea, 0x3fffdd, 0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec,
+    0x1fffe0, 0x1fffe1, 0x3fffe0, 0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef,
+    0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4, 0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1,
+    0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7, 0x7ffff2, 0x3fffe8, 0x1ffffec,
+    0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1, 0x1ffffed,
+    0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2,
+    0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4, 0x7ffffe5,
+    0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,
+    0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4,
+    0x3ffffeb, 0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea,
+    0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee
+};
+
+hpackHuffLens: const [256]u8 = {
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26
+};
+
+func hpackHuffmanDecode(data []i8) Result<string> {
+    out := []i8{};
+    cur: u64 = 0;
+    bits := 0;
+    for (i := 0; i < len(data); i++) {
+        b := (data[i] -> u8) -> u64;
+        for (bit := 7; bit >= 0; bit--) {
+            cur = (cur << 1) | ((b >> (bit -> u64)) & 1);
+            bits++;
+            if (bits > 30) return Result<string>.error("ws: h2 invalid HPACK Huffman sequence");
+            if (bits >= 5) {
+                matched := -1;
+                for (sym := 0; sym < 256; sym++) {
+                    if ((hpackHuffLens[sym] -> int) == bits && (hpackHuffCodes[sym] -> u64) == cur) {
+                        matched = sym;
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    out.append(matched -> i8);
+                    cur = 0;
+                    bits = 0;
+                }
+            }
+        }
+    }
+    if (bits > 7) return Result<string>.error("ws: h2 invalid HPACK Huffman padding");
+    if (bits > 0) {
+        padMask := ((1 -> u64) << (bits -> u64)) - 1;
+        if ((cur & padMask) != padMask) return Result<string>.error("ws: h2 non-EOS HPACK Huffman padding");
+    }
+    return Result<string>.value(out -> string);
+}
+
+// ---- HPACK Encoder & Decoder ----
+
+struct hpackDecoder {
+    dyn []hpackPair;
+    dynSize int;
+    maxDynSize int;
+}
+
+func newHpackDecoder() hpackDecoder {
+    return hpackDecoder{dyn: []hpackPair{}, dynSize: 0, maxDynSize: 4096};
+}
+
+func (d *hpackDecoder) evict() {
+    for (d.dynSize > d.maxDynSize && len(d.dyn) > 0) {
+        last := d.dyn[len(d.dyn) - 1];
+        d.dynSize -= len(last.name) + len(last.value) + 32;
+        d.dyn = d.dyn[:len(d.dyn) - 1];
+    }
+}
+
+func (d *hpackDecoder) addDyn(name string, value string) {
+    entrySize := len(name) + len(value) + 32;
+    if (entrySize > d.maxDynSize) {
+        d.dyn = []hpackPair{};
+        d.dynSize = 0;
+        return;
+    }
+    next := []hpackPair{hpackPair{name, value}};
+    for (i := 0; i < len(d.dyn); i++) next.append(d.dyn[i]);
+    d.dyn = next;
+    d.dynSize += entrySize;
+    d.evict();
+}
+
+func (d *hpackDecoder) lookup(idx int) (string, string, bool) {
+    if (idx <= 0) return "", "", false;
+    if (idx <= 61) return hpackStaticEntry(idx);
+    di := idx - 62;
+    if (di < len(d.dyn)) return d.dyn[di].name, d.dyn[di].value, true;
+    return "", "", false;
+}
+
+func hpackDecodeInt(buf []i8, pos *int, prefixBits int) Result<int> {
+    if (*pos >= len(buf)) return Result<int>.error("ws: h2 truncated HPACK int");
+    mask := (1 << prefixBits) - 1;
+    val := ((buf[*pos] -> u8) -> int) & mask;
+    *pos = *pos + 1;
+    if (val < mask) return Result<int>.value(val);
+    shift := 0;
+    for (;;) {
+        if (*pos >= len(buf)) return Result<int>.error("ws: h2 truncated HPACK int");
+        b := (buf[*pos] -> u8) -> int;
+        *pos = *pos + 1;
+        if (shift > 28) return Result<int>.error("ws: h2 HPACK int overflow");
+        val += (b & 127) << shift;
+        if ((b & 128) == 0) break;
+        shift += 7;
+    }
+    return Result<int>.value(val);
+}
+
+func hpackDecodeString(buf []i8, pos *int) Result<string> {
+    if (*pos >= len(buf)) return Result<string>.error("ws: h2 truncated HPACK string");
+    huff := ((buf[*pos] -> u8) & 0x80) != 0;
+    slen := try hpackDecodeInt(buf, pos, 7);
+    if (slen < 0 || *pos + slen > len(buf)) return Result<string>.error("ws: h2 truncated HPACK string data");
+    raw := buf[*pos:*pos + slen];
+    *pos = *pos + slen;
+    if (huff) return hpackHuffmanDecode(raw);
+    return Result<string>.value(raw -> string);
+}
+
+func (d *hpackDecoder) decodeBlock(buf []i8) Result<[]hpackPair> {
+    out := []hpackPair{};
+    pos := 0;
+    for (pos < len(buf)) {
+        b := buf[pos] -> u8;
+        if ((b & 0x80) != 0) {
+            // Indexed Header Field
+            idx := try hpackDecodeInt(buf, &pos, 7);
+            name, val, ok := d.lookup(idx);
+            if (!ok) return Result<[]hpackPair>.error("ws: h2 invalid HPACK index");
+            out.append(hpackPair{name, val});
+        } else if ((b & 0x40) != 0) {
+            // Literal Header Field with Incremental Indexing
+            idx := try hpackDecodeInt(buf, &pos, 6);
+            name := "";
+            if (idx == 0) {
+                name = try hpackDecodeString(buf, &pos);
+            } else {
+                n, _, ok := d.lookup(idx);
+                if (!ok) return Result<[]hpackPair>.error("ws: h2 invalid HPACK name index");
+                name = n;
+            }
+            val := try hpackDecodeString(buf, &pos);
+            d.addDyn(name, val);
+            out.append(hpackPair{name, val});
+        } else if ((b & 0x20) != 0) {
+            // Dynamic Table Size Update
+            newSize := try hpackDecodeInt(buf, &pos, 5);
+            d.maxDynSize = newSize;
+            d.evict();
+        } else {
+            // Literal without indexing (0000xxxx) or never indexed (0001xxxx)
+            idx := try hpackDecodeInt(buf, &pos, 4);
+            name := "";
+            if (idx == 0) {
+                name = try hpackDecodeString(buf, &pos);
+            } else {
+                n, _, ok := d.lookup(idx);
+                if (!ok) return Result<[]hpackPair>.error("ws: h2 invalid HPACK name index");
+                name = n;
+            }
+            val := try hpackDecodeString(buf, &pos);
+            out.append(hpackPair{name, val});
+        }
+    }
+    return Result<[]hpackPair>.value(out);
+}
+
+func hpackAppendInt(out *[]i8, firstPrefix u8, prefixBits int, val int) {
+    mask := (1 << prefixBits) - 1;
+    if (val < mask) {
+        out.append((firstPrefix | (val -> u8)) -> i8);
+        return;
+    }
+    out.append((firstPrefix | (mask -> u8)) -> i8);
+    rem := val - mask;
+    for (rem >= 128) {
+        out.append(((rem & 127) | 128) -> i8);
+        rem = rem >> 7;
+    }
+    out.append(rem -> i8);
+}
+
+func hpackAppendString(out *[]i8, s string) {
+    hpackAppendInt(out, 0x00, 7, len(s));
+    for (i := 0; i < len(s); i++) out.append(s[i]);
+}
+
+func hpackEncodeLiteral(out *[]i8, name string, value string) {
+    // Literal Header Field without Indexing (0000 0000), new name.
+    out.append(0x00);
+    hpackAppendString(out, asciiLower(name));
+    hpackAppendString(out, value);
+}
+
+func hpackEncodePairs(pairs []hpackPair) []i8 {
+    out := []i8{};
+    for (i := 0; i < len(pairs); i++) {
+        hpackEncodeLiteral(&out, pairs[i].name, pairs[i].value);
+    }
+    return out;
+}
+
+// ---- HTTP/2 Frame Encoding & Decoding ----
+
+struct h2Frame {
+    kind u8;
+    flags u8;
+    streamId int;
+    payload []i8;
+}
+
+func encodeH2Frame(kind u8, flags u8, streamId int, payload []i8) []i8 {
+    n := len(payload);
+    out := allocI8(9 + n);
+    out[0] = ((n >> 16) & 0xFF) -> i8;
+    out[1] = ((n >> 8) & 0xFF) -> i8;
+    out[2] = (n & 0xFF) -> i8;
+    out[3] = kind -> i8;
+    out[4] = flags -> i8;
+    sid := streamId & 0x7FFFFFFF;
+    out[5] = ((sid >> 24) & 0x7F) -> i8;
+    out[6] = ((sid >> 16) & 0xFF) -> i8;
+    out[7] = ((sid >> 8) & 0xFF) -> i8;
+    out[8] = (sid & 0xFF) -> i8;
+    for (i := 0; i < n; i++) out[9 + i] = payload[i];
+    return out;
+}
+
+func encodeH2Settings(enableConnectProtocol bool) []i8 {
+    if (!enableConnectProtocol) {
+        return encodeH2Frame(h2FrameSettings, 0, 0, []i8{});
+    }
+    p := allocI8(6);
+    p[0] = 0x00;
+    p[1] = 0x08; // SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441)
+    p[2] = 0x00;
+    p[3] = 0x00;
+    p[4] = 0x00;
+    p[5] = 0x01;
+    return encodeH2Frame(h2FrameSettings, 0, 0, p);
+}
+
+func encodeH2WindowUpdate(streamId int, inc int) []i8 {
+    p := allocI8(4);
+    v := inc & 0x7FFFFFFF;
+    p[0] = ((v >> 24) & 0x7F) -> i8;
+    p[1] = ((v >> 16) & 0xFF) -> i8;
+    p[2] = ((v >> 8) & 0xFF) -> i8;
+    p[3] = (v & 0xFF) -> i8;
+    return encodeH2Frame(h2FrameWindowUpdate, 0, streamId, p);
+}
+
+func encodeH2RstStream(streamId int, errCode u32) []i8 {
+    p := allocI8(4);
+    p[0] = ((errCode >> 24) & 0xFF) -> i8;
+    p[1] = ((errCode >> 16) & 0xFF) -> i8;
+    p[2] = ((errCode >> 8) & 0xFF) -> i8;
+    p[3] = (errCode & 0xFF) -> i8;
+    return encodeH2Frame(h2FrameRstStream, 0, streamId, p);
+}
+
+// ---- Async Stream Byte Queue (bridges H2 DATA frames to wsTransport) ----
+
+struct h2StreamQueue {
+    mu runtime.FastMutex;
+    buf []i8;
+    off int;
+    eof bool;
+    errMsg string;
+    hasWaiter bool;
+    waiter Waker;
+}
+
+func newH2StreamQueue() *h2StreamQueue {
+    q := new(h2StreamQueue);
+    q.buf = []i8{};
+    return q;
+}
+
+func (q *h2StreamQueue) push(data []i8) {
+    q.mu.Lock();
+    if (!q.eof && len(data) > 0) {
+        if (q.off >= len(q.buf)) {
+            q.buf = data;
+            q.off = 0;
+        } else {
+            q.buf += data;
+        }
+    }
+    hasW := q.hasWaiter;
+    wk := q.waiter;
+    q.hasWaiter = false;
+    q.mu.Unlock();
+    if (hasW) wk.wake();
+}
+
+func (q *h2StreamQueue) closeWithErr(errMsg string) {
+    q.mu.Lock();
+    q.eof = true;
+    if (q.errMsg == "" && errMsg != "") q.errMsg = errMsg;
+    hasW := q.hasWaiter;
+    wk := q.waiter;
+    q.hasWaiter = false;
+    q.mu.Unlock();
+    if (hasW) wk.wake();
+}
+
+struct h2QueueReadFuture {
+    q *h2StreamQueue;
+    maxBytes int;
+}
+
+func (f *h2QueueReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    q := f.q;
+    q.mu.Lock();
+    avail := len(q.buf) - q.off;
+    if (avail > 0) {
+        take := avail;
+        if (f.maxBytes > 0 && f.maxBytes < take) take = f.maxBytes;
+        out := q.buf[q.off:q.off + take];
+        q.off += take;
+        if (q.off >= len(q.buf)) {
+            q.buf = []i8{};
+            q.off = 0;
+        }
+        q.mu.Unlock();
+        return Poll<Result<[]i8>>.ready(Result<[]i8>.value(out));
+    }
+    if (q.eof) {
+        err := q.errMsg;
+        q.mu.Unlock();
+        if (err != "") return Poll<Result<[]i8>>.ready(Result<[]i8>.error(err));
+        return Poll<Result<[]i8>>.ready(Result<[]i8>.value([]i8{}));
+    }
+    q.waiter = cx.Waker();
+    q.hasWaiter = true;
+    q.mu.Unlock();
+    return Poll<Result<[]i8>>.pending;
+}
+
+// ---- Buffered HTTP/2 Frame Reader ----
+
+struct h2Reader {
+    tr wsTransport;
+    buf []i8;
+    off int;
+}
+
+async func h2ReadExact(r *h2Reader, n int) Result<[]i8> {
+    for (len(r.buf) - r.off < n) {
+        want := n - (len(r.buf) - r.off);
+        if (want < 16384) want = 16384;
+        res := r.tr.readFn(want).await();
+        if (res.hasError()) return Result<[]i8>.error(res.error());
+        chunk := res.unwrap();
+        if (len(chunk) == 0) return Result<[]i8>.error("ws: h2 unexpected EOF");
+        if (r.off >= len(r.buf)) {
+            r.buf = chunk;
+            r.off = 0;
+        } else {
+            if (r.off >= 4096 && r.off * 2 >= len(r.buf)) {
+                r.buf = r.buf[r.off:];
+                r.off = 0;
+            }
+            r.buf += chunk;
+        }
+    }
+    out := r.buf[r.off:r.off + n];
+    r.off += n;
+    if (r.off >= len(r.buf)) {
+        r.buf = []i8{};
+        r.off = 0;
+    }
+    return Result<[]i8>.value(out);
+}
+
+async func h2ReadFrame(r *h2Reader) Result<h2Frame> {
+    hdrRes := h2ReadExact(r, 9).await();
+    if (hdrRes.hasError()) return Result<h2Frame>.error(hdrRes.error());
+    h := hdrRes.unwrap();
+    plen := (((h[0] -> u8) -> int) << 16) | (((h[1] -> u8) -> int) << 8) | ((h[2] -> u8) -> int);
+    if (plen > 1048576) return Result<h2Frame>.error("ws: h2 frame exceeds max size");
+    kind := h[3] -> u8;
+    flags := h[4] -> u8;
+    sid := ((((h[5] -> u8) & 0x7F) -> int) << 24) |
+        (((h[6] -> u8) -> int) << 16) |
+        (((h[7] -> u8) -> int) << 8) |
+        ((h[8] -> u8) -> int);
+    payload := []i8{};
+    if (plen > 0) {
+        pRes := h2ReadExact(r, plen).await();
+        if (pRes.hasError()) return Result<h2Frame>.error(pRes.error());
+        payload = pRes.unwrap();
+    }
+    return Result<h2Frame>.value(h2Frame{kind, flags, sid, payload});
+}
+
+func extractHeaderBlockPayload(f h2Frame) Result<[]i8> {
+    off := 0;
+    end := len(f.payload);
+    if ((f.flags & h2FlagPadded) != 0) {
+        if (end < 1) return Result<[]i8>.error("ws: h2 padded HEADERS too short");
+        padLen := (f.payload[0] -> u8) -> int;
+        off = 1;
+        end -= padLen;
+    }
+    if ((f.flags & h2FlagPriority) != 0) {
+        off += 5;
+    }
+    if (off > end || end < 0) return Result<[]i8>.error("ws: h2 invalid HEADERS padding/priority");
+    return Result<[]i8>.value(f.payload[off:end]);
+}
+
+func extractDataPayload(f h2Frame) Result<[]i8> {
+    off := 0;
+    end := len(f.payload);
+    if ((f.flags & h2FlagPadded) != 0) {
+        if (end < 1) return Result<[]i8>.error("ws: h2 padded DATA too short");
+        padLen := (f.payload[0] -> u8) -> int;
+        off = 1;
+        end -= padLen;
+    }
+    if (off > end || end < 0) return Result<[]i8>.error("ws: h2 invalid DATA padding");
+    return Result<[]i8>.value(f.payload[off:end]);
+}
+
+async func h2ReadFullHeaderBlock(r *h2Reader, first h2Frame) Result<[]i8> {
+    blkRes := extractHeaderBlockPayload(first);
+    if (blkRes.hasError()) return Result<[]i8>.error(blkRes.error());
+    blk := blkRes.unwrap();
+    flags := first.flags;
+    sid := first.streamId;
+    for ((flags & h2FlagEndHeaders) == 0) {
+        nextRes := h2ReadFrame(r).await();
+        if (nextRes.hasError()) return Result<[]i8>.error(nextRes.error());
+        nf := nextRes.unwrap();
+        if (nf.kind != h2FrameContinuation || nf.streamId != sid) {
+            return Result<[]i8>.error("ws: h2 expected CONTINUATION frame");
+        }
+        blk += nf.payload;
+        flags = nf.flags;
+    }
+    return Result<[]i8>.value(blk);
+}
+
+// ---- Shared H2 Connection Write Helper ----
+
+struct h2WriteState {
+    tr wsTransport;
+    wlock *asyncWriteLock;
+    mu runtime.FastMutex;
+    closed bool;
+}
+
+func newH2WriteState(tr wsTransport) *h2WriteState {
+    ws := new(h2WriteState);
+    ws.tr = tr;
+    ws.wlock = newAsyncWriteLock();
+    return ws;
+}
+
+async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
+    ws.wlock.acquire().await();
+    ws.mu.Lock();
+    c := ws.closed;
+    ws.mu.Unlock();
+    if (c) {
+        ws.wlock.release();
+        return Result<bool>.error(ErrClosed);
+    }
+    wRes := ws.tr.writeFn(raw).await();
+    ws.wlock.release();
+    if (wRes.hasError()) return Result<bool>.error(wRes.error());
+    return Result<bool>.value(true);
+}
+
+async func h2SendStreamData(ws *h2WriteState, streamId int, data []i8) Result<int> {
+    off := 0;
+    total := len(data);
+    for (off < total) {
+        chunk := total - off;
+        if (chunk > h2MaxPayloadSize) chunk = h2MaxPayloadSize;
+        frame := encodeH2Frame(h2FrameData, 0, streamId, data[off:off + chunk]);
+        sRes := h2SendRaw(ws, frame).await();
+        if (sRes.hasError()) return Result<int>.error(sRes.error());
+        off += chunk;
+    }
+    return Result<int>.value(total);
+}
+
+// ---- RFC 8441 Client: Dial over HTTP/2 Extended CONNECT ----
+
+async func h2ClientReaderLoop(r *h2Reader, ws *h2WriteState, streamId int, q *h2StreamQueue) bool {
+    for (;;) {
+        fRes := h2ReadFrame(r).await();
+        if (fRes.hasError()) {
+            q.closeWithErr("");
+            return false;
+        }
+        f := fRes.unwrap();
+        if (f.kind == h2FrameData && f.streamId == streamId) {
+            dRes := extractDataPayload(f);
+            if (dRes.hasError()) {
+                q.closeWithErr(dRes.error());
+                return false;
+            }
+            payload := dRes.unwrap();
+            if (len(payload) > 0) {
+                q.push(payload);
+                // Replenish connection and stream flow-control windows.
+                _ = h2SendRaw(ws, encodeH2WindowUpdate(0, len(payload))).await();
+                _ = h2SendRaw(ws, encodeH2WindowUpdate(streamId, len(payload))).await();
+            }
+            if ((f.flags & h2FlagEndStream) != 0) {
+                q.closeWithErr("");
+                return true;
+            }
+        } else if (f.kind == h2FrameSettings) {
+            if ((f.flags & h2FlagAck) == 0) {
+                _ = h2SendRaw(ws, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+            }
+        } else if (f.kind == h2FramePing) {
+            if ((f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
+                _ = h2SendRaw(ws, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload)).await();
+            }
+        } else if (f.kind == h2FrameRstStream && f.streamId == streamId) {
+            q.closeWithErr("ws: h2 stream reset by peer");
+            return false;
+        } else if (f.kind == h2FrameGoAway) {
+            q.closeWithErr("");
+            return false;
+        }
+    }
+}
+
+async func h2ClientCloseStreamAsync(wsPtr *h2WriteState, sid int, qPtr *h2StreamQueue) {
+    _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, sid, []i8{})).await();
+    wsPtr.mu.Lock();
+    wsPtr.closed = true;
+    wsPtr.mu.Unlock();
+    qPtr.closeWithErr("");
+    wsPtr.tr.closeFn().await();
+}
+
+async func h2ServerCloseStreamAsync(wsPtr *h2WriteState, streamId int, qPtr *h2StreamQueue) {
+    _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, streamId, []i8{})).await();
+    qPtr.closeWithErr("");
+}
+
+async func dialHTTP2Async(u parsedWSURL, opts DialOptions) Result<DialResult> {
+    tcpRes := net.Dial(u.dialAddr).await();
+    if (tcpRes.hasError()) return Result<DialResult>.error(tcpRes.error());
+    stream := tcpRes.unwrap();
+
+    tr: wsTransport;
+    if (u.isTLS) {
+        alpn := []string{"h2"};
+        tlsRes := http.TLSClientHandshake(stream, u.host, opts.TLSConfig, alpn, opts.HandshakeTimeout).await();
+        if (tlsRes.hasError()) {
+            stream.Close();
+            return Result<DialResult>.error(tlsRes.error());
+        }
+        up := tlsRes.unwrap();
+        if (up.TLS().hasValue() && up.TLS().unwrap().NegotiatedProtocol != "" && up.TLS().unwrap().NegotiatedProtocol != "h2") {
+            up.Close().await();
+            free(up);
+            return Result<DialResult>.error("ws: server did not negotiate ALPN h2");
+        }
+        tr = transportFromUpgradedConn(up, true);
+    } else {
+        tr = transportFromTcpStream(stream);
+    }
+
+    // Send HTTP/2 client connection preface + initial SETTINGS frame.
+    initBytes := (h2Preface -> []i8) + encodeH2Settings(false);
+    wRes := tr.writeFn(initBytes).await();
+    if (wRes.hasError()) {
+        tr.closeFn().await();
+        return Result<DialResult>.error(wRes.error());
+    }
+
+    reader := new(h2Reader);
+    reader.tr = tr;
+    reader.buf = []i8{};
+
+    // Wait for server's initial SETTINGS and verify SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 (RFC 8441 §3).
+    enableConnect := false;
+    gotServerSettings := false;
+    for (!gotServerSettings) {
+        fRes := h2ReadFrame(reader).await();
+        if (fRes.hasError()) {
+            free(reader);
+            tr.closeFn().await();
+            return Result<DialResult>.error(fRes.error());
+        }
+        f := fRes.unwrap();
+        if (f.kind == h2FrameSettings && (f.flags & h2FlagAck) == 0) {
+            if (len(f.payload) % 6 != 0) {
+                free(reader);
+                tr.closeFn().await();
+                return Result<DialResult>.error("ws: h2 invalid SETTINGS frame length");
+            }
+            for (i := 0; i < len(f.payload); i += 6) {
+                id := (((f.payload[i] -> u8) -> u16) << 8) | ((f.payload[i + 1] -> u8) -> u16);
+                val := (((f.payload[i + 2] -> u8) -> u32) << 24) |
+                    (((f.payload[i + 3] -> u8) -> u32) << 16) |
+                    (((f.payload[i + 4] -> u8) -> u32) << 8) |
+                    ((f.payload[i + 5] -> u8) -> u32);
+                if (id == h2SettingEnableConnectProtocol && val == 1) {
+                    enableConnect = true;
+                }
+            }
+            // Send SETTINGS ACK.
+            ackRes := tr.writeFn(encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+            if (ackRes.hasError()) {
+                free(reader);
+                tr.closeFn().await();
+                return Result<DialResult>.error(ackRes.error());
+            }
+            gotServerSettings = true;
+        } else if (f.kind == h2FrameGoAway) {
+            free(reader);
+            tr.closeFn().await();
+            return Result<DialResult>.error("ws: h2 server sent GOAWAY");
+        }
+    }
+
+    if (!enableConnect) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<DialResult>.error("ws: h2 server does not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL");
+    }
+
+    // Build RFC 8441 Extended CONNECT HEADERS on stream 1.
+    streamId := 1;
+    pairs := []hpackPair{
+        hpackPair{":method", "CONNECT"},
+        hpackPair{":protocol", "websocket"},
+        hpackPair{":scheme", u.isTLS ? "https" : "http"},
+        hpackPair{":authority", u.hostHeader},
+        hpackPair{":path", u.requestTarget},
+        hpackPair{"sec-websocket-version", "13"}
+    };
+    if (len(opts.Subprotocols) > 0) {
+        sp := "";
+        for (i := 0; i < len(opts.Subprotocols); i++) {
+            if (i > 0) sp += ", ";
+            sp += opts.Subprotocols[i];
+        }
+        pairs.append(hpackPair{"sec-websocket-protocol", sp});
+    }
+    offerDeflate := buildClientDeflateOffer(opts);
+    if (offerDeflate.Enabled) {
+        pairs.append(hpackPair{"sec-websocket-extensions", formatDeflateHeader(offerDeflate, true)});
+    }
+    hdrKeys := opts.Header.Keys();
+    for (ki := 0; ki < len(hdrKeys); ki++) {
+        k := hdrKeys[ki];
+        if (isReservedClientHeader(k)) continue;
+        vals := opts.Header.Values(k);
+        for (vi := 0; vi < len(vals); vi++) {
+            pairs.append(hpackPair{k, vals[vi]});
+        }
+    }
+
+    hdrBlock := hpackEncodePairs(pairs);
+    hdrFrame := encodeH2Frame(h2FrameHeaders, h2FlagEndHeaders, streamId, hdrBlock);
+    hwRes := tr.writeFn(hdrFrame).await();
+    if (hwRes.hasError()) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<DialResult>.error(hwRes.error());
+    }
+
+    // Wait for response HEADERS on stream 1.
+    dec := new(hpackDecoder);
+    *dec = newHpackDecoder();
+    resp := new(http.Response);
+    resp.TLS = tr.tls;
+    gotHeaders := false;
+    for (!gotHeaders) {
+        fRes := h2ReadFrame(reader).await();
+        if (fRes.hasError()) {
+            free(dec);
+            free(resp);
+            free(reader);
+            tr.closeFn().await();
+            return Result<DialResult>.error(fRes.error());
+        }
+        f := fRes.unwrap();
+        if (f.kind == h2FrameHeaders && f.streamId == streamId) {
+            blkRes := h2ReadFullHeaderBlock(reader, f).await();
+            if (blkRes.hasError()) {
+                free(dec);
+                free(resp);
+                free(reader);
+                tr.closeFn().await();
+                return Result<DialResult>.error(blkRes.error());
+            }
+            pRes := dec.decodeBlock(blkRes.unwrap());
+            if (pRes.hasError()) {
+                free(dec);
+                free(resp);
+                free(reader);
+                tr.closeFn().await();
+                return Result<DialResult>.error(pRes.error());
+            }
+            rPairs := pRes.unwrap();
+            for (i := 0; i < len(rPairs); i++) {
+                if (rPairs[i].name == ":status") {
+                    code, ok := parseIntStrict(rPairs[i].value);
+                    if (ok) {
+                        resp.StatusCode = code;
+                        resp.Status = rPairs[i].value;
+                    }
+                } else if (len(rPairs[i].name) > 0 && rPairs[i].name[0] != ':') {
+                    resp.Header.Add(rPairs[i].name, rPairs[i].value);
+                }
+            }
+            gotHeaders = true;
+        } else if (f.kind == h2FrameSettings && (f.flags & h2FlagAck) == 0) {
+            _ = tr.writeFn(encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+        } else if (f.kind == h2FramePing && (f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
+            _ = tr.writeFn(encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload)).await();
+        } else if (f.kind == h2FrameRstStream && f.streamId == streamId) {
+            free(dec);
+            free(resp);
+            free(reader);
+            tr.closeFn().await();
+            return Result<DialResult>.error("ws: h2 Extended CONNECT stream reset");
+        } else if (f.kind == h2FrameGoAway) {
+            free(dec);
+            free(resp);
+            free(reader);
+            tr.closeFn().await();
+            return Result<DialResult>.error("ws: h2 server sent GOAWAY");
+        }
+    }
+    respVal := *resp;
+    free(dec);
+    free(resp);
+
+    if (respVal.StatusCode != 200) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<DialResult>.error("ws: h2 Extended CONNECT rejected with status " + respVal.Status);
+    }
+
+    subproto := trimWS(respVal.Header.Get("Sec-WebSocket-Protocol"));
+    deflateRes := parseServerDeflateResponse(respVal.Header, offerDeflate.Enabled);
+    if (deflateRes.hasError()) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<DialResult>.error(deflateRes.error());
+    }
+    deflateCfg := deflateRes.unwrap();
+
+    wsState := newH2WriteState(tr);
+    q := newH2StreamQueue();
+    runtime.SpawnDetached<bool>(h2ClientReaderLoop(reader, wsState, streamId, q));
+
+    qPtr := q;
+    wsPtr := wsState;
+    sid := streamId;
+    streamTr := wsTransport{
+        readFn: func(maxBytes int) Future<Result<[]i8>> {
+            return h2QueueReadFuture{q: qPtr, maxBytes: maxBytes};
+        },
+        writeFn: func(data []i8) Future<Result<int>> {
+            return h2SendStreamData(wsPtr, sid, data);
+        },
+        closeFn: func() Future<void> {
+            return h2ClientCloseStreamAsync(wsPtr, sid, qPtr);
+        },
+        remoteAddr: tr.remoteAddr,
+        tls: tr.tls
+    };
+
+    conn := newConn(
+        streamTr, false, subproto, deflateCfg,
+        opts.MaxMessageBytes, opts.MaxFrameBytes,
+        !opts.DisableAutoPong, []i8{}
+    );
+    return Result<DialResult>.value(DialResult{Conn: conn, Response: respVal});
+}
+
+// ---- RFC 8441 Server: Multiplexed HTTP/2 Extended CONNECT ----
+
+async func h2ServerSendError(ws *h2WriteState, streamId int, statusCode int, extraHeaderKey string, extraHeaderVal string) {
+    pairs := []hpackPair{hpackPair{":status", io.Sprint(statusCode)}};
+    if (extraHeaderKey != "") {
+        pairs.append(hpackPair{extraHeaderKey, extraHeaderVal});
+    }
+    blk := hpackEncodePairs(pairs);
+    _ = h2SendRaw(ws, encodeH2Frame(h2FrameHeaders, h2FlagEndHeaders | h2FlagEndStream, streamId, blk)).await();
+}
+
+async func h2ServerRunStream(
+    req *http.Request,
+    conn *Conn,
+    onConn func(*http.Request, *Conn) Future<void>,
+    streamsMu *runtime.FastMutex,
+    streams *map[int]*h2StreamQueue,
+    sid int
+) bool {
+    onConn(req, conn).await();
+    connCloseAsync(conn).await();
+    conn.destroy();
+    streamsMu.Lock();
+    delete(*streams, sid);
+    streamsMu.Unlock();
+    free(req);
+    return true;
+}
+
+async func acceptHTTP2TransportAsync(tr wsTransport, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Result<bool> {
+    reader := new(h2Reader);
+    reader.tr = tr;
+    reader.buf = []i8{};
+
+    // Read and validate HTTP/2 client connection preface.
+    preRes := h2ReadExact(reader, len(h2Preface)).await();
+    if (preRes.hasError()) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<bool>.error(preRes.error());
+    }
+    if ((preRes.unwrap() -> string) != h2Preface) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<bool>.error("ws: invalid HTTP/2 client preface");
+    }
+
+    wsState := newH2WriteState(tr);
+    // Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 (RFC 8441 §3).
+    sRes := h2SendRaw(wsState, encodeH2Settings(true)).await();
+    if (sRes.hasError()) {
+        free(reader);
+        tr.closeFn().await();
+        return Result<bool>.error(sRes.error());
+    }
+
+    dec := new(hpackDecoder);
+    *dec = newHpackDecoder();
+    streamsMu := new(runtime.FastMutex);
+    streams := new(map[int]*h2StreamQueue);
+    *streams = make(map[int]*h2StreamQueue);
+
+    for (;;) {
+        fRes := h2ReadFrame(reader).await();
+        if (fRes.hasError()) break;
+        f := fRes.unwrap();
+
+        if (f.kind == h2FrameSettings) {
+            if ((f.flags & h2FlagAck) == 0) {
+                _ = h2SendRaw(wsState, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{})).await();
+            }
+        } else if (f.kind == h2FramePing) {
+            if ((f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
+                _ = h2SendRaw(wsState, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload)).await();
+            }
+        } else if (f.kind == h2FrameGoAway) {
+            break;
+        } else if (f.kind == h2FrameRstStream) {
+            streamsMu.Lock();
+            q, ok := (*streams)[f.streamId];
+            if (ok) delete(*streams, f.streamId);
+            streamsMu.Unlock();
+            if (ok) q.closeWithErr("ws: h2 stream reset by client");
+        } else if (f.kind == h2FrameData) {
+            dRes := extractDataPayload(f);
+            if (dRes.hasError()) break;
+            payload := dRes.unwrap();
+            streamsMu.Lock();
+            q, ok := (*streams)[f.streamId];
+            streamsMu.Unlock();
+            if (ok) {
+                if (len(payload) > 0) {
+                    q.push(payload);
+                    _ = h2SendRaw(wsState, encodeH2WindowUpdate(0, len(payload))).await();
+                    _ = h2SendRaw(wsState, encodeH2WindowUpdate(f.streamId, len(payload))).await();
+                }
+                if ((f.flags & h2FlagEndStream) != 0) {
+                    q.closeWithErr("");
+                }
+            }
+        } else if (f.kind == h2FrameHeaders) {
+            sid := f.streamId;
+            blkRes := h2ReadFullHeaderBlock(reader, f).await();
+            if (blkRes.hasError()) break;
+            pRes := dec.decodeBlock(blkRes.unwrap());
+            if (pRes.hasError()) break;
+            pairs := pRes.unwrap();
+
+            method := "";
+            protocol := "";
+            authority := "";
+            path := "";
+            req := new(http.Request);
+            req.Proto = "HTTP/2.0";
+            req.RemoteAddr = tr.remoteAddr;
+            req.TLS = tr.tls;
+
+            for (i := 0; i < len(pairs); i++) {
+                n := pairs[i].name;
+                v := pairs[i].value;
+                if (n == ":method") method = v;
+                else if (n == ":protocol") protocol = v;
+                else if (n == ":authority") authority = v;
+                else if (n == ":path") path = v;
+                else if (len(n) > 0 && n[0] != ':') req.Header.Add(n, v);
+            }
+            req.Method = method;
+            req.Host = authority;
+            req.URL = path;
+            req.Path = path;
+
+            if (method != "CONNECT") {
+                h2ServerSendError(wsState, sid, http.StatusMethodNotAllowed, "allow", "CONNECT").await();
+                free(req);
+                continue;
+            }
+            if (asciiLower(protocol) != "websocket") {
+                h2ServerSendError(wsState, sid, http.StatusBadRequest, "", "").await();
+                free(req);
+                continue;
+            }
+            if (trimWS(req.Header.Get("Sec-WebSocket-Version")) != "13") {
+                h2ServerSendError(wsState, sid, http.StatusUpgradeRequired, "sec-websocket-version", "13").await();
+                free(req);
+                continue;
+            }
+            if (!checkOriginCopy(*req, opts)) {
+                h2ServerSendError(wsState, sid, http.StatusForbidden, "", "").await();
+                free(req);
+                continue;
+            }
+
+            clientProtos := splitCommaTokens(req.Header.Values("Sec-WebSocket-Protocol"));
+            subproto := negotiateSubprotocolCopy(clientProtos, opts);
+            deflateCfg, deflateHdr := negotiateServerDeflateCopy(req.Header, opts);
+
+            respPairs := []hpackPair{hpackPair{":status", "200"}};
+            if (subproto != "") respPairs.append(hpackPair{"sec-websocket-protocol", subproto});
+            if (deflateHdr != "") respPairs.append(hpackPair{"sec-websocket-extensions", deflateHdr});
+            hdrKeys := opts.Header.Keys();
+            for (ki := 0; ki < len(hdrKeys); ki++) {
+                k := hdrKeys[ki];
+                if (isReservedUpgradeHeader(k)) continue;
+                vals := opts.Header.Values(k);
+                for (vi := 0; vi < len(vals); vi++) {
+                    respPairs.append(hpackPair{k, vals[vi]});
+                }
+            }
+
+            respBlk := hpackEncodePairs(respPairs);
+            rRes := h2SendRaw(wsState, encodeH2Frame(h2FrameHeaders, h2FlagEndHeaders, sid, respBlk)).await();
+            if (rRes.hasError()) {
+                free(req);
+                break;
+            }
+
+            q := newH2StreamQueue();
+            streamsMu.Lock();
+            (*streams)[sid] = q;
+            streamsMu.Unlock();
+
+            qPtr := q;
+            wsPtr := wsState;
+            streamId := sid;
+            streamTr := wsTransport{
+                readFn: func(maxBytes int) Future<Result<[]i8>> {
+                    return h2QueueReadFuture{q: qPtr, maxBytes: maxBytes};
+                },
+                writeFn: func(data []i8) Future<Result<int>> {
+                    return h2SendStreamData(wsPtr, streamId, data);
+                },
+                closeFn: func() Future<void> {
+                    return h2ServerCloseStreamAsync(wsPtr, streamId, qPtr);
+                },
+                remoteAddr: tr.remoteAddr,
+                tls: tr.tls
+            };
+
+            conn := newConn(
+                streamTr, true, subproto, deflateCfg,
+                opts.MaxMessageBytes, opts.MaxFrameBytes,
+                !opts.DisableAutoPong, []i8{}
+            );
+            runtime.SpawnDetached<bool>(h2ServerRunStream(req, conn, onConn, streamsMu, streams, sid));
+        }
+    }
+
+    // Close all active streams when the HTTP/2 connection terminates.
+    streamsMu.Lock();
+    for (_, q := range *streams) {
+        q.closeWithErr("");
+    }
+    streamsMu.Unlock();
+    wsState.mu.Lock();
+    wsState.closed = true;
+    wsState.mu.Unlock();
+    tr.closeFn().await();
+    free(dec);
+    free(reader);
+    return Result<bool>.value(true);
+}
+
+// AcceptHTTP2 serves RFC 8441 HTTP/2 WebSocket connections (prior-knowledge h2c)
+// over stream, multiplexing any number of concurrent WebSocket streams on it.
+func AcceptHTTP2(stream net.TcpStream, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    return acceptHTTP2TransportAsync(transportFromTcpStream(stream), opts, onConn);
+}
+
+async func acceptHTTP2TLSAsync(stream net.TcpStream, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Result<bool> {
+    alpn := []string{"h2"};
+    tlsRes := http.TLSServerHandshake(stream, tlsCfg, alpn, opts.HandshakeTimeout).await();
+    if (tlsRes.hasError()) {
+        stream.Close();
+        return Result<bool>.error(tlsRes.error());
+    }
+    tr := transportFromUpgradedConn(tlsRes.unwrap(), true);
+    return acceptHTTP2TransportAsync(tr, opts, onConn).await();
+}
+
+// AcceptHTTP2TLS performs a TLS server handshake advertising ALPN "h2" and
+// serves RFC 8441 HTTP/2 WebSocket streams over stream.
+func AcceptHTTP2TLS(stream net.TcpStream, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    return acceptHTTP2TLSAsync(stream, tlsCfg, opts, onConn);
+}
+
+async func listenAndServeHTTP2Async(addr string, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Result<bool> {
+    lRes := net.Listen(addr);
+    if (lRes.hasError()) return Result<bool>.error(lRes.error());
+    listener := lRes.unwrap();
+    for (;;) {
+        acc := listener.Accept().await();
+        if (acc.hasError()) {
+            listener.Close();
+            return Result<bool>.error(acc.error());
+        }
+        runtime.SpawnDetached<Result<bool>>(AcceptHTTP2(acc.unwrap(), opts, onConn));
+    }
+}
+
+// ListenAndServeHTTP2 binds a TCP listener on addr and serves RFC 8441 HTTP/2
+// WebSocket connections (h2c).
+func ListenAndServeHTTP2(addr string, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    return listenAndServeHTTP2Async(addr, opts, onConn);
+}
+
+async func listenAndServeHTTP2TLSAsync(addr string, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Result<bool> {
+    lRes := net.Listen(addr);
+    if (lRes.hasError()) return Result<bool>.error(lRes.error());
+    listener := lRes.unwrap();
+    for (;;) {
+        acc := listener.Accept().await();
+        if (acc.hasError()) {
+            listener.Close();
+            return Result<bool>.error(acc.error());
+        }
+        runtime.SpawnDetached<Result<bool>>(AcceptHTTP2TLS(acc.unwrap(), tlsCfg, opts, onConn));
+    }
+}
+
+// ListenAndServeHTTP2TLS binds a TCP listener on addr and serves RFC 8441
+// HTTP/2 WebSocket connections over TLS with ALPN "h2".
+func ListenAndServeHTTP2TLS(addr string, tlsCfg http.TLSConfig, opts UpgradeOptions, onConn func(*http.Request, *Conn) Future<void>) Future<Result<bool>> {
+    return listenAndServeHTTP2TLSAsync(addr, tlsCfg, opts, onConn);
+}

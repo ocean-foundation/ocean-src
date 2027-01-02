@@ -1,0 +1,87 @@
+@target(native)
+package ws;
+
+import "net/http";
+import "sync";
+
+@target(linux) {
+    extern int getrandom(buffer<u8> buf, uint buflen, u32 flags);
+    extern *i32 __errno_location();
+}
+
+@target(macos) {
+    extern void arc4random_buf(buffer<u8> buf, uint nbytes);
+}
+
+@target(windows) {
+    extern *void LoadLibraryA(buffer<const i8> name);
+    extern *void GetProcAddress(*void module, buffer<const i8> name);
+
+    bcryptUseSystemPreferredRng: const u32 = 2;
+
+    struct bcryptAPI {
+        loaded bool;
+        genRandom extern func(*void, buffer<u8>, u32, u32) i32;
+    }
+
+    bcryptMu: sync.Mutex;
+    bcryptProcs: bcryptAPI;
+
+    func loadBcrypt() bool {
+        bcryptMu.Lock(); defer bcryptMu.Unlock();
+        if (bcryptProcs.loaded) return true;
+        cLib := ("bcrypt.dll\0") -> []i8;
+        lib := extern.LoadLibraryA(cLib.data);
+        if ((lib -> int) == 0) return false;
+        pGen := extern.GetProcAddress(lib, (("BCryptGenRandom\0") -> []i8).data);
+        if ((pGen -> int) == 0) return false;
+        bcryptProcs.genRandom = pGen -> (extern func(*void, buffer<u8>, u32, u32) i32);
+        bcryptProcs.loaded = true;
+        return true;
+    }
+}
+
+func fillRandomBytes(dst []u8) bool {
+    n := len(dst);
+    if (n == 0) return true;
+    @target(linux) {
+        off := 0;
+        for (off < n) {
+            ptr := ((dst.data -> uint) + (off -> uint)) -> (buffer<u8>);
+            rc := extern.getrandom(ptr, (n - off) -> uint, 0);
+            if (rc > 0) {
+                off += rc;
+                continue;
+            }
+            if (rc < 0 && *extern.__errno_location() == 4) continue; // EINTR
+            return false;
+        }
+        return true;
+    }
+    @target(macos) {
+        extern.arc4random_buf(dst.data, n -> uint);
+        return true;
+    }
+    @target(windows) {
+        if (!loadBcrypt()) return false;
+        return bcryptProcs.genRandom(zero(*void), dst.data, n -> u32, bcryptUseSystemPreferredRng) == 0;
+    }
+}
+
+func randomMaskKey() Result<[4]u8> {
+    buf := allocU8(4);
+    if (!fillRandomBytes(buf)) {
+        return Result<[4]u8>.error("ws: CSPRNG failed");
+    }
+    return Result<[4]u8>.value([4]u8{buf[0], buf[1], buf[2], buf[3]});
+}
+
+func generateWebSocketKey() Result<string> {
+    buf := allocU8(16);
+    if (!fillRandomBytes(buf)) {
+        return Result<string>.error("ws: CSPRNG failed");
+    }
+    raw := allocI8(16);
+    for (i := 0; i < 16; i++) raw[i] = buf[i] -> i8;
+    return Result<string>.value(http.Base64Encode(raw -> string));
+}

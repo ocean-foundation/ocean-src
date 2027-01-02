@@ -387,6 +387,43 @@ func pollVoidSafely(f *Future<void>, cx *Context, panickedOut *bool) Poll<void> 
     return res;
 }
 
+func startUpgradeSafely(dst *Future<void>, onUpgrade func(*UpgradedConn) Future<void>, u *UpgradedConn, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = onUpgrade(u);
+    *panickedOut = false;
+}
+
+struct safeUpgradeFuture {
+    onUpgrade func(*UpgradedConn) Future<void>;
+    conn *UpgradedConn;
+    started bool;
+    fut Future<void>;
+    logFn Optional<func(string)>;
+}
+
+func (f *safeUpgradeFuture) poll(cx *Context) Poll<void> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startUpgradeSafely(&f.fut, f.onUpgrade, f.conn, &panicked);
+        if (panicked) {
+            f.conn.closed = true;
+            if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
+            return Poll<void>.ready;
+        }
+    }
+    res := pollVoidSafely(&f.fut, cx, &panicked);
+    if (panicked) {
+        f.conn.closed = true;
+        if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
+        return Poll<void>.ready;
+    }
+    return res;
+}
+
 struct safeStreamFuture {
     producer func(*BodyWriter) Future<void>;
     writer *BodyWriter;
@@ -528,6 +565,20 @@ func (b *connBuf) consume(n int) {
     }
 }
 
+func (b *connBuf) takeBytes(maxBytes int) []i8 {
+    n := b.avail();
+    if (n <= 0) return []i8{};
+    if (maxBytes > 0 && maxBytes < n) n = maxBytes;
+    out := []i8{};
+    if (!b.useDyn) {
+        out = b.raw[b.head:b.head + n];
+    } else {
+        out = b.data[b.head:b.head + n];
+    }
+    b.consume(n);
+    return out;
+}
+
 func (b *connBuf) sliceString(relStart int, relEnd int) string {
     if (relStart >= relEnd) return "";
     if (!b.useDyn) {
@@ -640,6 +691,52 @@ func prepareResponseWirePtr(res *Response, method string, keepAlive bool, stream
     ka := keepAlive && !headerHasTokenPtr(&res.Header, "Connection", "close");
     wire, bodyIncluded := serializeResponseWire(res, method, ka, streamMode, inlineBodyLimit);
     return wire, ka, bodyIncluded;
+}
+
+async func upgradedReadFromConn(c *asyncConn, buf *connBuf, maxBytes int, state *serverState) Result<[]i8> {
+    if (buf.avail() > 0) {
+        return Result<[]i8>.value(buf.takeBytes(maxBytes));
+    }
+    return connRead(c, maxBytes > 0 ? maxBytes : 16384, 0, state, false).await();
+}
+
+async func upgradedWriteToConn(c *asyncConn, data []i8, state *serverState) Result<int> {
+    w := connWriteAll(c, data, 0, state).await();
+    if (w.hasError()) return Result<int>.error(w.error());
+    return Result<int>.value(len(data));
+}
+
+async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, state *serverState, req *Request, resPtr *Response) {
+    if (resPtr.StatusCode == 0) resPtr.StatusCode = StatusSwitchingProtocols;
+    onUpgrade := resPtr.upgrade.unwrap();
+    headBytes, _, _ := prepareResponseWirePtr(resPtr, req.Method, false, 3, -1);
+    wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
+    if (wHead.hasError()) {
+        freeRequestChildren(req);
+        return;
+    }
+
+    connPtr := c;
+    bufPtr := buf;
+    stPtr := state;
+    u := new(UpgradedConn);
+    u.remoteAddr = req.RemoteAddr;
+    u.tls = req.TLS;
+    u.readFn = func(maxBytes int) Future<Result<[]i8>> {
+        return upgradedReadFromConn(connPtr, bufPtr, maxBytes, stPtr);
+    };
+    u.writeFn = func(data []i8) Future<Result<int>> {
+        return upgradedWriteToConn(connPtr, data, stPtr);
+    };
+    u.closeFn = func() Future<void> {
+        return connClose(connPtr);
+    };
+
+    suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: cfg.errorLog};
+    suf.await();
+    u.Close().await();
+    free(u);
+    freeRequestChildren(req);
 }
 
 async func serveStreamingResponse(c *asyncConn, cfg *connConfig, state *serverState, req *Request, resPtr *Response, keepAlive bool) bool {
@@ -1091,6 +1188,11 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
         _ = shf.await();
 
         if (state.isClosedOrShuttingDownById(connId)) keepAlive = false;
+
+        if (resPtr.upgrade.hasValue()) {
+            serveUpgradedResponse(conn, buf, cfg, state, req, resPtr).await();
+            break;
+        }
 
         if (resPtr.stream.hasValue()) {
             keep := serveStreamingResponse(conn, cfg, state, req, resPtr, keepAlive).await();

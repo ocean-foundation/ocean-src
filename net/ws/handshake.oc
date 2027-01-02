@@ -1,0 +1,501 @@
+package ws;
+
+import "io";
+import "net/http";
+
+wsMagicGUID: const string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// ---- Pure-Ocean SHA-1 (RFC 3174) for RFC 6455 Sec-WebSocket-Accept ----
+
+func rotl32(x u32, n u32) u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+func sha1Bytes(input string) [20]u8 {
+    n := len(input);
+    // Pad message: input || 0x80 || 0x00* || 64-bit big-endian bit length
+    rem := (n + 9) % 64;
+    padZeros := rem == 0 ? 0 : (64 - rem);
+    total := n + 1 + padZeros + 8;
+    msg := allocU8(total);
+    for (i := 0; i < n; i++) msg[i] = input[i] -> u8;
+    msg[n] = 0x80;
+    bitLen: u64 = (n -> u64) * 8;
+    msg[total - 8] = ((bitLen >> 56) & 0xFF) -> u8;
+    msg[total - 7] = ((bitLen >> 48) & 0xFF) -> u8;
+    msg[total - 6] = ((bitLen >> 40) & 0xFF) -> u8;
+    msg[total - 5] = ((bitLen >> 32) & 0xFF) -> u8;
+    msg[total - 4] = ((bitLen >> 24) & 0xFF) -> u8;
+    msg[total - 3] = ((bitLen >> 16) & 0xFF) -> u8;
+    msg[total - 2] = ((bitLen >> 8) & 0xFF) -> u8;
+    msg[total - 1] = (bitLen & 0xFF) -> u8;
+
+    h0: u32 = 0x67452301;
+    h1: u32 = 0xEFCDAB89;
+    h2: u32 = 0x98BADCFE;
+    h3: u32 = 0x10325476;
+    h4: u32 = 0xC3D2E1F0;
+
+    w: [80]u32;
+    for (off := 0; off < total; off += 64) {
+        for (i := 0; i < 16; i++) {
+            base := off + i * 4;
+            w[i] = ((msg[base] -> u32) << 24) |
+                   ((msg[base + 1] -> u32) << 16) |
+                   ((msg[base + 2] -> u32) << 8) |
+                   (msg[base + 3] -> u32);
+        }
+        for (i := 16; i < 80; i++) {
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+        a := h0;
+        b := h1;
+        c := h2;
+        d := h3;
+        e := h4;
+        for (i := 0; i < 80; i++) {
+            f: u32 = 0;
+            k: u32 = 0;
+            if (i < 20) {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999;
+            } else if (i < 40) {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1;
+            } else if (i < 60) {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDC;
+            } else {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6;
+            }
+            temp := rotl32(a, 5) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl32(b, 30);
+            b = a;
+            a = temp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    }
+
+    digest: [20]u8;
+    hs := [5]u32{h0, h1, h2, h3, h4};
+    for (i := 0; i < 5; i++) {
+        digest[i * 4] = ((hs[i] >> 24) & 0xFF) -> u8;
+        digest[i * 4 + 1] = ((hs[i] >> 16) & 0xFF) -> u8;
+        digest[i * 4 + 2] = ((hs[i] >> 8) & 0xFF) -> u8;
+        digest[i * 4 + 3] = (hs[i] & 0xFF) -> u8;
+    }
+    return digest;
+}
+
+// computeAcceptKey computes Sec-WebSocket-Accept from Sec-WebSocket-Key per RFC 6455 §4.2.2.
+func computeAcceptKey(clientKey string) string {
+    digest := sha1Bytes(clientKey + wsMagicGUID);
+    raw := allocI8(20);
+    for (i := 0; i < 20; i++) raw[i] = digest[i] -> i8;
+    return http.Base64Encode(raw -> string);
+}
+
+// ---- String & Header Helpers ----
+
+func asciiLower(s string) string {
+    n := len(s);
+    out := allocI8(n);
+    for (i := 0; i < n; i++) {
+        c := s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+    }
+    return out -> string;
+}
+
+func trimWS(s string) string {
+    a := 0;
+    b := len(s);
+    for (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    for (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+    return s[a:b];
+}
+
+func splitCommaTokens(values []string) []string {
+    out := []string{};
+    for (vi := 0; vi < len(values); vi++) {
+        v := values[vi];
+        pos := 0;
+        for (pos <= len(v)) {
+            comma := -1;
+            for (i := pos; i < len(v); i++) {
+                if (v[i] == ',') { comma = i; break; }
+            }
+            seg := comma >= 0 ? v[pos:comma] : v[pos:];
+            tok := trimWS(seg);
+            if (tok != "") out.append(tok);
+            if (comma < 0) break;
+            pos = comma + 1;
+        }
+    }
+    return out;
+}
+
+func headerContainsToken(h http.Header, name string, targetLower string) bool {
+    toks := splitCommaTokens(h.Values(name));
+    for (i := 0; i < len(toks); i++) {
+        if (asciiLower(toks[i]) == targetLower) return true;
+    }
+    return false;
+}
+
+func isValidWebSocketKey(key string) bool {
+    k := trimWS(key);
+    if (len(k) != 24) return false;
+    dec := http.Base64Decode(k);
+    if (dec.hasError()) return false;
+    return len(dec.unwrap()) == 16;
+}
+
+func isTokenChar(c i8) bool {
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+        c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+        c == '`' || c == '|' || c == '~';
+}
+
+func isValidToken(s string) bool {
+    if (len(s) == 0) return false;
+    for (i := 0; i < len(s); i++) {
+        if (!isTokenChar(s[i])) return false;
+    }
+    return true;
+}
+
+// ---- Origin Validation (RFC 6455 §10.2, Same-Origin by Default) ----
+
+func extractOriginHost(origin string) (string, bool) {
+    o := trimWS(origin);
+    if (o == "" || asciiLower(o) == "null") return "", false;
+    schemeEnd := -1;
+    for (i := 0; i + 2 < len(o); i++) {
+        if (o[i] == ':' && o[i + 1] == '/' && o[i + 2] == '/') {
+            schemeEnd = i;
+            break;
+        }
+    }
+    if (schemeEnd <= 0) return "", false;
+    rest := o[schemeEnd + 3:];
+    // Trim any trailing path (Origins normally have no path, but be defensive).
+    slash := -1;
+    for (i := 0; i < len(rest); i++) {
+        if (rest[i] == '/') { slash = i; break; }
+    }
+    if (slash >= 0) rest = rest[:slash];
+    if (rest == "") return "", false;
+    return asciiLower(rest), true;
+}
+
+func checkRequestOrigin(req *http.Request, opts *UpgradeOptions) bool {
+    if (opts.CheckOrigin.hasValue()) {
+        return opts.CheckOrigin.unwrap()(req);
+    }
+    origin := trimWS(req.Header.Get("Origin"));
+    // Non-browser clients (no Origin header) are allowed by default.
+    if (origin == "") return true;
+
+    if (len(opts.AllowedOrigins) > 0) {
+        originLow := asciiLower(origin);
+        for (i := 0; i < len(opts.AllowedOrigins); i++) {
+            allowed := trimWS(opts.AllowedOrigins[i]);
+            if (allowed == "*") return true;
+            if (asciiLower(allowed) == originLow) return true;
+        }
+        return false;
+    }
+
+    // Default: same-origin check comparing Origin host against request Host.
+    originHost, ok := extractOriginHost(origin);
+    if (!ok) return false;
+    reqHost := asciiLower(trimWS(req.Host != "" ? req.Host : req.Header.Get("Host")));
+    if (reqHost == "") return false;
+    return originHost == reqHost;
+}
+
+// ---- Subprotocol Negotiation ----
+
+func negotiateSubprotocol(clientProtos []string, opts *UpgradeOptions) string {
+    if (len(clientProtos) == 0) return "";
+    if (opts.SelectSubprotocol.hasValue()) {
+        chosen := opts.SelectSubprotocol.unwrap()(clientProtos);
+        if (chosen == "") return "";
+        for (i := 0; i < len(clientProtos); i++) {
+            if (clientProtos[i] == chosen) return chosen;
+        }
+        return "";
+    }
+    for (i := 0; i < len(opts.Subprotocols); i++) {
+        want := opts.Subprotocols[i];
+        for (j := 0; j < len(clientProtos); j++) {
+            if (clientProtos[j] == want) return want;
+        }
+    }
+    return "";
+}
+
+// ---- RFC 7692 permessage-deflate Extension Negotiation ----
+
+func parseIntStrict(s string) (int, bool) {
+    if (len(s) == 0) return 0, false;
+    v := 0;
+    for (i := 0; i < len(s); i++) {
+        c := s[i];
+        if (c < '0' || c > '9') return 0, false;
+        v = v * 10 + ((c - '0') -> int);
+        if (v > 1000) return 0, false;
+    }
+    return v, true;
+}
+
+func unquoteParam(s string) string {
+    if (len(s) >= 2 && s[0] == '"' && s[len(s) - 1] == '"') {
+        return s[1:len(s) - 1];
+    }
+    return s;
+}
+
+// formatDeflateHeader builds a Sec-WebSocket-Extensions header value for
+// permessage-deflate.
+func formatDeflateHeader(cfg DeflateConfig, isClientOffer bool) string {
+    if (!cfg.Enabled) return "";
+    s := "permessage-deflate";
+    if (cfg.ServerNoContextTakeover) s += "; server_no_context_takeover";
+    if (cfg.ClientNoContextTakeover) s += "; client_no_context_takeover";
+    if (cfg.ServerMaxWindowBits >= 8 && cfg.ServerMaxWindowBits <= 15 && cfg.ServerMaxWindowBits != 15) {
+        s += "; server_max_window_bits=" + io.Sprint(cfg.ServerMaxWindowBits);
+    }
+    if (cfg.ClientMaxWindowBits >= 8 && cfg.ClientMaxWindowBits <= 15 && cfg.ClientMaxWindowBits != 15) {
+        s += "; client_max_window_bits=" + io.Sprint(cfg.ClientMaxWindowBits);
+    } else if (isClientOffer) {
+        // Advertise client support for client_max_window_bits per RFC 7692 §7.1.2.2.
+        s += "; client_max_window_bits";
+    }
+    return s;
+}
+
+// parseDeflateOffer parses a single extension element (e.g.
+// "permessage-deflate; client_max_window_bits; server_no_context_takeover").
+// Returns (cfg, clientOfferedMaxWin, ok).
+func parseDeflateOffer(elem string, isServerResponse bool) (DeflateConfig, bool, bool) {
+    cfg: DeflateConfig;
+    parts := []string{};
+    pos := 0;
+    for (pos <= len(elem)) {
+        semi := -1;
+        for (i := pos; i < len(elem); i++) {
+            if (elem[i] == ';') { semi = i; break; }
+        }
+        seg := semi >= 0 ? elem[pos:semi] : elem[pos:];
+        parts.append(trimWS(seg));
+        if (semi < 0) break;
+        pos = semi + 1;
+    }
+    if (len(parts) == 0 || asciiLower(parts[0]) != "permessage-deflate") {
+        return cfg, false, false;
+    }
+    cfg.Enabled = true;
+    cfg.ServerMaxWindowBits = 15;
+    cfg.ClientMaxWindowBits = 15;
+    seenSnc := false;
+    seenCnc := false;
+    seenSmw := false;
+    seenCmw := false;
+    clientOfferedCmw := false;
+
+    for (i := 1; i < len(parts); i++) {
+        p := parts[i];
+        if (p == "") return DeflateConfig{}, false, false;
+        eq := -1;
+        for (k := 0; k < len(p); k++) {
+            if (p[k] == '=') { eq = k; break; }
+        }
+        name := asciiLower(trimWS(eq >= 0 ? p[:eq] : p));
+        hasVal := eq >= 0;
+        val := hasVal ? unquoteParam(trimWS(p[eq + 1:])) : "";
+
+        if (name == "server_no_context_takeover") {
+            if (seenSnc || hasVal) return DeflateConfig{}, false, false;
+            seenSnc = true;
+            cfg.ServerNoContextTakeover = true;
+        } else if (name == "client_no_context_takeover") {
+            if (seenCnc || hasVal) return DeflateConfig{}, false, false;
+            seenCnc = true;
+            cfg.ClientNoContextTakeover = true;
+        } else if (name == "server_max_window_bits") {
+            if (seenSmw || !hasVal) return DeflateConfig{}, false, false;
+            seenSmw = true;
+            bits, ok := parseIntStrict(val);
+            if (!ok || bits < 8 || bits > 15) return DeflateConfig{}, false, false;
+            cfg.ServerMaxWindowBits = bits;
+        } else if (name == "client_max_window_bits") {
+            if (seenCmw) return DeflateConfig{}, false, false;
+            seenCmw = true;
+            clientOfferedCmw = true;
+            if (hasVal) {
+                bits, ok := parseIntStrict(val);
+                if (!ok || bits < 8 || bits > 15) return DeflateConfig{}, false, false;
+                cfg.ClientMaxWindowBits = bits;
+            } else if (isServerResponse) {
+                // Server response MUST include a value if client_max_window_bits is present.
+                return DeflateConfig{}, false, false;
+            }
+        } else {
+            // Unknown extension parameter -> reject this offer.
+            return DeflateConfig{}, false, false;
+        }
+    }
+    return cfg, clientOfferedCmw, true;
+}
+
+// negotiateServerDeflate inspects client's Sec-WebSocket-Extensions header(s)
+// and returns the negotiated DeflateConfig and response header value (or "").
+func negotiateServerDeflate(h http.Header, opts *UpgradeOptions) (DeflateConfig, string) {
+    if (!opts.EnableCompression) return DeflateConfig{}, "";
+    elems := splitCommaTokens(h.Values("Sec-WebSocket-Extensions"));
+    for (i := 0; i < len(elems); i++) {
+        offer, clientOfferedCmw, ok := parseDeflateOffer(elems[i], false);
+        if (!ok) continue;
+        res := offer;
+        if (opts.ServerNoContextTakeover) res.ServerNoContextTakeover = true;
+        if (opts.ClientNoContextTakeover) res.ClientNoContextTakeover = true;
+        if (opts.ServerMaxWindowBits >= 8 && opts.ServerMaxWindowBits <= 15) {
+            if (opts.ServerMaxWindowBits < res.ServerMaxWindowBits) {
+                res.ServerMaxWindowBits = opts.ServerMaxWindowBits;
+            }
+        }
+        if (opts.ClientMaxWindowBits >= 8 && opts.ClientMaxWindowBits <= 15) {
+            if (!clientOfferedCmw && opts.ClientMaxWindowBits != 15) {
+                // Client didn't offer client_max_window_bits, so server cannot restrict it.
+                continue;
+            }
+            if (opts.ClientMaxWindowBits < res.ClientMaxWindowBits) {
+                res.ClientMaxWindowBits = opts.ClientMaxWindowBits;
+            }
+        }
+        return res, formatDeflateHeader(res, false);
+    }
+    return DeflateConfig{}, "";
+}
+
+// parseServerDeflateResponse validates the server's Sec-WebSocket-Extensions
+// response header against what the client offered.
+func parseServerDeflateResponse(h http.Header, offered bool) Result<DeflateConfig> {
+    elems := splitCommaTokens(h.Values("Sec-WebSocket-Extensions"));
+    if (len(elems) == 0) return Result<DeflateConfig>.value(DeflateConfig{});
+    if (!offered) {
+        return Result<DeflateConfig>.error("ws: server sent unsolicited Sec-WebSocket-Extensions");
+    }
+    if (len(elems) != 1) {
+        return Result<DeflateConfig>.error("ws: unsupported Sec-WebSocket-Extensions response");
+    }
+    cfg, _, ok := parseDeflateOffer(elems[0], true);
+    if (!ok) {
+        return Result<DeflateConfig>.error("ws: invalid permessage-deflate response");
+    }
+    return Result<DeflateConfig>.value(cfg);
+}
+
+// ---- WebSocket URL Parsing ----
+
+struct parsedWSURL {
+    scheme string; // "ws" or "wss"
+    isTLS bool;
+    host string;   // hostname or IP (unbracketed)
+    port string;   // explicit or default ("80"/"443")
+    hostHeader string;
+    dialAddr string;
+    requestTarget string; // path + optional ?query
+}
+
+func parseWSURL(raw string) Result<parsedWSURL> {
+    scheme := "";
+    rest := "";
+    if (len(raw) >= 5 && asciiLower(raw[:5]) == "ws://") {
+        scheme = "ws";
+        rest = raw[5:];
+    } else if (len(raw) >= 6 && asciiLower(raw[:6]) == "wss://") {
+        scheme = "wss";
+        rest = raw[6:];
+    } else {
+        return Result<parsedWSURL>.error("ws: URL must start with ws:// or wss://");
+    }
+    isTLS := scheme == "wss";
+    // Strip fragment if present.
+    frag := -1;
+    for (i := 0; i < len(rest); i++) {
+        if (rest[i] == '#') { frag = i; break; }
+    }
+    if (frag >= 0) rest = rest[:frag];
+
+    slash := -1;
+    qmark := -1;
+    for (i := 0; i < len(rest); i++) {
+        if (rest[i] == '/' && slash < 0) { slash = i; break; }
+        if (rest[i] == '?' && qmark < 0) { qmark = i; break; }
+    }
+    authority := rest;
+    target := "/";
+    if (slash >= 0) {
+        authority = rest[:slash];
+        target = rest[slash:];
+    } else if (qmark >= 0) {
+        authority = rest[:qmark];
+        target = "/" + rest[qmark:];
+    }
+    if (authority == "") return Result<parsedWSURL>.error("ws: missing host in URL");
+
+    host := "";
+    port := "";
+    bracketed := false;
+    if (authority[0] == '[') {
+        closeIdx := -1;
+        for (i := 1; i < len(authority); i++) {
+            if (authority[i] == ']') { closeIdx = i; break; }
+        }
+        if (closeIdx < 0) return Result<parsedWSURL>.error("ws: invalid IPv6 host in URL");
+        host = authority[1:closeIdx];
+        bracketed = true;
+        if (closeIdx + 1 < len(authority)) {
+            if (authority[closeIdx + 1] != ':') return Result<parsedWSURL>.error("ws: invalid host:port in URL");
+            port = authority[closeIdx + 2:];
+        }
+    } else {
+        colon := -1;
+        for (i := len(authority) - 1; i >= 0; i--) {
+            if (authority[i] == ':') { colon = i; break; }
+        }
+        if (colon >= 0) {
+            host = authority[:colon];
+            port = authority[colon + 1:];
+        } else {
+            host = authority;
+        }
+    }
+    if (host == "") return Result<parsedWSURL>.error("ws: empty host in URL");
+    defaultPort := isTLS ? "443" : "80";
+    if (port == "") port = defaultPort;
+
+    hostForHeader := bracketed ? ("[" + host + "]") : host;
+    hostHeader := port == defaultPort ? hostForHeader : (hostForHeader + ":" + port);
+    dialAddr := hostForHeader + ":" + port;
+    return Result<parsedWSURL>.value(parsedWSURL{
+        scheme: scheme,
+        isTLS: isTLS,
+        host: host,
+        port: port,
+        hostHeader: hostHeader,
+        dialAddr: dialAddr,
+        requestTarget: target
+    });
+}

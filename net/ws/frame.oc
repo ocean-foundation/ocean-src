@@ -1,0 +1,269 @@
+package ws;
+
+import "unicode/utf8";
+
+// frameHeader holds a decoded RFC 6455 frame header.
+struct frameHeader {
+    fin bool;
+    rsv1 bool;
+    rsv2 bool;
+    rsv3 bool;
+    opcode u8;
+    masked bool;
+    maskKey [4]u8;
+    payloadLen int;
+    headerLen int;
+}
+
+func isControlOpcode(op u8) bool {
+    return (op & 0x08) != 0;
+}
+
+func isValidOpcode(op u8) bool {
+    return op == opcodeContinuation || op == opcodeText || op == opcodeBinary ||
+        op == opcodeClose || op == opcodePing || op == opcodePong;
+}
+
+// maskBytes returns a copy of data with the RFC 6455 4-byte XOR mask applied
+// using 64-bit word-aligned XOR chunks where possible.
+func maskBytes(data []i8, key [4]u8) []i8 {
+    n := len(data);
+    if (n == 0) return data;
+    k0 := key[0];
+    k1 := key[1];
+    k2 := key[2];
+    k3 := key[3];
+    if (k0 == 0 && k1 == 0 && k2 == 0 && k3 == 0) return data;
+
+    i := 0;
+    if (n >= 8) {
+        // Build 64-bit little-endian repeating mask pattern [k0,k1,k2,k3,k0,k1,k2,k3].
+        w32: u32 = (k0 -> u32) | ((k1 -> u32) << 8) | ((k2 -> u32) << 16) | ((k3 -> u32) << 24);
+        w64: u64 = (w32 -> u64) | ((w32 -> u64) << 32);
+        base := data.data -> uint;
+        for (i + 8 <= n) {
+            p := (base + (i -> uint)) -> (*u64);
+            *p = (*p) ^ w64;
+            i += 8;
+        }
+    }
+    for (i < n) {
+        b := (data[i] -> u8) ^ key[i & 3];
+        data[i] = b -> i8;
+        i++;
+    }
+    return data;
+}
+
+// encodeFrame builds a complete RFC 6455 wire frame.
+// If masked is true, maskKey is written to the header and payload is XOR-masked
+// into the returned buffer without mutating the caller's payload slice.
+func encodeFrame(fin bool, rsv1 bool, opcode u8, masked bool, maskKey [4]u8, payload []i8) []i8 {
+    plen := len(payload);
+    hdrLen := 2;
+    if (plen >= 126 && plen <= 65535) hdrLen += 2;
+    else if (plen > 65535) hdrLen += 8;
+    if (masked) hdrLen += 4;
+
+    out := allocI8(hdrLen + plen);
+    b0: u8 = opcode & 0x0F;
+    if (fin) b0 = b0 | 0x80;
+    if (rsv1) b0 = b0 | 0x40;
+    out[0] = b0 -> i8;
+
+    maskBit: u8 = masked ? 0x80 : 0x00;
+    pos := 2;
+    if (plen < 126) {
+        out[1] = (maskBit | (plen -> u8)) -> i8;
+    } else if (plen <= 65535) {
+        out[1] = (maskBit | 126) -> i8;
+        out[2] = ((plen >> 8) & 0xFF) -> i8;
+        out[3] = (plen & 0xFF) -> i8;
+        pos = 4;
+    } else {
+        out[1] = (maskBit | 127) -> i8;
+        u := plen -> u64;
+        out[2] = ((u >> 56) & 0xFF) -> i8;
+        out[3] = ((u >> 48) & 0xFF) -> i8;
+        out[4] = ((u >> 40) & 0xFF) -> i8;
+        out[5] = ((u >> 32) & 0xFF) -> i8;
+        out[6] = ((u >> 24) & 0xFF) -> i8;
+        out[7] = ((u >> 16) & 0xFF) -> i8;
+        out[8] = ((u >> 8) & 0xFF) -> i8;
+        out[9] = (u & 0xFF) -> i8;
+        pos = 10;
+    }
+    if (masked) {
+        out[pos] = maskKey[0] -> i8;
+        out[pos + 1] = maskKey[1] -> i8;
+        out[pos + 2] = maskKey[2] -> i8;
+        out[pos + 3] = maskKey[3] -> i8;
+        pos += 4;
+    }
+    if (plen > 0) {
+        if (!masked) {
+            for (i := 0; i < plen; i++) out[pos + i] = payload[i];
+        } else {
+            k0 := maskKey[0];
+            k1 := maskKey[1];
+            k2 := maskKey[2];
+            k3 := maskKey[3];
+            i := 0;
+            if (plen >= 8) {
+                w32: u32 = (k0 -> u32) | ((k1 -> u32) << 8) | ((k2 -> u32) << 16) | ((k3 -> u32) << 24);
+                w64: u64 = (w32 -> u64) | ((w32 -> u64) << 32);
+                srcBase := payload.data -> uint;
+                dstBase := (out.data -> uint) + (pos -> uint);
+                for (i + 8 <= plen) {
+                    sp := (srcBase + (i -> uint)) -> (*const u64);
+                    dp := (dstBase + (i -> uint)) -> (*u64);
+                    *dp = (*sp) ^ w64;
+                    i += 8;
+                }
+            }
+            for (i < plen) {
+                out[pos + i] = ((payload[i] -> u8) ^ maskKey[i & 3]) -> i8;
+                i++;
+            }
+        }
+    }
+    return out;
+}
+
+// decodeFrameHeader parses a frame header from raw[off:end].
+// Returns (header, needMoreBytes, errCode, errMsg):
+//   - needMoreBytes > 0 if more header bytes are required before parsing.
+//   - errCode != 0 on RFC 6455 framing violation (1002 or 1009).
+func decodeFrameHeader(raw []i8, off int, end int, expectMasked bool, allowRsv1 bool, maxFrameBytes int) (frameHeader, int, int, string) {
+    empty: frameHeader;
+    avail := end - off;
+    if (avail < 2) return empty, 2 - avail, 0, "";
+
+    b0 := raw[off] -> u8;
+    b1 := raw[off + 1] -> u8;
+
+    h: frameHeader;
+    h.fin = (b0 & 0x80) != 0;
+    h.rsv1 = (b0 & 0x40) != 0;
+    h.rsv2 = (b0 & 0x20) != 0;
+    h.rsv3 = (b0 & 0x10) != 0;
+    h.opcode = b0 & 0x0F;
+    h.masked = (b1 & 0x80) != 0;
+
+    if (h.rsv2 || h.rsv3) {
+        return empty, 0, CloseProtocolError, "ws: reserved RSV2/RSV3 bit set";
+    }
+    if (h.rsv1 && !allowRsv1) {
+        return empty, 0, CloseProtocolError, "ws: unexpected RSV1 bit set";
+    }
+    if (!isValidOpcode(h.opcode)) {
+        return empty, 0, CloseProtocolError, "ws: reserved opcode";
+    }
+    if (isControlOpcode(h.opcode)) {
+        if (!h.fin) return empty, 0, CloseProtocolError, "ws: fragmented control frame";
+        if (h.rsv1) return empty, 0, CloseProtocolError, "ws: compressed control frame";
+    }
+    if (expectMasked && !h.masked) {
+        return empty, 0, CloseProtocolError, "ws: client frame must be masked";
+    }
+    if (!expectMasked && h.masked) {
+        return empty, 0, CloseProtocolError, "ws: server frame must not be masked";
+    }
+
+    len7 := (b1 & 0x7F) -> int;
+    pos := 2;
+    extBytes := 0;
+    if (len7 == 126) extBytes = 2;
+    else if (len7 == 127) extBytes = 8;
+    maskBytes := h.masked ? 4 : 0;
+    needTotal := 2 + extBytes + maskBytes;
+    if (avail < needTotal) return empty, needTotal - avail, 0, "";
+
+    if (len7 < 126) {
+        h.payloadLen = len7;
+    } else if (len7 == 126) {
+        v := (((raw[off + 2] -> u8) -> int) << 8) | ((raw[off + 3] -> u8) -> int);
+        if (v < 126) {
+            return empty, 0, CloseProtocolError, "ws: non-minimal 16-bit payload length";
+        }
+        h.payloadLen = v;
+        pos = 4;
+    } else {
+        b2 := raw[off + 2] -> u8;
+        if ((b2 & 0x80) != 0) {
+            return empty, 0, CloseProtocolError, "ws: 64-bit payload length has MSB set";
+        }
+        u: u64 = ((b2 -> u64) << 56) |
+            (((raw[off + 3] -> u8) -> u64) << 48) |
+            (((raw[off + 4] -> u8) -> u64) << 40) |
+            (((raw[off + 5] -> u8) -> u64) << 32) |
+            (((raw[off + 6] -> u8) -> u64) << 24) |
+            (((raw[off + 7] -> u8) -> u64) << 16) |
+            (((raw[off + 8] -> u8) -> u64) << 8) |
+            ((raw[off + 9] -> u8) -> u64);
+        if (u <= 65535) {
+            return empty, 0, CloseProtocolError, "ws: non-minimal 64-bit payload length";
+        }
+        h.payloadLen = u -> int;
+        pos = 10;
+    }
+
+    if (isControlOpcode(h.opcode) && h.payloadLen > MaxControlPayloadBytes) {
+        return empty, 0, CloseProtocolError, "ws: control frame payload exceeds 125 bytes";
+    }
+    if (maxFrameBytes > 0 && h.payloadLen > maxFrameBytes) {
+        return empty, 0, CloseMessageTooBig, ErrMessageTooBig;
+    }
+
+    if (h.masked) {
+        h.maskKey[0] = raw[off + pos] -> u8;
+        h.maskKey[1] = raw[off + pos + 1] -> u8;
+        h.maskKey[2] = raw[off + pos + 2] -> u8;
+        h.maskKey[3] = raw[off + pos + 3] -> u8;
+        pos += 4;
+    }
+    h.headerLen = pos;
+    return h, 0, 0, "";
+}
+
+// encodeClosePayload encodes (code, reason) into a Close frame payload.
+// If code == 0, an empty payload is returned. Reason is truncated safely on a
+// UTF-8 boundary if it would exceed the 123-byte limit.
+func encodeClosePayload(code int, reason string) Result<[]i8> {
+    if (code == 0) {
+        if (len(reason) > 0) return Result<[]i8>.error("ws: close reason requires status code");
+        return Result<[]i8>.value([]i8{});
+    }
+    if (!IsValidWireCloseCode(code)) {
+        return Result<[]i8>.error("ws: invalid close status code");
+    }
+    if (!utf8.Valid(reason)) {
+        return Result<[]i8>.error(ErrInvalidUTF8);
+    }
+    rBytes := reason -> []i8;
+    if (len(rBytes) > 123) {
+        return Result<[]i8>.error("ws: close reason exceeds 123 bytes");
+    }
+    out := allocI8(2 + len(rBytes));
+    out[0] = ((code >> 8) & 0xFF) -> i8;
+    out[1] = (code & 0xFF) -> i8;
+    for (i := 0; i < len(rBytes); i++) out[2 + i] = rBytes[i];
+    return Result<[]i8>.value(out);
+}
+
+// decodeClosePayload parses a received Close frame payload per RFC 6455 §5.5.1.
+// Returns (code, reason, errCode, errMsg).
+func decodeClosePayload(payload []i8) (int, string, int, string) {
+    n := len(payload);
+    if (n == 0) return CloseNoStatusReceived, "", 0, "";
+    if (n == 1) return 0, "", CloseProtocolError, "ws: close frame payload cannot be 1 byte";
+    code := (((payload[0] -> u8) -> int) << 8) | ((payload[1] -> u8) -> int);
+    if (!IsValidWireCloseCode(code)) {
+        return 0, "", CloseProtocolError, "ws: invalid close status code received";
+    }
+    reason := n > 2 ? (payload[2:] -> string) : "";
+    if (len(reason) > 0 && !utf8.Valid(reason)) {
+        return 0, "", CloseInvalidPayload, ErrInvalidUTF8;
+    }
+    return code, reason, 0, "";
+}

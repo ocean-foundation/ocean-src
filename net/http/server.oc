@@ -41,6 +41,7 @@ StatusUnsupportedMediaType: const int = 415;
 StatusRangeNotSatisfiable: const int = 416;
 StatusTeapot: const int = 418;
 StatusUnprocessableEntity: const int = 422;
+StatusUpgradeRequired: const int = 426;
 StatusTooManyRequests: const int = 429;
 StatusRequestHeaderFieldsTooLarge: const int = 431;
 StatusInternalServerError: const int = 500;
@@ -84,6 +85,7 @@ func StatusText(code int) string {
         case 416: return "Range Not Satisfiable";
         case 418: return "I'm a teapot";
         case 422: return "Unprocessable Entity";
+        case 426: return "Upgrade Required";
         case 429: return "Too Many Requests";
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
@@ -93,6 +95,86 @@ func StatusText(code int) string {
         case 504: return "Gateway Timeout";
         default: return "";
     }
+}
+
+// ---- Async Upgraded Connection ----
+
+// UpgradedConn is a bidirectional async byte stream hijacked from an HTTP/1.1
+// connection via 101 Switching Protocols (or established by TLSClientHandshake /
+// TLSServerHandshake). When passed to an UpgradeResponse callback, *UpgradedConn
+// is borrowed for the duration of the callback and closed automatically when the
+// callback returns.
+struct UpgradedConn {
+    @private readFn func(int) Future<Result<[]i8>>;
+    @private writeFn func([]i8) Future<Result<int>>;
+    @private closeFn func() Future<void>;
+    @private remoteAddr string;
+    @private tls Optional<ConnectionState>;
+    @private closed bool;
+}
+
+async func upgradedConnReadAsync(c *UpgradedConn, maxBytes int) Result<[]i8> {
+    if (c == zero(*UpgradedConn) || c.closed) return Result<[]i8>.error("http: connection closed");
+    return c.readFn(maxBytes).await();
+}
+
+async func upgradedConnWriteAsync(c *UpgradedConn, data []i8) Result<int> {
+    if (c == zero(*UpgradedConn) || c.closed) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) return Result<int>.value(0);
+    return c.writeFn(data).await();
+}
+
+async func upgradedConnCloseAsync(c *UpgradedConn) {
+    if (c == zero(*UpgradedConn) || c.closed) return;
+    c.closed = true;
+    c.closeFn().await();
+}
+
+// Read reads up to maxBytes asynchronously from the upgraded connection.
+// Any bytes already buffered after the HTTP upgrade request are returned first.
+func (c *UpgradedConn) Read(maxBytes int) Future<Result<[]i8>> {
+    return upgradedConnReadAsync(c, maxBytes);
+}
+
+// Write writes all bytes in data asynchronously to the upgraded connection.
+func (c *UpgradedConn) Write(data []i8) Future<Result<int>> {
+    return upgradedConnWriteAsync(c, data);
+}
+
+// WriteString writes all bytes in text asynchronously to the upgraded connection.
+func (c *UpgradedConn) WriteString(text string) Future<Result<int>> {
+    return upgradedConnWriteAsync(c, text -> []i8);
+}
+
+// Close closes the upgraded connection. It is safe to call more than once.
+func (c *UpgradedConn) Close() Future<void> {
+    return upgradedConnCloseAsync(c);
+}
+
+// RemoteAddr returns the peer's network address, or "" if unknown.
+func (c *UpgradedConn) RemoteAddr() string {
+    if (c == zero(*UpgradedConn)) return "";
+    return c.remoteAddr;
+}
+
+// TLS returns the negotiated TLS connection state, if the connection uses TLS.
+func (c *UpgradedConn) TLS() Optional<ConnectionState> {
+    if (c == zero(*UpgradedConn)) return .none;
+    return c.tls;
+}
+
+// TLSClientHandshake performs an asynchronous TLS client handshake over stream,
+// returning an *UpgradedConn wrapping the TLS connection. The caller owns the
+// returned *UpgradedConn and should call Close() when done.
+func TLSClientHandshake(stream net.TcpStream, serverName string, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsClientHandshake(stream, serverName, cfg, alpn, timeoutNs);
+}
+
+// TLSServerHandshake performs an asynchronous TLS server handshake over stream,
+// returning an *UpgradedConn wrapping the TLS connection. The caller owns the
+// returned *UpgradedConn and should call Close() when done.
+func TLSServerHandshake(stream net.TcpStream, cfg TLSConfig, alpn []string, timeoutNs int) Future<Result<*UpgradedConn>> {
+    return tlsServerHandshake(stream, cfg, alpn, timeoutNs);
 }
 
 // ---- Async Streaming BodyWriter ----
@@ -339,9 +421,27 @@ func (r Response) WithBody(body string) Response {
     return r;
 }
 
+// UpgradeResponse returns a 101 Switching Protocols response that hijacks the
+// underlying connection and invokes onUpgrade after writing the response head.
+func UpgradeResponse(onUpgrade func(*UpgradedConn) Future<void>) Response {
+    r := NewResponse(StatusSwitchingProtocols, "");
+    r.upgrade = Optional<func(*UpgradedConn) Future<void>>.value(onUpgrade);
+    return r;
+}
+
 // WithStream attaches an async chunked streaming producer to r.
 func (r Response) WithStream(producer func(*BodyWriter) Future<void>) Response {
     r.stream = Optional<func(*BodyWriter) Future<void>>.value(producer);
+    return r;
+}
+
+// WithUpgrade converts r into a 101 Switching Protocols upgrade response driven
+// by onUpgrade.
+func (r Response) WithUpgrade(onUpgrade func(*UpgradedConn) Future<void>) Response {
+    if (r.StatusCode == 0 || r.StatusCode == StatusOK) {
+        r = r.WithStatus(StatusSwitchingProtocols);
+    }
+    r.upgrade = Optional<func(*UpgradedConn) Future<void>>.value(onUpgrade);
     return r;
 }
 
@@ -1754,7 +1854,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
                         w.writePtr(&hdrCRLF);
                     }
                 }
-            } else if (!(*k1 == "connection" && !keepAlive) && safeValuePtr(v1)) {
+            } else if (!(*k1 == "connection" && !keepAlive && code != StatusSwitchingProtocols) && safeValuePtr(v1)) {
                 if (*k1 == "content-type") hasCT = true;
                 if (*k1 == "connection") hasConn = true;
                 w.writePtr(k1);
@@ -1779,7 +1879,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
             w.writePtr(&hdrCRLF);
             continue;
         }
-        if (item.key == "connection" && !keepAlive) continue;
+        if (item.key == "connection" && !keepAlive && code != StatusSwitchingProtocols) continue;
         if (!safeValuePtr(&item.value)) continue;
         if (item.key == "content-type") hasCT = true;
         if (item.key == "connection") hasConn = true;
@@ -1798,7 +1898,7 @@ func serializeResponseInto(w *wireWriter, res *Response, method *const string, k
         w.writeInt(bodyLen);
         w.writePtr(&hdrCRLF);
     }
-    if (!hasConn) {
+    if (!hasConn && code != StatusSwitchingProtocols) {
         w.writePtr(keepAlive ? &hdrConnKeepLine : &hdrConnCloseLine);
     }
     w.writePtr(&hdrCRLF);
