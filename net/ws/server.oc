@@ -4,6 +4,7 @@ package ws;
 import "asyncio";
 import "net";
 import "net/http";
+import "runtime";
 import "time";
 
 func isReservedUpgradeHeader(name string) bool {
@@ -52,8 +53,17 @@ func (f *safeWSCallbackFuture) poll(cx *Context) Poll<void> {
         if (panicked) return Poll<void>.ready;
     }
     res := pollWSVoidSafely(&f.fut, cx, &panicked);
-    if (panicked) return Poll<void>.ready;
+    if (panicked) {
+        runtime.RunWakerCleanups(cx.Waker());
+        return Poll<void>.ready;
+    }
     return res;
+}
+
+async func runSafeWSCallbackTask(cb func(*Conn) Future<void>, conn *Conn) bool {
+    scf := safeWSCallbackFuture{cb: cb, conn: conn};
+    scf.await();
+    return true;
 }
 
 async func runUpgradedWSConn(
@@ -69,8 +79,7 @@ async func runUpgradedWSConn(
         optCopy.MaxMessageBytes, optCopy.MaxFrameBytes,
         !optCopy.DisableAutoPong, []i8{}
     );
-    scf := safeWSCallbackFuture{cb: cb, conn: conn};
-    scf.await();
+    _ = runtime.Spawn<bool>(runSafeWSCallbackTask(cb, conn)).await();
     if (!conn.IsClosed()) {
         _ = asyncio.Timeout<Result<bool>>(2 * time.Second, connSendCloseOnce(conn, CloseNormalClosure, "")).await();
     }

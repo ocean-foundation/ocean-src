@@ -399,17 +399,27 @@ func encodeH2Frame(kind u8, flags u8, streamId int, payload []i8) []i8 {
     return out;
 }
 
+h2MaxConcurrentStreams: const int = 128;
+
 func encodeH2Settings(enableConnectProtocol bool) []i8 {
     if (!enableConnectProtocol) {
         return encodeH2Frame(h2FrameSettings, 0, 0, []i8{});
     }
-    p := allocI8(6);
+    p := allocI8(12);
+    // SETTINGS_MAX_CONCURRENT_STREAMS (0x03) = h2MaxConcurrentStreams
     p[0] = 0x00;
-    p[1] = 0x08; // SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441)
-    p[2] = 0x00;
-    p[3] = 0x00;
-    p[4] = 0x00;
-    p[5] = 0x01;
+    p[1] = 0x03;
+    p[2] = ((h2MaxConcurrentStreams >> 24) & 0xFF) -> i8;
+    p[3] = ((h2MaxConcurrentStreams >> 16) & 0xFF) -> i8;
+    p[4] = ((h2MaxConcurrentStreams >> 8) & 0xFF) -> i8;
+    p[5] = (h2MaxConcurrentStreams & 0xFF) -> i8;
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08) = 1 (RFC 8441)
+    p[6] = 0x00;
+    p[7] = 0x08;
+    p[8] = 0x00;
+    p[9] = 0x00;
+    p[10] = 0x00;
+    p[11] = 0x01;
     return encodeH2Frame(h2FrameSettings, 0, 0, p);
 }
 
@@ -1112,12 +1122,32 @@ func allocH2WriteCleanupKey() int {
     return h2WriteCleanupTag | (id & h2WriteCleanupMask);
 }
 
+func (ws *h2WriteState) refundSendWin(streamId int, bytes int) {
+    if (bytes <= 0) return;
+    ws.mu.Lock();
+    if (ws.closed) {
+        ws.mu.Unlock();
+        return;
+    }
+    ws.connSendWin += bytes;
+    if (streamId > 0) {
+        sw, ok := ws.streamSendWins[streamId];
+        if (ok) ws.streamSendWins[streamId] = sw + bytes;
+    }
+    toWake := ws.winWaiters;
+    ws.winWaiters = []Waker{};
+    ws.mu.Unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
+}
+
 struct h2WriteCancelState {
     mu runtime.FastMutex;
     done bool;
     canceled bool;
     hasLock bool;
     ws *h2WriteState;
+    streamId int;
+    reservedBytes int;
 }
 
 func cancelH2WriteOp(st *h2WriteCancelState) {
@@ -1130,6 +1160,8 @@ func cancelH2WriteOp(st *h2WriteCancelState) {
     ws := st.ws;
     hadLock := st.hasLock;
     st.hasLock = false;
+    sid := st.streamId;
+    resBytes := st.reservedBytes;
     st.mu.Unlock();
     st.mu.Destroy();
     free(st);
@@ -1141,6 +1173,10 @@ func cancelH2WriteOp(st *h2WriteCancelState) {
             ws.markClosedAndWake();
             ws.tr.shutdownFn();
             ws.wlock.release();
+        } else if (resBytes > 0) {
+            // Canceled while waiting for wlock before transmission started;
+            // restore connection and stream flow-control credit.
+            ws.refundSendWin(sid, resBytes);
         }
         runtime.SpawnDetached<bool>(h2ReleaseWriteStateDetached(ws));
     }
@@ -1211,10 +1247,12 @@ async func h2SendRawInner(ws *h2WriteState, raw []i8, st *h2WriteCancelState) Re
     return wRes;
 }
 
-async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
+async func h2SendRawWithReserve(ws *h2WriteState, raw []i8, streamId int, reservedBytes int) Result<bool> {
     if (!ws.tryRetain()) return Result<bool>.error(ErrClosed);
     st := new(h2WriteCancelState);
     st.ws = ws;
+    st.streamId = streamId;
+    st.reservedBytes = reservedBytes;
     gf := h2GuardedRawWriteFuture{
         fut: h2SendRawInner(ws, raw, st),
         st: st,
@@ -1229,6 +1267,10 @@ async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
     }
     if (wRes.hasError()) return Result<bool>.error(wRes.error());
     return Result<bool>.value(true);
+}
+
+async func h2SendRaw(ws *h2WriteState, raw []i8) Result<bool> {
+    return h2SendRawWithReserve(ws, raw, 0, 0).await();
 }
 
 struct h2StreamSendCancelState {
@@ -1308,7 +1350,7 @@ async func h2SendStreamDataInner(ws *h2WriteState, streamId int, data []i8) Resu
         }
         chunk := gRes.unwrap();
         frame := encodeH2Frame(h2FrameData, 0, streamId, data[off:off + chunk]);
-        sRes := h2SendRaw(ws, frame).await();
+        sRes := h2SendRawWithReserve(ws, frame, streamId, chunk).await();
         if (sRes.hasError()) {
             return Result<int>.error(sRes.error());
         }
@@ -1474,15 +1516,18 @@ async func h2ClientCloseStreamAsync(wsPtr *h2WriteState, sid int, qPtr *h2Stream
 }
 
 async func h2ServerCloseStreamAsync(wsPtr *h2WriteState, streamId int, qPtr *h2StreamQueue) {
-    _ = h2SendRaw(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, streamId, []i8{})).await();
+    // Queue END_STREAM on the bounded control queue so stream teardown cannot
+    // block indefinitely behind a stalled sibling writer holding wlock.
+    h2SpawnControlFrame(wsPtr, encodeH2Frame(h2FrameData, h2FlagEndStream, streamId, []i8{}));
     wsPtr.removeStreamWin(streamId);
     qPtr.closeWithErr("");
 }
 
-async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<DialResult> {
+async func dialHTTP2InnerAsync(u parsedWSURL, opts DialOptions, deadline int, dialSt *wsDialCancelState) Result<DialResult> {
     tcpRes := dialTcpWithDeadline(u.dialAddr, deadline).await();
     if (tcpRes.hasError()) return Result<DialResult>.error(tcpRes.error());
     stream := tcpRes.unwrap();
+    dialSt.setStream(stream);
 
     tr: wsTransport;
     ownedUp := zero(*http.UpgradedConn);
@@ -1491,6 +1536,7 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         if (deadline > 0) {
             rem := remainingDeadlineNs(deadline);
             if (rem < 0) {
+                dialSt.disarm();
                 stream.Close();
                 return Result<DialResult>.error("ws: handshake timeout exceeded");
             }
@@ -1499,12 +1545,15 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         alpn := []string{"h2"};
         tlsRes := http.TLSClientHandshake(stream, u.host, opts.TLSConfig, alpn, tlsTimeout).await();
         if (tlsRes.hasError()) {
+            dialSt.disarm();
             stream.Close();
             return Result<DialResult>.error(tlsRes.error());
         }
         up := tlsRes.unwrap();
         if (up.TLS().hasValue() && up.TLS().unwrap().NegotiatedProtocol != "" && up.TLS().unwrap().NegotiatedProtocol != "h2") {
+            dialSt.setTransport(transportFromUpgradedConn(up, false), up);
             up.Close().await();
+            dialSt.disarm();
             up.Free();
             return Result<DialResult>.error("ws: server did not negotiate ALPN h2");
         }
@@ -1515,12 +1564,14 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     } else {
         tr = transportFromTcpStream(stream);
     }
+    dialSt.setTransport(tr, ownedUp);
 
     // Send HTTP/2 client connection preface + initial SETTINGS frame.
     initBytes := (h2Preface -> []i8) + encodeH2Settings(false);
     wRes := writeWithDeadline(tr, initBytes, deadline).await();
     if (wRes.hasError()) {
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error(wRes.error());
     }
@@ -1528,6 +1579,7 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     reader := new(h2Reader);
     reader.tr = tr;
     reader.buf = []i8{};
+    dialSt.setReader(reader);
 
     // Wait for server's initial SETTINGS and verify SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 (RFC 8441 §3).
     enableConnect := false;
@@ -1538,16 +1590,20 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     for (!gotServerSettings) {
         fRes := h2ReadFrameWithDeadline(reader, deadline).await();
         if (fRes.hasError()) {
+            dialSt.clearScratch();
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error(fRes.error());
         }
         f := fRes.unwrap();
         if (f.kind == h2FrameSettings && (f.flags & h2FlagAck) == 0) {
             if (len(f.payload) % 6 != 0) {
+                dialSt.clearScratch();
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: h2 invalid SETTINGS frame length");
             }
@@ -1561,8 +1617,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
                     enableConnect = true;
                 } else if (id == h2SettingInitialWindowSize) {
                     if ((val -> int) > h2MaxWindowSize) {
+                        dialSt.clearScratch();
                         free(reader);
                         tr.closeFn().await();
+                        dialSt.disarm();
                         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                         return Result<DialResult>.error("ws: h2 invalid INITIAL_WINDOW_SIZE");
                     }
@@ -1572,8 +1630,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             // Send SETTINGS ACK.
             ackRes := writeWithDeadline(tr, encodeH2Frame(h2FrameSettings, h2FlagAck, 0, []i8{}), deadline).await();
             if (ackRes.hasError()) {
+                dialSt.clearScratch();
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error(ackRes.error());
             }
@@ -1582,24 +1642,30 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             inc, ok := parseWindowUpdateIncrement(f.payload);
             if (!ok || (f.streamId == 0 && connWinDelta > h2MaxWindowSize - h2DefaultWindowSize - inc) ||
                 (f.streamId == 1 && streamWinDelta > h2MaxWindowSize - inc)) {
+                dialSt.clearScratch();
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: h2 invalid WINDOW_UPDATE");
             }
             if (f.streamId == 0) connWinDelta += inc;
             else if (f.streamId == 1) streamWinDelta += inc;
         } else if (f.kind == h2FrameGoAway) {
+            dialSt.clearScratch();
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error("ws: h2 server sent GOAWAY");
         }
     }
 
     if (!enableConnect) {
+        dialSt.clearScratch();
         free(reader);
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error("ws: h2 server does not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL");
     }
@@ -1618,8 +1684,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         sp := "";
         for (i := 0; i < len(opts.Subprotocols); i++) {
             if (!isValidToken(opts.Subprotocols[i])) {
+                dialSt.clearScratch();
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: invalid subprotocol token");
             }
@@ -1637,16 +1705,20 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         k := hdrKeys[ki];
         if (isReservedClientHeader(k)) continue;
         if (!isValidToken(k)) {
+            dialSt.clearScratch();
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error("ws: invalid custom header name");
         }
         vals := opts.Header.Values(k);
         for (vi := 0; vi < len(vals); vi++) {
             if (!isValidHeaderLineValue(vals[vi])) {
+                dialSt.clearScratch();
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: invalid custom header value");
             }
@@ -1658,8 +1730,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     hdrFrame := encodeH2HeaderFrames(streamId, 0, hdrBlock);
     hwRes := writeWithDeadline(tr, hdrFrame, deadline).await();
     if (hwRes.hasError()) {
+        dialSt.clearScratch();
         free(reader);
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error(hwRes.error());
     }
@@ -1669,15 +1743,18 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     *dec = newHpackDecoder();
     resp := new(http.Response);
     resp.TLS = tr.tls;
+    dialSt.setH2DecResp(dec, resp);
     gotHeaders := false;
     headersEndStream := false;
     for (!gotHeaders) {
         fRes := h2ReadFrameWithDeadline(reader, deadline).await();
         if (fRes.hasError()) {
+            dialSt.clearScratch();
             free(dec);
             free(resp);
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error(fRes.error());
         }
@@ -1686,19 +1763,23 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             headersEndStream = (f.flags & h2FlagEndStream) != 0;
             blkRes := h2ReadFullHeaderBlockWithDeadline(reader, f, deadline).await();
             if (blkRes.hasError()) {
+                dialSt.clearScratch();
                 free(dec);
                 free(resp);
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error(blkRes.error());
             }
             pRes := dec.decodeBlock(blkRes.unwrap());
             if (pRes.hasError()) {
+                dialSt.clearScratch();
                 free(dec);
                 free(resp);
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error(pRes.error());
             }
@@ -1723,10 +1804,12 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             gotHeaders = true;
         } else if (f.kind == h2FrameSettings && (f.flags & h2FlagAck) == 0) {
             if (len(f.payload) % 6 != 0) {
+                dialSt.clearScratch();
                 free(dec);
                 free(resp);
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: h2 invalid SETTINGS frame length");
             }
@@ -1738,10 +1821,12 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
                     ((f.payload[i + 5] -> u8) -> u32);
                 if (id == h2SettingInitialWindowSize) {
                     if ((val -> int) > h2MaxWindowSize) {
+                        dialSt.clearScratch();
                         free(dec);
                         free(resp);
                         free(reader);
                         tr.closeFn().await();
+                        dialSt.disarm();
                         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                         return Result<DialResult>.error("ws: h2 invalid INITIAL_WINDOW_SIZE");
                     }
@@ -1753,10 +1838,12 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             inc, ok := parseWindowUpdateIncrement(f.payload);
             if (!ok || (f.streamId == 0 && connWinDelta > h2MaxWindowSize - h2DefaultWindowSize - inc) ||
                 (f.streamId == streamId && streamWinDelta > h2MaxWindowSize - inc)) {
+                dialSt.clearScratch();
                 free(dec);
                 free(resp);
                 free(reader);
                 tr.closeFn().await();
+                dialSt.disarm();
                 if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
                 return Result<DialResult>.error("ws: h2 invalid WINDOW_UPDATE");
             }
@@ -1765,36 +1852,45 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         } else if (f.kind == h2FramePing && (f.flags & h2FlagAck) == 0 && len(f.payload) == 8) {
             _ = writeWithDeadline(tr, encodeH2Frame(h2FramePing, h2FlagAck, 0, f.payload), deadline).await();
         } else if (f.kind == h2FrameRstStream && f.streamId == streamId) {
+            dialSt.clearScratch();
             free(dec);
             free(resp);
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error("ws: h2 Extended CONNECT stream reset");
         } else if (f.kind == h2FrameGoAway) {
+            dialSt.clearScratch();
             free(dec);
             free(resp);
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error("ws: h2 server sent GOAWAY");
         }
     }
     respVal := *resp;
+    dialSt.clearH2DecResp();
     free(dec);
     free(resp);
 
     if (respVal.StatusCode < 200 || respVal.StatusCode >= 300) {
+        dialSt.clearScratch();
         free(reader);
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error("ws: h2 Extended CONNECT rejected with status " + respVal.Status);
     }
 
     spVals := splitCommaTokens(respVal.Header.Values("Sec-WebSocket-Protocol"));
     if (len(spVals) > 1) {
+        dialSt.clearScratch();
         free(reader);
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error("ws: server returned multiple Sec-WebSocket-Protocol values");
     }
@@ -1805,8 +1901,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
             if (opts.Subprotocols[i] == subproto) { matched = true; break; }
         }
         if (!matched) {
+            dialSt.clearScratch();
             free(reader);
             tr.closeFn().await();
+            dialSt.disarm();
             if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
             return Result<DialResult>.error("ws: server selected unrequested subprotocol");
         }
@@ -1814,8 +1912,10 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
 
     deflateRes := parseServerDeflateResponse(respVal.Header, offerDeflate);
     if (deflateRes.hasError()) {
+        dialSt.clearScratch();
         free(reader);
         tr.closeFn().await();
+        dialSt.disarm();
         if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
         return Result<DialResult>.error(deflateRes.error());
     }
@@ -1826,12 +1926,14 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     wsState.initialStreamWin = peerInitWin;
     wsState.registerStreamWin(streamId);
     if (connWinDelta > 0 && !wsState.applyWindowUpdate(0, connWinDelta)) {
+        dialSt.disarm();
         free(reader);
         wsState.refCount = 1;
         h2ReleaseWriteState(wsState).await();
         return Result<DialResult>.error("ws: h2 connection flow control window overflow");
     }
     if (streamWinDelta > 0 && !wsState.applyWindowUpdate(streamId, streamWinDelta)) {
+        dialSt.disarm();
         free(reader);
         wsState.refCount = 1;
         h2ReleaseWriteState(wsState).await();
@@ -1839,6 +1941,7 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
     }
     q := newH2StreamQueue();
     if (headersEndStream) q.closeWithErr("");
+    dialSt.disarm();
     runtime.SpawnDetached<bool>(h2ClientReaderLoop(reader, wsState, streamId, q));
 
     qPtr := q;
@@ -1873,6 +1976,19 @@ async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<
         !opts.DisableAutoPong, []i8{}
     );
     return Result<DialResult>.value(DialResult{Conn: conn, Response: respVal});
+}
+
+async func dialHTTP2Async(u parsedWSURL, opts DialOptions, deadline int) Result<DialResult> {
+    st := new(wsDialCancelState);
+    gf := wsGuardedDialFuture{
+        fut: dialHTTP2InnerAsync(u, opts, deadline, st),
+        st: st,
+        cleanupKey: allocWsDialCleanupKey()
+    };
+    res := gf.await();
+    st.mu.Destroy();
+    free(st);
+    return res;
 }
 
 // ---- RFC 8441 Server: Multiplexed HTTP/2 Extended CONNECT ----
@@ -1911,8 +2027,17 @@ func (f *safeH2CallbackFuture) poll(cx *Context) Poll<void> {
         if (panicked) return Poll<void>.ready;
     }
     res := pollWSVoidSafely(&f.fut, cx, &panicked);
-    if (panicked) return Poll<void>.ready;
+    if (panicked) {
+        runtime.RunWakerCleanups(cx.Waker());
+        return Poll<void>.ready;
+    }
     return res;
+}
+
+async func runSafeH2CallbackTask(onConn func(*http.Request, *Conn) Future<void>, req *http.Request, conn *Conn) bool {
+    scf := safeH2CallbackFuture{cb: onConn, req: req, conn: conn};
+    scf.await();
+    return true;
 }
 
 async func h2ServerRunStream(
@@ -1923,8 +2048,7 @@ async func h2ServerRunStream(
     q *h2StreamQueue,
     sid int
 ) bool {
-    scf := safeH2CallbackFuture{cb: onConn, req: req, conn: conn};
-    scf.await();
+    _ = runtime.Spawn<bool>(runSafeH2CallbackTask(onConn, req, conn)).await();
     if (!conn.IsClosed()) {
         _ = asyncio.Timeout<Result<bool>>(2 * time.Second, connSendCloseOnce(conn, CloseNormalClosure, "")).await();
     }
@@ -2124,6 +2248,13 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                 break;
             }
             if (goawayReceived) {
+                h2SpawnControlFrame(wsState, encodeH2RstStream(sid, 7)); // REFUSED_STREAM
+                continue;
+            }
+            wsState.mu.Lock();
+            tooManyStreams := len(wsState.streams) >= h2MaxConcurrentStreams;
+            wsState.mu.Unlock();
+            if (tooManyStreams) {
                 h2SpawnControlFrame(wsState, encodeH2RstStream(sid, 7)); // REFUSED_STREAM
                 continue;
             }

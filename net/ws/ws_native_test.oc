@@ -369,7 +369,12 @@ async func testH2CFlow() string {
     mBig := conn.ReadMessage().await();
     if (mBig.hasError()) return "h2 big read failed: " + mBig.error();
     match (mBig.unwrap()) {
-        Message.Binary(b) => { if (len(b) != 80000) return "h2 big len mismatch"; }
+        Message.Binary(b) => {
+            if (len(b) != len(bigH2)) return "h2 big len mismatch";
+            for (i := 0; i < len(bigH2); i++) {
+                if (b[i] != bigH2[i]) return "h2 big content mismatch";
+            }
+        }
         _ => { return "expected Binary over h2"; }
     }
 

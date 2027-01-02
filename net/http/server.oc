@@ -114,8 +114,11 @@ struct UpgradedConn {
     @private tls Optional<ConnectionState>;
     @private mu muxLock;
     @private closed bool;
+    @private closeClaimed bool;
+    @private closeDone bool;
     @private activeOps int;
     @private closeWaiters []Waker;
+    @private closeDoneWaiters []Waker;
 }
 
 func (c *UpgradedConn) isClosed() bool {
@@ -179,21 +182,74 @@ func (f *upgradedDrainOpsFuture) poll(cx *Context) Poll<void> {
     return Poll<void>.pending;
 }
 
+struct upgradedCloseDoneFuture {
+    c *UpgradedConn;
+}
+
+func (f *upgradedCloseDoneFuture) poll(cx *Context) Poll<void> {
+    c := f.c;
+    c.mu.lock();
+    if (c.closeDone) {
+        c.mu.unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(c.closeDoneWaiters); i++) {
+        if ((c.closeDoneWaiters[i].data -> int) == wkKey) {
+            c.closeDoneWaiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) c.closeDoneWaiters.append(wk);
+    c.mu.unlock();
+    return Poll<void>.pending;
+}
+
 async func upgradedConnCloseAsync(c *UpgradedConn) {
     if (c == zero(*UpgradedConn)) return;
     c.mu.lock();
-    if (c.closed) {
+    if (c.closeDone) {
         c.mu.unlock();
         return;
     }
     c.closed = true;
+    alreadyClaimed := c.closeClaimed;
     c.mu.unlock();
+    if (alreadyClaimed) {
+        cdf := upgradedCloseDoneFuture{c: c};
+        cdf.await();
+        return;
+    }
     // Wake any blocked Read/Write operations and wait for all admitted
     // operations to exit before invoking closeFn (which frees TLS state).
+    // If this Close() is canceled during df.await(), closeClaimed stays false
+    // so a subsequent Close() can finish teardown.
     c.Shutdown();
     df := upgradedDrainOpsFuture{c: c};
     df.await();
+    c.mu.lock();
+    if (c.closeDone) {
+        c.mu.unlock();
+        return;
+    }
+    if (c.closeClaimed) {
+        c.mu.unlock();
+        cdf := upgradedCloseDoneFuture{c: c};
+        cdf.await();
+        return;
+    }
+    c.closeClaimed = true;
+    c.mu.unlock();
     c.closeFn().await();
+    c.mu.lock();
+    c.closeDone = true;
+    toWake := c.closeDoneWaiters;
+    c.closeDoneWaiters = []Waker{};
+    c.mu.unlock();
+    for (i := 0; i < len(toWake); i++) toWake[i].wake();
 }
 
 // Read reads up to maxBytes asynchronously from the upgraded connection.

@@ -417,10 +417,17 @@ func (f *safeUpgradeFuture) poll(cx *Context) Poll<void> {
     }
     res := pollVoidSafely(&f.fut, cx, &panicked);
     if (panicked) {
+        runtime.RunWakerCleanups(cx.Waker());
         if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
         return Poll<void>.ready;
     }
     return res;
+}
+
+async func runSafeUpgradeTask(onUpgrade func(*UpgradedConn) Future<void>, u *UpgradedConn, logFn Optional<func(string)>) bool {
+    suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: logFn};
+    suf.await();
+    return true;
 }
 
 struct safeStreamFuture {
@@ -893,8 +900,10 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
         u.hasShutdown = true;
     }
 
-    suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: cfg.errorLog};
-    suf.await();
+    // Run the upgrade callback in an isolated child task so any operations
+    // admitted by the callback (e.g., pending Read inside JoinAll when a
+    // sibling panics) run their waker cleanups before u.Close() drains activeOps.
+    _ = runtime.Spawn<bool>(runSafeUpgradeTask(onUpgrade, u, cfg.errorLog)).await();
     u.Close().await();
     u.Free();
     freeRequestChildren(req);

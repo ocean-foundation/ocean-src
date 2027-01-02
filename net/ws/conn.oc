@@ -590,15 +590,16 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
             break;
         }
 
-        // Consume header and read payload.
-        c.readOff += hdr.headerLen;
+        // Wait for header + payload before advancing c.readOff so outer
+        // cancellation during payload reading leaves the cursor at the header.
         if (hdr.payloadLen > 0) {
-            ens := connEnsureBytes(c, hdr.payloadLen).await();
+            ens := connEnsureBytes(c, hdr.headerLen + hdr.payloadLen).await();
             if (ens.hasError()) {
                 connCloseAsync(c).await();
                 return Result<Message>.error(ens.error());
             }
         }
+        c.readOff += hdr.headerLen;
         payload := hdr.payloadLen > 0 ? c.readBuf[c.readOff:c.readOff + hdr.payloadLen] : []i8{};
         c.readOff += hdr.payloadLen;
         c.compactBuf();
