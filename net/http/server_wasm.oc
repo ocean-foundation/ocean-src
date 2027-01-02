@@ -7,6 +7,7 @@ import "net";
 struct muxLock {}
 func (l *muxLock) lock() {}
 func (l *muxLock) unlock() {}
+func (l *muxLock) destroy() {}
 
 struct stripedRWLock {}
 func (l *stripedRWLock) rlock() int { return 0; }

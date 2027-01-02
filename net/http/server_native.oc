@@ -14,6 +14,7 @@ import "time";
 struct muxLock { m runtime.FastMutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
+func (l *muxLock) destroy() { l.m.Destroy(); }
 
 // ---- Striped RW Lock for Low-Contention Router Lookups ----
 
@@ -776,7 +777,7 @@ async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, st
     suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: cfg.errorLog};
     suf.await();
     u.Close().await();
-    free(u);
+    u.Free();
     freeRequestChildren(req);
 }
 

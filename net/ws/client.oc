@@ -127,7 +127,7 @@ func buildClientDeflateOffer(opts DialOptions) DeflateConfig {
 
 async func closeDialTransport(tr wsTransport, ownedUp *http.UpgradedConn) {
     tr.closeFn().await();
-    if (ownedUp != zero(*http.UpgradedConn)) free(ownedUp);
+    if (ownedUp != zero(*http.UpgradedConn)) ownedUp.Free();
 }
 
 async func dialHTTP1Async(u parsedWSURL, opts DialOptions, deadline int) Result<DialResult> {

@@ -281,7 +281,7 @@ func (c *Conn) destroy() {
         c.transport.onDestroyFn();
     }
     if (c.ownedUp != zero(*http.UpgradedConn)) {
-        free(c.ownedUp);
+        c.ownedUp.Free();
         c.ownedUp = zero(*http.UpgradedConn);
     }
     if (c.writeLock != zero(*asyncWriteLock)) {

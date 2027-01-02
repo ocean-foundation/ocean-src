@@ -179,6 +179,15 @@ func (c *UpgradedConn) Close() Future<void> {
     return upgradedConnCloseAsync(c);
 }
 
+// Free releases the UpgradedConn struct and its internal mutex. Call only after
+// Close() has completed and no concurrent Read/Write operations remain. Do not
+// call Free() on a borrowed *UpgradedConn passed to an UpgradeResponse callback.
+func (c *UpgradedConn) Free() {
+    if (c == zero(*UpgradedConn)) return;
+    c.mu.destroy();
+    free(c);
+}
+
 // Shutdown immediately wakes any blocked Read or Write calls on the underlying
 // socket without freeing the connection.
 func (c *UpgradedConn) Shutdown() {

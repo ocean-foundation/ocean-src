@@ -746,6 +746,7 @@ struct tlsConn {
     wbioFlushing bool;
     wbioFlushGen int;
     wbioWaiters []Waker;
+    pendingWbio []i8;
     refCount int;
     closing bool;
     closeWaiters []Waker;
@@ -794,25 +795,31 @@ async func tlsFlushWbioSerialized(c *tlsConn, deadline int) Result<int> {
     c.sslMu.Unlock();
     lf := tlsWbioLockFuture{c: c};
     lf.await();
+    rem := remainingTimeoutNs(deadline);
+    if (rem < 0) {
+        tlsReleaseWbioLock(c);
+        return Result<int>.error("http: timeout exceeded");
+    }
     c.sslMu.Lock();
     if (c.closing) {
         c.sslMu.Unlock();
         tlsReleaseWbioLock(c);
         return Result<int>.error("http: connection closed");
     }
-    wbioOut := drainWbio(c.wbio);
+    fresh := drainWbio(c.wbio);
+    if (len(fresh) > 0) {
+        if (len(c.pendingWbio) == 0) c.pendingWbio = fresh;
+        else c.pendingWbio += fresh;
+    }
+    wbioOut := c.pendingWbio;
     advanced := c.wbioFlushGen != startGen;
     c.sslMu.Unlock();
     if (len(wbioOut) > 0) {
-        rem := remainingTimeoutNs(deadline);
-        if (rem < 0) {
-            tlsReleaseWbioLock(c);
-            return Result<int>.error("http: timeout exceeded");
-        }
         fw := tcpWriteWithTimeout(c.stream, wbioOut, rem).await();
-        if (!fw.hasError() && fw.unwrap() > 0) {
+        if (!fw.hasError()) {
             c.sslMu.Lock();
-            c.wbioFlushGen++;
+            c.pendingWbio = []i8{};
+            if (fw.unwrap() > 0) c.wbioFlushGen++;
             c.sslMu.Unlock();
         }
         tlsReleaseWbioLock(c);
