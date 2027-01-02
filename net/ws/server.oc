@@ -1,0 +1,342 @@
+@target(native)
+package ws;
+
+import "asyncio";
+import "net";
+import "net/http";
+import "runtime";
+import "time";
+
+func isReservedUpgradeHeader(name string) bool {
+    k := asciiLower(name);
+    return k == "upgrade" || k == "connection" || k == "sec-websocket-accept" ||
+        k == "sec-websocket-protocol" || k == "sec-websocket-extensions";
+}
+
+// Upgrade validates an HTTP/1.1 WebSocket upgrade request and returns a 101
+// Switching Protocols http.Response (or an appropriate 4xx error Response if
+// validation fails).
+//
+// When the upgrade succeeds, onConn is invoked asynchronously with the
+// established *ws.Conn and the connection is closed cleanly when onConn returns.
+func startWSCbSafely(dst *Future<void>, cb func(*Conn) Future<void>, conn *Conn, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = cb(conn);
+    *panickedOut = false;
+}
+
+func pollWSVoidSafely(f *Future<void>, cx *Context, panickedOut *bool) Poll<void> {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    res := (*f).poll(cx);
+    *panickedOut = false;
+    return res;
+}
+
+struct safeWSCallbackFuture {
+    cb func(*Conn) Future<void>;
+    conn *Conn;
+    started bool;
+    fut Future<void>;
+}
+
+func (f *safeWSCallbackFuture) poll(cx *Context) Poll<void> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startWSCbSafely(&f.fut, f.cb, f.conn, &panicked);
+        if (panicked) return Poll<void>.ready;
+    }
+    res := pollWSVoidSafely(&f.fut, cx, &panicked);
+    if (panicked) {
+        runtime.RunWakerCleanups(cx.Waker());
+        return Poll<void>.ready;
+    }
+    return res;
+}
+
+async func runSafeWSCallbackTask(cb func(*Conn) Future<void>, conn *Conn) bool {
+    scf := safeWSCallbackFuture{cb: cb, conn: conn};
+    scf.await();
+    return true;
+}
+
+async func runUpgradedWSConn(
+    u *http.UpgradedConn,
+    sp string,
+    dc DeflateConfig,
+    optCopy UpgradeOptions,
+    cb func(*Conn) Future<void>
+) {
+    tr := transportFromUpgradedConn(u, false);
+    initBytes := []i8{};
+    rawS, rawInit, okTcp := u.RawTcpStream();
+    if (okTcp) {
+        tr.hasDirectTcp = true;
+        tr.directTcp = rawS;
+        initBytes = rawInit;
+    }
+    conn := newConn(
+        tr, true, sp, dc,
+        optCopy.MaxMessageBytes, optCopy.MaxFrameBytes,
+        !optCopy.DisableAutoPong, initBytes
+    );
+    _ = runtime.Spawn<bool>(runSafeWSCallbackTask(cb, conn)).await();
+    if (!conn.IsClosed()) {
+        _ = asyncio.Timeout<Result<bool>>(2 * time.Second, connSendCloseOnce(conn, CloseNormalClosure, "")).await();
+    }
+    connCloseAsync(conn).await();
+    conn.destroy();
+}
+
+func Upgrade(req *http.Request, opts UpgradeOptions, onConn func(*Conn) Future<void>) http.Response {
+    if (req == zero(*http.Request)) {
+        return http.ErrorResponse(http.StatusBadRequest, "ws: nil request");
+    }
+    if (req.Method != http.MethodGet) {
+        return http.ErrorResponse(http.StatusMethodNotAllowed, "ws: method must be GET")
+            .WithHeader("Allow", "GET");
+    }
+    if (req.Proto != "" && req.Proto != "HTTP/1.1") {
+        return http.ErrorResponse(http.StatusBadRequest, "ws: HTTP/1.1 required for upgrade");
+    }
+    if (!headerContainsToken(req.Header, "Connection", "upgrade") ||
+        !headerContainsToken(req.Header, "Upgrade", "websocket")) {
+        return http.ErrorResponse(http.StatusBadRequest, "ws: missing Upgrade: websocket headers");
+    }
+    version := trimWS(req.Header.Get("Sec-WebSocket-Version"));
+    if (version != "13") {
+        return http.ErrorResponse(http.StatusUpgradeRequired, "ws: unsupported Sec-WebSocket-Version")
+            .WithHeader("Sec-WebSocket-Version", "13");
+    }
+    key := trimWS(req.Header.Get("Sec-WebSocket-Key"));
+    if (!isValidWebSocketKey(key)) {
+        return http.ErrorResponse(http.StatusBadRequest, "ws: invalid Sec-WebSocket-Key");
+    }
+    if (!checkRequestOrigin(req, &opts)) {
+        return http.ErrorResponse(http.StatusForbidden, "ws: origin not allowed");
+    }
+
+    clientProtos := splitCommaTokens(req.Header.Values("Sec-WebSocket-Protocol"));
+    subproto := negotiateSubprotocol(clientProtos, &opts);
+    deflateCfg, deflateHdr := negotiateServerDeflate(req.Header, &opts);
+    acceptKey := computeAcceptKey(key);
+
+    optCopy := opts;
+    cb := onConn;
+    sp := subproto;
+    dc := deflateCfg;
+
+    res := http.UpgradeResponse(func(u *http.UpgradedConn) Future<void> {
+        return runUpgradedWSConn(u, sp, dc, optCopy, cb);
+    });
+    res.Header.Set("Upgrade", "websocket");
+    res.Header.Set("Connection", "Upgrade");
+    res.Header.Set("Sec-WebSocket-Accept", acceptKey);
+    if (subproto != "") {
+        res.Header.Set("Sec-WebSocket-Protocol", subproto);
+    }
+    if (deflateHdr != "") {
+        res.Header.Set("Sec-WebSocket-Extensions", deflateHdr);
+    }
+    // Copy any extra user-specified headers (skipping reserved upgrade headers).
+    hdrKeys := opts.Header.Keys();
+    for (ki := 0; ki < len(hdrKeys); ki++) {
+        k := hdrKeys[ki];
+        if (isReservedUpgradeHeader(k)) continue;
+        vals := opts.Header.Values(k);
+        for (vi := 0; vi < len(vals); vi++) {
+            res.Header.Add(k, vals[vi]);
+        }
+    }
+    return res;
+}
+
+// ---- Standalone Raw-TCP WebSocket Accept ----
+
+func findHeaderEndBytes(buf []i8) int {
+    n := len(buf);
+    for (i := 0; i + 3 < n; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return i;
+        }
+    }
+    return -1;
+}
+
+func parseStandaloneUpgradeRequest(headerText string) Result<http.Request> {
+    req: http.Request;
+    n := len(headerText);
+    firstEnd := -1;
+    for (i := 0; i + 1 < n; i++) {
+        if (headerText[i] == '\r' && headerText[i + 1] == '\n') { firstEnd = i; break; }
+    }
+    reqLine := firstEnd >= 0 ? headerText[:firstEnd] : headerText;
+    sp1 := -1;
+    for (i := 0; i < len(reqLine); i++) {
+        if (reqLine[i] == ' ') { sp1 = i; break; }
+    }
+    if (sp1 <= 0) return Result<http.Request>.error("ws: malformed HTTP request line");
+    sp2 := -1;
+    for (i := sp1 + 1; i < len(reqLine); i++) {
+        if (reqLine[i] == ' ') { sp2 = i; break; }
+    }
+    if (sp2 <= sp1 + 1) return Result<http.Request>.error("ws: malformed HTTP request line");
+
+    req.Method = reqLine[:sp1];
+    req.URL = reqLine[sp1 + 1:sp2];
+    req.Proto = reqLine[sp2 + 1:];
+
+    if (firstEnd >= 0) {
+        pos := firstEnd + 2;
+        for (pos < n) {
+            lineEnd := -1;
+            for (i := pos; i + 1 < n; i++) {
+                if (headerText[i] == '\r' && headerText[i + 1] == '\n') { lineEnd = i; break; }
+            }
+            end := lineEnd >= 0 ? lineEnd : n;
+            if (end > pos) {
+                line := headerText[pos:end];
+                colon := -1;
+                for (i := 0; i < len(line); i++) {
+                    if (line[i] == ':') { colon = i; break; }
+                }
+                if (colon <= 0) return Result<http.Request>.error("ws: malformed HTTP header");
+                k := trimWS(line[:colon]);
+                v := trimWS(line[colon + 1:]);
+                req.Header.Add(k, v);
+                if (asciiLower(k) == "host") req.Host = v;
+            }
+            if (lineEnd < 0) break;
+            pos = lineEnd + 2;
+        }
+    }
+    return Result<http.Request>.value(req);
+}
+
+func checkOriginCopy(req http.Request, opts UpgradeOptions) bool {
+    return checkRequestOrigin(&req, &opts);
+}
+
+func negotiateSubprotocolCopy(clientProtos []string, opts UpgradeOptions) string {
+    return negotiateSubprotocol(clientProtos, &opts);
+}
+
+func negotiateServerDeflateCopy(h http.Header, opts UpgradeOptions) (DeflateConfig, string) {
+    return negotiateServerDeflate(h, &opts);
+}
+
+async func acceptTransportAsync(tr wsTransport, opts UpgradeOptions, deadline int) Result<*Conn> {
+    buf := []i8{};
+    headEnd := -1;
+    maxHdr := 65536;
+    for (headEnd < 0) {
+        if (len(buf) > maxHdr) {
+            _ = writeWithDeadline(tr, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+            tr.closeFn().await();
+            return Result<*Conn>.error("ws: upgrade headers too large");
+        }
+        rRes := readWithDeadline(tr, 4096, deadline).await();
+        if (rRes.hasError()) {
+            tr.closeFn().await();
+            return Result<*Conn>.error(rRes.error());
+        }
+        chunk := rRes.unwrap();
+        if (len(chunk) == 0) {
+            tr.closeFn().await();
+            return Result<*Conn>.error("ws: EOF during upgrade handshake");
+        }
+        buf += chunk;
+        headEnd = findHeaderEndBytes(buf);
+    }
+
+    reqRes := parseStandaloneUpgradeRequest(buf[:headEnd] -> string);
+    if (reqRes.hasError()) {
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error(reqRes.error());
+    }
+    req := reqRes.unwrap();
+    req.RemoteAddr = tr.remoteAddr;
+    req.TLS = tr.tls;
+
+    if (req.Method != http.MethodGet) {
+        _ = writeWithDeadline(tr, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error("ws: method must be GET");
+    }
+    if (req.Proto != "HTTP/1.1" ||
+        !headerContainsToken(req.Header, "Connection", "upgrade") ||
+        !headerContainsToken(req.Header, "Upgrade", "websocket")) {
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error(ErrBadHandshake);
+    }
+    if (trimWS(req.Header.Get("Sec-WebSocket-Version")) != "13") {
+        _ = writeWithDeadline(tr, "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error("ws: unsupported Sec-WebSocket-Version");
+    }
+    key := trimWS(req.Header.Get("Sec-WebSocket-Key"));
+    if (!isValidWebSocketKey(key)) {
+        _ = writeWithDeadline(tr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error("ws: invalid Sec-WebSocket-Key");
+    }
+    if (!checkOriginCopy(req, opts)) {
+        _ = writeWithDeadline(tr, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n" -> []i8, deadline).await();
+        tr.closeFn().await();
+        return Result<*Conn>.error("ws: origin not allowed");
+    }
+
+    clientProtos := splitCommaTokens(req.Header.Values("Sec-WebSocket-Protocol"));
+    subproto := negotiateSubprotocolCopy(clientProtos, opts);
+    deflateCfg, deflateHdr := negotiateServerDeflateCopy(req.Header, opts);
+    acceptKey := computeAcceptKey(key);
+
+    resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: " + acceptKey + "\r\n";
+    if (subproto != "") resp += "Sec-WebSocket-Protocol: " + subproto + "\r\n";
+    if (deflateHdr != "") resp += "Sec-WebSocket-Extensions: " + deflateHdr + "\r\n";
+    hdrKeys := opts.Header.Keys();
+    for (ki := 0; ki < len(hdrKeys); ki++) {
+        k := hdrKeys[ki];
+        if (isReservedUpgradeHeader(k)) continue;
+        vals := opts.Header.Values(k);
+        for (vi := 0; vi < len(vals); vi++) {
+            if (isValidToken(k) && isValidHeaderLineValue(vals[vi])) {
+                resp += k + ": " + vals[vi] + "\r\n";
+            }
+        }
+    }
+    resp += "\r\n";
+
+    wRes := writeWithDeadline(tr, resp -> []i8, deadline).await();
+    if (wRes.hasError()) {
+        tr.closeFn().await();
+        return Result<*Conn>.error(wRes.error());
+    }
+
+    leftover := headEnd + 4 < len(buf) ? buf[headEnd + 4:] : []i8{};
+    conn := newConn(
+        tr, true, subproto, deflateCfg,
+        opts.MaxMessageBytes, opts.MaxFrameBytes,
+        !opts.DisableAutoPong, leftover
+    );
+    return Result<*Conn>.value(conn);
+}
+
+// Accept performs a standalone HTTP/1.1 WebSocket server handshake directly
+// over a raw net.TcpStream without requiring http.Server.
+func Accept(stream net.TcpStream, opts UpgradeOptions) Future<Result<*Conn>> {
+    tr := transportFromTcpStream(stream);
+    deadline := opts.HandshakeTimeout > 0 ? (time.Monotonic() + opts.HandshakeTimeout) : 0;
+    return acceptTransportAsync(tr, opts, deadline);
+}

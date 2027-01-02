@@ -1,0 +1,933 @@
+@target(native)
+package ws;
+
+import "asyncio";
+import "mem";
+import "net";
+import "net/http";
+import "runtime";
+import "unicode/utf8";
+
+// ---- Async Write Lock (non-blocking coroutine mutex) ----
+
+struct asyncWriteLock {
+    mu runtime.FastMutex;
+    locked bool;
+    waiters []Waker;
+}
+
+func newAsyncWriteLock() *asyncWriteLock {
+    l := new(asyncWriteLock);
+    l.waiters = []Waker{};
+    return l;
+}
+
+func (l *asyncWriteLock) destroy() {
+    if (l == zero(*asyncWriteLock)) return;
+    l.mu.Destroy();
+    free(l);
+}
+
+struct writeLockFuture {
+    lock *asyncWriteLock;
+}
+
+func (f *writeLockFuture) poll(cx *Context) Poll<void> {
+    l := f.lock;
+    l.mu.Lock();
+    if (!l.locked) {
+        l.locked = true;
+        l.mu.Unlock();
+        return Poll<void>.ready;
+    }
+    wk := cx.Waker();
+    wkKey := wk.data -> int;
+    found := false;
+    for (i := 0; i < len(l.waiters); i++) {
+        if ((l.waiters[i].data -> int) == wkKey) {
+            l.waiters[i] = wk;
+            found = true;
+            break;
+        }
+    }
+    if (!found) l.waiters.append(wk);
+    l.mu.Unlock();
+    return Poll<void>.pending;
+}
+
+func (l *asyncWriteLock) acquire() Future<void> {
+    return writeLockFuture{lock: l};
+}
+
+func (l *asyncWriteLock) release() {
+    l.mu.Lock();
+    l.locked = false;
+    toWake := l.waiters;
+    l.waiters = []Waker{};
+    l.mu.Unlock();
+    // Wake all queued waiters so a cancelled/dropped waiter cannot deadlock
+    // subsequent live writers.
+    for (i := 0; i < len(toWake); i++) {
+        toWake[i].wake();
+    }
+}
+
+// ---- Transport Abstraction ----
+
+struct wsTransport {
+    readFn func(int) Future<Result<[]i8>>;
+    readTimeoutFn func(int, int) Future<Result<[]i8>>;
+    writeFn func([]i8) Future<Result<int>>;
+    writeTimeoutFn func([]i8, int) Future<Result<int>>;
+    closeFn func() Future<void>;
+    shutdownFn func();
+    onDestroyFn func();
+    hasOnDestroy bool;
+    hasDirectTcp bool;
+    directTcp net.TcpStream;
+    remoteAddr string;
+    tls Optional<http.ConnectionState>;
+}
+
+async func tcpStreamCloseAsync(s net.TcpStream) {
+    s.Close();
+}
+
+async func tcpReadTimeoutAsync(s net.TcpStream, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (timeoutNs <= 0) return s.Read(maxBytes).await();
+    r := asyncio.Timeout<Result<[]i8>>(timeoutNs, s.Read(maxBytes)).await();
+    if (r.hasError()) return Result<[]i8>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
+async func tcpWriteTimeoutAsync(s net.TcpStream, data []i8, timeoutNs int) Result<int> {
+    if (timeoutNs <= 0) return s.Write(data).await();
+    r := asyncio.Timeout<Result<int>>(timeoutNs, s.Write(data)).await();
+    if (r.hasError()) return Result<int>.error("ws: handshake timeout exceeded");
+    return r.unwrap();
+}
+
+func transportFromTcpStream(stream net.TcpStream) wsTransport {
+    s := stream;
+    return wsTransport{
+        readFn: func(maxBytes int) Future<Result<[]i8>> { return s.Read(maxBytes); },
+        readTimeoutFn: func(maxBytes int, timeoutNs int) Future<Result<[]i8>> { return tcpReadTimeoutAsync(s, maxBytes, timeoutNs); },
+        writeFn: func(data []i8) Future<Result<int>> { return s.Write(data); },
+        writeTimeoutFn: func(data []i8, timeoutNs int) Future<Result<int>> { return tcpWriteTimeoutAsync(s, data, timeoutNs); },
+        closeFn: func() Future<void> { return tcpStreamCloseAsync(s); },
+        shutdownFn: func() { s.Shutdown(); },
+        hasDirectTcp: true,
+        directTcp: stream,
+        remoteAddr: stream.RemoteAddr(),
+        tls: .none
+    };
+}
+
+async func upgradedConnCloseOnlyAsync(up *http.UpgradedConn) {
+    up.Close().await();
+}
+
+func transportFromUpgradedConn(u *http.UpgradedConn, ownsConn bool) wsTransport {
+    _ = ownsConn;
+    up := u;
+    return wsTransport{
+        readFn: func(maxBytes int) Future<Result<[]i8>> { return up.Read(maxBytes); },
+        readTimeoutFn: func(maxBytes int, timeoutNs int) Future<Result<[]i8>> { return up.ReadWithTimeout(maxBytes, timeoutNs); },
+        writeFn: func(data []i8) Future<Result<int>> { return up.Write(data); },
+        writeTimeoutFn: func(data []i8, timeoutNs int) Future<Result<int>> { return up.WriteWithTimeout(data, timeoutNs); },
+        closeFn: func() Future<void> { return upgradedConnCloseOnlyAsync(up); },
+        shutdownFn: func() { up.Shutdown(); },
+        remoteAddr: u.RemoteAddr(),
+        tls: u.TLS()
+    };
+}
+
+// ---- WebSocket Connection ----
+
+// Conn represents an established RFC 6455 WebSocket connection (over HTTP/1.1
+// Upgrade or HTTP/2 Extended CONNECT).
+//
+// Concurrency: at most one coroutine should call ReadMessage at a time.
+// Concurrent writes (WriteMessage, WriteText, WriteBinary, Ping, Pong, Close)
+// are serialized internally so frames never interleave on the wire.
+struct Conn {
+    @private transport wsTransport;
+    @private hasDirectTcp bool;
+    @private directTcp net.TcpStream;
+    @private ownedUp *http.UpgradedConn;
+    @private isServer bool;
+    @private subprotocol string;
+    @private deflate DeflateConfig;
+    @private inflater flateInflater;
+    @private deflater flateDeflater;
+    @private maxMessageBytes int;
+    @private maxFrameBytes int;
+    @private autoPong bool;
+    @private readBuf []i8;
+    @private readOff int;
+    @private readEnd int;
+    @private writeBuf []i8;
+    @private inFrag bool;
+    @private fragOpcode u8;
+    @private fragCompressed bool;
+    @private fragAccum []i8;
+    @private writeLock *asyncWriteLock;
+    @private stateMu runtime.FastMutex;
+    @private closed bool;
+    @private transportClosed bool;
+    @private closeSent bool;
+    @private closeReceived bool;
+}
+
+func newConn(
+    transport wsTransport,
+    isServer bool,
+    subprotocol string,
+    deflate DeflateConfig,
+    maxMessageBytes int,
+    maxFrameBytes int,
+    autoPong bool,
+    initialBytes []i8
+) *Conn {
+    c := new(Conn);
+    c.transport = transport;
+    c.hasDirectTcp = transport.hasDirectTcp;
+    c.directTcp = transport.directTcp;
+    c.isServer = isServer;
+    c.subprotocol = subprotocol;
+    c.deflate = deflate;
+    if (deflate.Enabled) {
+        if (isServer) {
+            c.inflater = newFlateInflater(deflate.ClientMaxWindowBits, deflate.ClientNoContextTakeover);
+            c.deflater = newFlateDeflater(deflate.ServerMaxWindowBits, deflate.ServerNoContextTakeover);
+        } else {
+            c.inflater = newFlateInflater(deflate.ServerMaxWindowBits, deflate.ServerNoContextTakeover);
+            c.deflater = newFlateDeflater(deflate.ClientMaxWindowBits, deflate.ClientNoContextTakeover);
+        }
+    }
+    msgLim := effectiveMaxMessageBytes(maxMessageBytes);
+    c.maxMessageBytes = msgLim;
+    c.maxFrameBytes = effectiveMaxFrameBytes(maxFrameBytes, msgLim);
+    c.autoPong = autoPong;
+    c.readBuf = initialBytes;
+    c.readOff = 0;
+    c.readEnd = len(initialBytes);
+    c.writeBuf = []i8{};
+    c.writeLock = newAsyncWriteLock();
+    return c;
+}
+
+// Subprotocol returns the negotiated WebSocket subprotocol, or "".
+func (c *Conn) Subprotocol() string {
+    if (c == zero(*Conn)) return "";
+    return c.subprotocol;
+}
+
+// RemoteAddr returns the remote peer address, or "" if unknown.
+func (c *Conn) RemoteAddr() string {
+    if (c == zero(*Conn)) return "";
+    return c.transport.remoteAddr;
+}
+
+// TLS returns the negotiated TLS connection state, if running over wss://.
+func (c *Conn) TLS() Optional<http.ConnectionState> {
+    if (c == zero(*Conn)) return .none;
+    return c.transport.tls;
+}
+
+// CompressionEnabled reports whether permessage-deflate (RFC 7692) was negotiated.
+func (c *Conn) CompressionEnabled() bool {
+    if (c == zero(*Conn)) return false;
+    return c.deflate.Enabled;
+}
+
+// IsClosed reports whether the connection has been closed.
+func (c *Conn) IsClosed() bool {
+    if (c == zero(*Conn)) return true;
+    c.stateMu.Lock();
+    v := c.closed;
+    c.stateMu.Unlock();
+    return v;
+}
+
+func (c *Conn) markClosed() bool {
+    c.stateMu.Lock();
+    wasClosed := c.closed;
+    c.closed = true;
+    c.stateMu.Unlock();
+    return !wasClosed;
+}
+
+// CloseNow immediately marks the connection closed and wakes blocked I/O
+// without waiting for a Close handshake. Safe to call multiple times.
+func (c *Conn) CloseNow() {
+    if (c == zero(*Conn)) return;
+    if (c.markClosed()) {
+        c.transport.shutdownFn();
+    }
+}
+
+async func connCloseAsync(c *Conn) {
+    if (c == zero(*Conn)) return;
+    c.stateMu.Lock();
+    c.closed = true;
+    alreadyClosed := c.transportClosed;
+    c.stateMu.Unlock();
+    if (!alreadyClosed) {
+        c.transport.closeFn().await();
+        c.stateMu.Lock();
+        c.transportClosed = true;
+        c.stateMu.Unlock();
+    }
+}
+
+// Free releases the memory and synchronization resources of a closed *Conn
+// returned by Dial, DialWith, or Accept. Do not call Free on a *Conn borrowed
+// from Upgrade or AcceptHTTP2 callbacks (the server frees those automatically).
+// Ensure Close() has completed and no concurrent ReadMessage/Write calls remain
+// before calling Free().
+func (c *Conn) Free() {
+    c.destroy();
+}
+
+func (c *Conn) destroy() {
+    if (c == zero(*Conn)) return;
+    if (c.transport.hasOnDestroy) {
+        c.transport.onDestroyFn();
+    }
+    if (c.ownedUp != zero(*http.UpgradedConn)) {
+        c.ownedUp.Free();
+        c.ownedUp = zero(*http.UpgradedConn);
+    }
+    if (c.writeLock != zero(*asyncWriteLock)) {
+        c.writeLock.destroy();
+        c.writeLock = zero(*asyncWriteLock);
+    }
+    c.stateMu.Destroy();
+    free(c);
+}
+
+// ---- Low-level Buffered Frame Reader ----
+
+// wsIoBudgetFuture enforces cooperative per-poll I/O budgeting on direct-TCP
+// non-blocking TryReadInto / TryWriteBuf fast paths (zero heap allocation).
+struct wsIoBudgetFuture {}
+
+func (f *wsIoBudgetFuture) poll(cx *Context) Poll<void> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<void>.pending;
+    }
+    cx.ioCalls++;
+    return Poll<void>.ready;
+}
+
+func (c *Conn) bufferedLen() int {
+    return c.readEnd - c.readOff;
+}
+
+func (c *Conn) compactBuf() {
+    if (c.hasDirectTcp) {
+        if (c.readOff >= c.readEnd) {
+            c.readOff = 0;
+            c.readEnd = 0;
+            if (len(c.readBuf) > 262144) c.readBuf = []i8{};
+        }
+        return;
+    }
+    if (c.readOff == 0) return;
+    rem := c.readEnd - c.readOff;
+    if (rem <= 0) {
+        c.readBuf = []i8{};
+        c.readOff = 0;
+        c.readEnd = 0;
+        return;
+    }
+    if (c.readOff >= 4096 && c.readOff * 2 >= c.readEnd) {
+        c.readBuf = c.readBuf[c.readOff:c.readEnd];
+        c.readOff = 0;
+        c.readEnd = len(c.readBuf);
+    }
+}
+
+async func connEnsureBytes(c *Conn, need int) Result<bool> {
+    if (c.hasDirectTcp) {
+        for (c.bufferedLen() < need) {
+            if (c.IsClosed()) return Result<bool>.error(ErrClosed);
+            rem := c.readEnd - c.readOff;
+            if (rem == 0) {
+                c.readOff = 0;
+                c.readEnd = 0;
+            }
+            if (len(c.readBuf) < need || len(c.readBuf) < 16384) {
+                targetCap := need;
+                if (targetCap < 16384) targetCap = 16384;
+                if (len(c.readBuf) > 0 && targetCap < 131072) targetCap = 131072;
+                newBuf := allocI8(targetCap);
+                if (rem > 0) {
+                    mem.Copy(((c.readBuf.data -> uint) + (c.readOff -> uint)) -> (*const void), newBuf.data -> (*void), rem);
+                }
+                c.readBuf = newBuf;
+                c.readOff = 0;
+                c.readEnd = rem;
+            } else if (len(c.readBuf) - c.readEnd < need - rem) {
+                // Shift unread prefix left to offset 0 (dst < src is forward-safe).
+                if (rem > 0 && c.readOff > 0) {
+                    mem.Copy(((c.readBuf.data -> uint) + (c.readOff -> uint)) -> (*const void), c.readBuf.data -> (*void), rem);
+                }
+                c.readOff = 0;
+                c.readEnd = rem;
+            }
+            bf := wsIoBudgetFuture{};
+            bf.await();
+            dstPtr := ((c.readBuf.data -> uint) + (c.readEnd -> uint)) -> (buffer<i8>);
+            space := len(c.readBuf) - c.readEnd;
+            n, wb, errMsg := c.directTcp.TryReadInto(dstPtr, space);
+            if (errMsg != "") return Result<bool>.error(errMsg);
+            if (!wb) {
+                if (n == 0) return Result<bool>.error("ws: unexpected EOF");
+                c.readEnd += n;
+                continue;
+            }
+            rf := c.directTcp.ReadIntoDirect(dstPtr, space);
+            rRes := rf.await();
+            if (rRes.hasError()) return Result<bool>.error(rRes.error());
+            n2 := rRes.unwrap();
+            if (n2 == 0) return Result<bool>.error("ws: unexpected EOF");
+            c.readEnd += n2;
+        }
+        return Result<bool>.value(true);
+    }
+
+    for (c.bufferedLen() < need) {
+        if (c.IsClosed()) return Result<bool>.error(ErrClosed);
+        want := need - c.bufferedLen();
+        if (want < 16384) want = 16384;
+        if (want > 131072) want = 131072;
+        chunkRes := c.transport.readFn(want).await();
+        if (chunkRes.hasError()) return Result<bool>.error(chunkRes.error());
+        chunk := chunkRes.unwrap();
+        if (len(chunk) == 0) return Result<bool>.error("ws: unexpected EOF");
+        if (c.readOff >= c.readEnd) {
+            c.readBuf = chunk;
+            c.readOff = 0;
+            c.readEnd = len(chunk);
+        } else {
+            c.compactBuf();
+            c.readBuf += chunk;
+            c.readEnd = len(c.readBuf);
+        }
+    }
+    return Result<bool>.value(true);
+}
+
+// ---- Serialized Frame Writer ----
+
+wsWriteCleanupTag: const int = (7 << 60) | (2 << 56);
+wsWriteCleanupMask: const int = (1 << 56) - 1;
+wsWriteCleanupMu: runtime.FastMutex;
+nextWsWriteCleanupId: int = 1;
+wsPendingWrites: map[int]*Conn;
+wsPendingWritesInit: bool = false;
+
+func registerPendingWsWrite(c *Conn) int {
+    wsWriteCleanupMu.Lock();
+    if (!wsPendingWritesInit) {
+        wsPendingWrites = map[int]*Conn{};
+        wsPendingWritesInit = true;
+    }
+    id := nextWsWriteCleanupId;
+    nextWsWriteCleanupId++;
+    key := wsWriteCleanupTag | (id & wsWriteCleanupMask);
+    wsPendingWrites[key] = c;
+    wsWriteCleanupMu.Unlock();
+    return key;
+}
+
+func cancelWsWriteOp(key int) {
+    wsWriteCleanupMu.Lock();
+    if (!wsPendingWritesInit) {
+        wsWriteCleanupMu.Unlock();
+        return;
+    }
+    c, ok := wsPendingWrites[key];
+    if (ok) delete(wsPendingWrites, key);
+    wsWriteCleanupMu.Unlock();
+    if (ok && c != zero(*Conn)) {
+        // Cancellation mid-write may leave a partial frame on the wire; abort
+        // the transport before releasing writeLock so no subsequent writer can
+        // interleave onto a corrupted stream.
+        c.CloseNow();
+        c.writeLock.release();
+    }
+}
+
+struct wsGuardedWriteFuture {
+    fut Future<Result<int>>;
+    c *Conn;
+    cancelKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *wsGuardedWriteFuture) poll(cx *Context) Poll<Result<bool>> {
+    polledOk := false;
+    defer func() {
+        if (!polledOk && f.cancelKey == 0) {
+            f.c.CloseNow();
+            f.c.writeLock.release();
+        }
+    }();
+    res := f.fut.poll(cx);
+    polledOk = true;
+    match (res) {
+        Poll<Result<int>>.ready(wRes) => {
+            if (f.hasWaker) {
+                runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+                f.hasWaker = false;
+            }
+            stillOwned := true;
+            if (f.cancelKey != 0) {
+                wsWriteCleanupMu.Lock();
+                _, ok := wsPendingWrites[f.cancelKey];
+                if (ok) delete(wsPendingWrites, f.cancelKey);
+                wsWriteCleanupMu.Unlock();
+                f.cancelKey = 0;
+                stillOwned = ok;
+            }
+            if (!stillOwned) {
+                return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
+            }
+            if (len(f.c.writeBuf) > 262144) f.c.writeBuf = []i8{};
+            f.c.writeLock.release();
+            if (wRes.hasError()) return Poll<Result<bool>>.ready(Result<bool>.error(wRes.error()));
+            return Poll<Result<bool>>.ready(Result<bool>.value(true));
+        }
+        Poll<Result<int>>.pending => {}
+    }
+    // Lazily register waker cleanup only when the transport write actually
+    // suspends (zero global mutex or cleanup overhead on immediate writes).
+    wk := cx.Waker();
+    if ((wk.data -> int) != 0) {
+        if (f.cancelKey == 0) {
+            f.cancelKey = registerPendingWsWrite(f.c);
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelWsWriteOp(key); });
+        } else if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+            if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            wsWriteCleanupMu.Lock();
+            _, alive := wsPendingWrites[f.cancelKey];
+            wsWriteCleanupMu.Unlock();
+            if (!alive) {
+                f.hasWaker = false;
+                f.cancelKey = 0;
+                return Poll<Result<bool>>.ready(Result<bool>.error(ErrClosed));
+            }
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelWsWriteOp(key); });
+        }
+    }
+    return Poll<Result<bool>>.pending;
+}
+
+// tryWriteUnmaskedDirect attempts a zero-copy vectored sendmsg of an unmasked
+// frame on plain TCP. Returns (remLen, errMsg):
+//   - remLen == 0, errMsg == "": entire frame written immediately.
+//   - remLen > 0, errMsg == "": unwritten tail copied into c.writeBuf[:remLen].
+func tryWriteUnmaskedDirect(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) (int, string) {
+    hdrBuf: [14]i8;
+    emptyMask: [4]u8;
+    plen := len(payload);
+    hdrLen := encodeFrameHeader(&hdrBuf, fin, rsv1, opcode, false, emptyMask, plen);
+    total := hdrLen + plen;
+    nw := 0;
+    wb := false;
+    errMsg := "";
+    if (plen == 0) {
+        nw, wb, errMsg = c.directTcp.TryWriteBuf(hdrBuf.data -> (buffer<const i8>), hdrLen);
+    } else {
+        nw, wb, errMsg = c.directTcp.TryWrite2Buf(hdrBuf.data -> (buffer<const i8>), hdrLen, payload.data -> (buffer<const i8>), plen);
+    }
+    if (errMsg != "") return 0, errMsg;
+    if (!wb && nw == total) return 0, "";
+    remLen := total - nw;
+    if (len(c.writeBuf) < remLen) c.writeBuf = allocI8(remLen);
+    if (nw < hdrLen) {
+        hRem := hdrLen - nw;
+        mem.Copy(((hdrBuf.data -> uint) + (nw -> uint)) -> (*const void), c.writeBuf.data -> (*void), hRem);
+        if (plen > 0) {
+            mem.Copy(payload.data -> (*const void), ((c.writeBuf.data -> uint) + (hRem -> uint)) -> (*void), plen);
+        }
+    } else {
+        pOff := nw - hdrLen;
+        mem.Copy(((payload.data -> uint) + (pOff -> uint)) -> (*const void), c.writeBuf.data -> (*void), remLen);
+    }
+    return remLen, "";
+}
+
+async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payload []i8) Result<bool> {
+    if (c.IsClosed()) {
+        c.writeLock.release();
+        return Result<bool>.error(ErrClosed);
+    }
+    masked := !c.isServer;
+    maskKey: [4]u8;
+    if (masked) {
+        kRes := randomMaskKey();
+        if (kRes.hasError()) {
+            c.writeLock.release();
+            return Result<bool>.error(kRes.error());
+        }
+        maskKey = kRes.unwrap();
+    }
+    if (c.hasDirectTcp) {
+        if (!masked) {
+            remLen, errMsg := tryWriteUnmaskedDirect(c, fin, rsv1, opcode, payload);
+            if (errMsg != "") {
+                c.writeLock.release();
+                return Result<bool>.error(errMsg);
+            }
+            if (remLen == 0) {
+                c.writeLock.release();
+                return Result<bool>.value(true);
+            }
+            gf := wsGuardedWriteFuture{
+                fut: c.directTcp.Write(c.writeBuf[:remLen]),
+                c: c,
+                cancelKey: 0
+            };
+            return gf.await();
+        }
+        wire := encodeFrameInto(&c.writeBuf, fin, rsv1, opcode, true, maskKey, payload);
+        nw, wb, errMsg := c.directTcp.TryWriteBuf(wire.data -> (buffer<const i8>), len(wire));
+        if (errMsg != "") {
+            if (len(c.writeBuf) > 262144) c.writeBuf = []i8{};
+            c.writeLock.release();
+            return Result<bool>.error(errMsg);
+        }
+        if (!wb && nw == len(wire)) {
+            if (len(c.writeBuf) > 262144) c.writeBuf = []i8{};
+            c.writeLock.release();
+            return Result<bool>.value(true);
+        }
+        gf := wsGuardedWriteFuture{
+            fut: c.directTcp.Write(wire[nw:]),
+            c: c,
+            cancelKey: 0
+        };
+        return gf.await();
+    }
+    wire := encodeFrameInto(&c.writeBuf, fin, rsv1, opcode, masked, maskKey, payload);
+    gf := wsGuardedWriteFuture{
+        fut: c.transport.writeFn(wire),
+        c: c,
+        cancelKey: 0
+    };
+    return gf.await();
+}
+
+async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
+    if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
+    payloadRes := encodeClosePayload(code, reason);
+    if (payloadRes.hasError()) {
+        return Result<bool>.error(payloadRes.error());
+    }
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
+    }
+    c.writeLock.acquire().await();
+
+    c.stateMu.Lock();
+    alreadySent := c.closeSent || c.closed;
+    if (!alreadySent) c.closeSent = true;
+    c.stateMu.Unlock();
+    if (alreadySent) {
+        c.writeLock.release();
+        return Result<bool>.value(true);
+    }
+
+    return connWriteFrameGuarded(c, true, false, opcodeClose, payloadRes.unwrap()).await();
+}
+
+async func connFailProtocol(c *Conn, closeCode int, errMsg string) {
+    _ = connSendCloseOnce(c, closeCode, "").await();
+    connCloseAsync(c).await();
+    _ = errMsg;
+}
+
+// ---- Public Write API ----
+
+async func connWriteDataAsync(c *Conn, opcode u8, payload []i8) Result<bool> {
+    if (c == zero(*Conn) || c.IsClosed()) return Result<bool>.error(ErrClosed);
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
+    }
+    c.writeLock.acquire().await();
+
+    c.stateMu.Lock();
+    cantSend := c.closed || c.closeSent;
+    c.stateMu.Unlock();
+    if (cantSend) {
+        c.writeLock.release();
+        return Result<bool>.error(ErrClosed);
+    }
+
+    rsv1 := false;
+    wirePayload := payload;
+    if (c.deflate.Enabled && len(payload) > 0) {
+        wirePayload = c.deflater.deflateMessage(payload);
+        rsv1 = true;
+    }
+    return connWriteFrameGuarded(c, true, rsv1, opcode, wirePayload).await();
+}
+
+async func connWriteControlAsync(c *Conn, opcode u8, payload []i8) Result<bool> {
+    if (c == zero(*Conn) || c.IsClosed()) return Result<bool>.error(ErrClosed);
+    if (len(payload) > MaxControlPayloadBytes) {
+        return Result<bool>.error("ws: control frame payload exceeds 125 bytes");
+    }
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
+    }
+    c.writeLock.acquire().await();
+
+    c.stateMu.Lock();
+    cantSend := c.closed || c.closeSent;
+    c.stateMu.Unlock();
+    if (cantSend) {
+        c.writeLock.release();
+        return Result<bool>.error(ErrClosed);
+    }
+
+    return connWriteFrameGuarded(c, true, false, opcode, payload).await();
+}
+
+// WriteText sends a UTF-8 text message asynchronously.
+func (c *Conn) WriteText(text string) Future<Result<bool>> {
+    return connWriteDataAsync(c, opcodeText, text -> []i8);
+}
+
+// WriteBinary sends a binary message asynchronously.
+func (c *Conn) WriteBinary(data []i8) Future<Result<bool>> {
+    return connWriteDataAsync(c, opcodeBinary, data);
+}
+
+// Ping sends a Ping control frame (payload at most 125 bytes).
+func (c *Conn) Ping(data []i8) Future<Result<bool>> {
+    return connWriteControlAsync(c, opcodePing, data);
+}
+
+// Pong sends a Pong control frame (payload at most 125 bytes).
+func (c *Conn) Pong(data []i8) Future<Result<bool>> {
+    return connWriteControlAsync(c, opcodePong, data);
+}
+
+async func connCloseHandshakeAsync(c *Conn, code int, reason string) Result<bool> {
+    if (c == zero(*Conn)) return Result<bool>.error(ErrClosed);
+    if (encodeClosePayload(code, reason).hasError()) {
+        return Result<bool>.error(encodeClosePayload(code, reason).error());
+    }
+    res := connSendCloseOnce(c, code, reason).await();
+    connCloseAsync(c).await();
+    return res;
+}
+
+// Close sends a Close control frame with the given RFC 6455 status code and
+// UTF-8 reason, then closes the underlying transport.
+func (c *Conn) Close(code int, reason string) Future<Result<bool>> {
+    return connCloseHandshakeAsync(c, code, reason);
+}
+
+// WriteMessage sends any Message variant asynchronously.
+func (c *Conn) WriteMessage(msg Message) Future<Result<bool>> {
+    match (msg) {
+        Message.Text(s) => { return c.WriteText(s); }
+        Message.Binary(b) => { return c.WriteBinary(b); }
+        Message.Ping(p) => { return c.Ping(p); }
+        Message.Pong(p) => { return c.Pong(p); }
+        Message.Close(code, reason) => { return c.Close(code, reason); }
+    }
+}
+
+// ---- Public Read API ----
+
+async func connReadMessageAsync(c *Conn) Result<Message> {
+    if (c == zero(*Conn) || c.IsClosed()) return Result<Message>.error(ErrClosed);
+
+    for (;;) {
+        // Parse frame header incrementally.
+        hdr: frameHeader;
+        for (;;) {
+            if (c.bufferedLen() < 2) {
+                ens := connEnsureBytes(c, 2).await();
+                if (ens.hasError()) {
+                    connCloseAsync(c).await();
+                    return Result<Message>.error(ens.error());
+                }
+            }
+            h, needMore, errCode, errMsg := decodeFrameHeader(
+                c.readBuf, c.readOff, c.readEnd,
+                c.isServer, c.deflate.Enabled, c.maxFrameBytes
+            );
+            if (errCode != 0) {
+                connFailProtocol(c, errCode, errMsg).await();
+                return Result<Message>.error(errMsg);
+            }
+            if (needMore > 0) {
+                ens := connEnsureBytes(c, c.bufferedLen() + needMore).await();
+                if (ens.hasError()) {
+                    connCloseAsync(c).await();
+                    return Result<Message>.error(ens.error());
+                }
+                continue;
+            }
+            hdr = h;
+            break;
+        }
+
+        // Wait for header + payload before advancing c.readOff so outer
+        // cancellation during payload reading leaves the cursor at the header.
+        if (hdr.payloadLen < 0 || hdr.payloadLen > 9223372036854775807 - hdr.headerLen) {
+            connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
+            return Result<Message>.error(ErrMessageTooBig);
+        }
+        if (hdr.payloadLen > 0) {
+            ens := connEnsureBytes(c, hdr.headerLen + hdr.payloadLen).await();
+            if (ens.hasError()) {
+                connCloseAsync(c).await();
+                return Result<Message>.error(ens.error());
+            }
+        }
+        c.readOff += hdr.headerLen;
+        payload: []i8;
+        if (c.hasDirectTcp) {
+            payload = copyPayloadBytes(c.readBuf, c.readOff, hdr.payloadLen, hdr.masked, hdr.maskKey);
+            c.readOff += hdr.payloadLen;
+            c.compactBuf();
+        } else {
+            payload = hdr.payloadLen > 0 ? c.readBuf[c.readOff:c.readOff + hdr.payloadLen] : []i8{};
+            c.readOff += hdr.payloadLen;
+            c.compactBuf();
+            if (hdr.masked && len(payload) > 0) {
+                payload = maskBytes(payload, hdr.maskKey);
+            }
+        }
+
+        // Control frames may be interleaved mid-message (§5.4).
+        if (isControlOpcode(hdr.opcode)) {
+            if (hdr.opcode == opcodePing) {
+                if (c.autoPong) {
+                    _ = c.Pong(payload).await();
+                    continue;
+                }
+                return Result<Message>.value(Message.Ping(payload));
+            }
+            if (hdr.opcode == opcodePong) {
+                return Result<Message>.value(Message.Pong(payload));
+            }
+            if (hdr.opcode == opcodeClose) {
+                code, reason, errCode, errMsg := decodeClosePayload(payload);
+                if (errCode != 0) {
+                    connFailProtocol(c, errCode, errMsg).await();
+                    return Result<Message>.error(errMsg);
+                }
+                c.stateMu.Lock();
+                c.closeReceived = true;
+                c.stateMu.Unlock();
+                echoCode := code == CloseNoStatusReceived ? CloseNormalClosure : code;
+                _ = connSendCloseOnce(c, echoCode, "").await();
+                connCloseAsync(c).await();
+                return Result<Message>.value(Message.Close(code, reason));
+            }
+            connFailProtocol(c, CloseProtocolError, ErrProtocol).await();
+            return Result<Message>.error(ErrProtocol);
+        }
+
+        // Data frame (Text, Binary, or Continuation).
+        // MaxMessageBytes bounds the decoded message size. For compressed
+        // messages (RSV1=1), allow a small wire overhead (1024 bytes) for
+        // incompressible inputs before inflation enforces MaxMessageBytes.
+        if (hdr.opcode == opcodeContinuation) {
+            if (!c.inFrag) {
+                connFailProtocol(c, CloseProtocolError, "ws: unexpected continuation frame").await();
+                return Result<Message>.error("ws: unexpected continuation frame");
+            }
+            if (hdr.rsv1) {
+                connFailProtocol(c, CloseProtocolError, "ws: RSV1 set on continuation frame").await();
+                return Result<Message>.error("ws: RSV1 set on continuation frame");
+            }
+            wireLimit := c.maxMessageBytes > 0 ? (c.fragCompressed ? (c.maxMessageBytes + 1024) : c.maxMessageBytes) : 0;
+            if (wireLimit > 0 && len(c.fragAccum) + len(payload) > wireLimit) {
+                connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
+                return Result<Message>.error(ErrMessageTooBig);
+            }
+            if (len(payload) > 0) c.fragAccum += payload;
+            if (!hdr.fin) continue;
+        } else {
+            if (c.inFrag) {
+                connFailProtocol(c, CloseProtocolError, "ws: expected continuation frame").await();
+                return Result<Message>.error("ws: expected continuation frame");
+            }
+            wireLimit := c.maxMessageBytes > 0 ? (hdr.rsv1 ? (c.maxMessageBytes + 1024) : c.maxMessageBytes) : 0;
+            if (wireLimit > 0 && len(payload) > wireLimit) {
+                connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
+                return Result<Message>.error(ErrMessageTooBig);
+            }
+            if (!hdr.fin) {
+                c.inFrag = true;
+                c.fragOpcode = hdr.opcode;
+                c.fragCompressed = hdr.rsv1;
+                c.fragAccum = payload;
+                continue;
+            }
+            c.fragOpcode = hdr.opcode;
+            c.fragCompressed = hdr.rsv1;
+            c.fragAccum = payload;
+        }
+
+        // Complete data message assembled; reset fragmentation state on Conn.
+        finalOpcode := c.fragOpcode;
+        finalCompressed := c.fragCompressed;
+        finalData := c.fragAccum;
+        c.inFrag = false;
+        c.fragOpcode = 0;
+        c.fragCompressed = false;
+        c.fragAccum = []i8{};
+
+        if (finalCompressed) {
+            infRes, tooBig := c.inflater.inflateMessage(finalData, c.maxMessageBytes);
+            if (infRes.hasError()) {
+                failCode := tooBig ? CloseMessageTooBig : CloseInvalidPayload;
+                connFailProtocol(c, failCode, infRes.error()).await();
+                return Result<Message>.error(infRes.error());
+            }
+            finalData = infRes.unwrap();
+        }
+
+        if (finalOpcode == opcodeText) {
+            text := finalData -> string;
+            if (!utf8.Valid(text)) {
+                connFailProtocol(c, CloseInvalidPayload, ErrInvalidUTF8).await();
+                return Result<Message>.error(ErrInvalidUTF8);
+            }
+            return Result<Message>.value(Message.Text(text));
+        }
+        return Result<Message>.value(Message.Binary(finalData));
+    }
+}
+
+// ReadMessage reads the next complete WebSocket message asynchronously.
+// Fragmented messages are reassembled, permessage-deflate payloads are
+// decompressed, Text and Close reasons are validated as UTF-8, and Ping frames
+// are automatically answered with Pong unless DisableAutoPong is set.
+func (c *Conn) ReadMessage() Future<Result<Message>> {
+    return connReadMessageAsync(c);
+}

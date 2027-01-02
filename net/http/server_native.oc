@@ -14,6 +14,7 @@ import "time";
 struct muxLock { m runtime.FastMutex; }
 func (l *muxLock) lock() { l.m.Lock(); }
 func (l *muxLock) unlock() { l.m.Unlock(); }
+func (l *muxLock) destroy() { l.m.Destroy(); }
 
 // ---- Striped RW Lock for Low-Contention Router Lookups ----
 
@@ -387,6 +388,48 @@ func pollVoidSafely(f *Future<void>, cx *Context, panickedOut *bool) Poll<void> 
     return res;
 }
 
+func startUpgradeSafely(dst *Future<void>, onUpgrade func(*UpgradedConn) Future<void>, u *UpgradedConn, panickedOut *bool) {
+    *panickedOut = true;
+    defer func() {
+        if (*panickedOut) _ = recover();
+    }();
+    *dst = onUpgrade(u);
+    *panickedOut = false;
+}
+
+struct safeUpgradeFuture {
+    onUpgrade func(*UpgradedConn) Future<void>;
+    conn *UpgradedConn;
+    started bool;
+    fut Future<void>;
+    logFn Optional<func(string)>;
+}
+
+func (f *safeUpgradeFuture) poll(cx *Context) Poll<void> {
+    panicked := false;
+    if (!f.started) {
+        f.started = true;
+        startUpgradeSafely(&f.fut, f.onUpgrade, f.conn, &panicked);
+        if (panicked) {
+            if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
+            return Poll<void>.ready;
+        }
+    }
+    res := pollVoidSafely(&f.fut, cx, &panicked);
+    if (panicked) {
+        runtime.RunWakerCleanups(cx.Waker());
+        if (f.logFn.hasValue()) f.logFn.unwrap()("http: upgrade handler panicked");
+        return Poll<void>.ready;
+    }
+    return res;
+}
+
+async func runSafeUpgradeTask(onUpgrade func(*UpgradedConn) Future<void>, u *UpgradedConn, logFn Optional<func(string)>) bool {
+    suf := safeUpgradeFuture{onUpgrade: onUpgrade, conn: u, logFn: logFn};
+    suf.await();
+    return true;
+}
+
 struct safeStreamFuture {
     producer func(*BodyWriter) Future<void>;
     writer *BodyWriter;
@@ -528,6 +571,20 @@ func (b *connBuf) consume(n int) {
     }
 }
 
+func (b *connBuf) takeBytes(maxBytes int) []i8 {
+    n := b.avail();
+    if (n <= 0) return []i8{};
+    if (maxBytes > 0 && maxBytes < n) n = maxBytes;
+    out := []i8{};
+    if (!b.useDyn) {
+        out = b.raw[b.head:b.head + n];
+    } else {
+        out = b.data[b.head:b.head + n];
+    }
+    b.consume(n);
+    return out;
+}
+
 func (b *connBuf) sliceString(relStart int, relEnd int) string {
     if (relStart >= relEnd) return "";
     if (!b.useDyn) {
@@ -640,6 +697,288 @@ func prepareResponseWirePtr(res *Response, method string, keepAlive bool, stream
     ka := keepAlive && !headerHasTokenPtr(&res.Header, "Connection", "close");
     wire, bodyIncluded := serializeResponseWire(res, method, ka, streamMode, inlineBodyLimit);
     return wire, ka, bodyIncluded;
+}
+
+upgradedOpCleanupTag: const int = (7 << 60) | (5 << 56);
+upgradedOpCleanupMask: const int = (1 << 56) - 1;
+upgradedOpMu: runtime.FastMutex;
+nextUpgradedOpId: int = 1;
+upgradedPendingOps: map[int]*UpgradedConn;
+upgradedPendingOpsInit: bool = false;
+
+func registerPendingUpgradedOp(c *UpgradedConn) int {
+    upgradedOpMu.Lock();
+    if (!upgradedPendingOpsInit) {
+        upgradedPendingOps = map[int]*UpgradedConn{};
+        upgradedPendingOpsInit = true;
+    }
+    id := nextUpgradedOpId;
+    nextUpgradedOpId++;
+    key := upgradedOpCleanupTag | (id & upgradedOpCleanupMask);
+    upgradedPendingOps[key] = c;
+    upgradedOpMu.Unlock();
+    return key;
+}
+
+func cancelUpgradedOp(key int) {
+    upgradedOpMu.Lock();
+    if (!upgradedPendingOpsInit) {
+        upgradedOpMu.Unlock();
+        return;
+    }
+    c, ok := upgradedPendingOps[key];
+    if (ok) delete(upgradedPendingOps, key);
+    upgradedOpMu.Unlock();
+    if (ok && c != zero(*UpgradedConn)) {
+        c.abortFromCancel();
+    }
+}
+
+struct upgradedGuardedReadFuture {
+    fut Future<Result<[]i8>>;
+    c *UpgradedConn;
+    cancelKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *upgradedGuardedReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
+    polledOk := false;
+    defer func() {
+        if (!polledOk && f.cancelKey == 0) {
+            f.c.abortFromCancel();
+        }
+    }();
+    res := f.fut.poll(cx);
+    polledOk = true;
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            f.hasWaker = false;
+        }
+        stillOwned := true;
+        if (f.cancelKey != 0) {
+            upgradedOpMu.Lock();
+            _, ok := upgradedPendingOps[f.cancelKey];
+            if (ok) delete(upgradedPendingOps, f.cancelKey);
+            upgradedOpMu.Unlock();
+            f.cancelKey = 0;
+            stillOwned = ok;
+        }
+        if (stillOwned) f.c.finishOp();
+        else return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: connection closed"));
+        return res;
+    }
+    // Lazily register waker cleanup only when the read actually suspends.
+    wk := cx.Waker();
+    if ((wk.data -> int) != 0) {
+        if (f.cancelKey == 0) {
+            f.cancelKey = registerPendingUpgradedOp(f.c);
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelUpgradedOp(key); });
+        } else if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+            if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            upgradedOpMu.Lock();
+            _, alive := upgradedPendingOps[f.cancelKey];
+            upgradedOpMu.Unlock();
+            if (!alive) {
+                f.hasWaker = false;
+                f.cancelKey = 0;
+                return Poll<Result<[]i8>>.ready(Result<[]i8>.error("http: connection closed"));
+            }
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelUpgradedOp(key); });
+        }
+    }
+    return res;
+}
+
+struct upgradedGuardedWriteFuture {
+    fut Future<Result<int>>;
+    c *UpgradedConn;
+    cancelKey int;
+    hasWaker bool;
+    wk Waker;
+}
+
+func (f *upgradedGuardedWriteFuture) poll(cx *Context) Poll<Result<int>> {
+    polledOk := false;
+    defer func() {
+        if (!polledOk && f.cancelKey == 0) {
+            f.c.abortFromCancel();
+        }
+    }();
+    res := f.fut.poll(cx);
+    polledOk = true;
+    if (res.isReady()) {
+        if (f.hasWaker) {
+            runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            f.hasWaker = false;
+        }
+        stillOwned := true;
+        if (f.cancelKey != 0) {
+            upgradedOpMu.Lock();
+            _, ok := upgradedPendingOps[f.cancelKey];
+            if (ok) delete(upgradedPendingOps, f.cancelKey);
+            upgradedOpMu.Unlock();
+            f.cancelKey = 0;
+            stillOwned = ok;
+        }
+        if (stillOwned) f.c.finishOp();
+        else return Poll<Result<int>>.ready(Result<int>.error("http: connection closed"));
+        return res;
+    }
+    // Lazily register waker cleanup only when the write actually suspends.
+    wk := cx.Waker();
+    if ((wk.data -> int) != 0) {
+        if (f.cancelKey == 0) {
+            f.cancelKey = registerPendingUpgradedOp(f.c);
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelUpgradedOp(key); });
+        } else if (!f.hasWaker || (f.wk.data -> int) != (wk.data -> int)) {
+            if (f.hasWaker) runtime.UnregisterWakerCleanup(f.wk, f.cancelKey);
+            upgradedOpMu.Lock();
+            _, alive := upgradedPendingOps[f.cancelKey];
+            upgradedOpMu.Unlock();
+            if (!alive) {
+                f.hasWaker = false;
+                f.cancelKey = 0;
+                return Poll<Result<int>>.ready(Result<int>.error("http: connection closed"));
+            }
+            f.wk = wk;
+            f.hasWaker = true;
+            key := f.cancelKey;
+            runtime.RegisterWakerCleanup(wk, key, func() { cancelUpgradedOp(key); });
+        }
+    }
+    return res;
+}
+
+async func upgradedConnReadGuarded(c *UpgradedConn, maxBytes int, timeoutNs int) Result<[]i8> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<[]i8>.error("http: connection closed");
+    gf := upgradedGuardedReadFuture{
+        fut: c.readFn(maxBytes, timeoutNs),
+        c: c,
+        cancelKey: 0
+    };
+    return gf.await();
+}
+
+async func upgradedConnWriteGuarded(c *UpgradedConn, data []i8, timeoutNs int) Result<int> {
+    if (c == zero(*UpgradedConn) || !c.admitOp()) return Result<int>.error("http: connection closed");
+    if (len(data) == 0) {
+        c.finishOp();
+        return Result<int>.value(0);
+    }
+    gf := upgradedGuardedWriteFuture{
+        fut: c.writeFn(data, timeoutNs),
+        c: c,
+        cancelKey: 0
+    };
+    return gf.await();
+}
+
+async func upgradedReadFromConn(u *UpgradedConn, c *asyncConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
+    u.mu.lock();
+    buffered := buf.avail() > 0 ? buf.takeBytes(maxBytes) : []i8{};
+    u.mu.unlock();
+    if (len(buffered) > 0) {
+        return Result<[]i8>.value(buffered);
+    }
+    return connRead(c, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state, false).await();
+}
+
+async func upgradedReadFromTLS(u *UpgradedConn, t *tlsConn, buf *connBuf, maxBytes int, timeoutNs int, state *serverState) Result<[]i8> {
+    u.mu.lock();
+    buffered := buf.avail() > 0 ? buf.takeBytes(maxBytes) : []i8{};
+    u.mu.unlock();
+    if (len(buffered) > 0) {
+        return Result<[]i8>.value(buffered);
+    }
+    return tlsUpgradedReadWithState(t, maxBytes > 0 ? maxBytes : 16384, timeoutNs, state).await();
+}
+
+async func upgradedWriteToTLS(t *tlsConn, data []i8, timeoutNs int, state *serverState) Result<int> {
+    return tlsUpgradedWriteWithState(t, data, timeoutNs, state).await();
+}
+
+async func upgradedWriteToConn(c *asyncConn, data []i8, timeoutNs int, state *serverState) Result<int> {
+    w := connWriteAll(c, data, timeoutNs, state).await();
+    if (w.hasError()) return Result<int>.error(w.error());
+    return Result<int>.value(len(data));
+}
+
+async func serveUpgradedResponse(c *asyncConn, buf *connBuf, cfg *connConfig, state *serverState, req *Request, resPtr *Response) {
+    if (resPtr.StatusCode == 0) resPtr.StatusCode = StatusSwitchingProtocols;
+    onUpgrade := resPtr.upgrade.unwrap();
+    headBytes, _, _ := prepareResponseWirePtr(resPtr, req.Method, false, 3, -1);
+    wHead := connWriteAll(c, headBytes, cfg.writeTimeout, state).await();
+    if (wHead.hasError()) {
+        freeRequestChildren(req);
+        return;
+    }
+
+    connPtr := c;
+    bufPtr := buf;
+    stPtr := state;
+    tcpCopy := c.tcp;
+    u := new(UpgradedConn);
+    u.remoteAddr = req.RemoteAddr;
+    u.tls = req.TLS;
+    if (c.tls != zero(*tlsConn)) {
+        // Transfer TLS ownership to UpgradedConn with refcounted teardown so
+        // concurrent Read/Write/Close cannot use-after-free *tlsConn.
+        tlsPtr := c.tls;
+        c.tls = zero(*tlsConn);
+        uPtr := u;
+        u.readFn = func(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
+            return upgradedReadFromTLS(uPtr, tlsPtr, bufPtr, maxBytes, timeoutNs, stPtr);
+        };
+        u.writeFn = func(data []i8, timeoutNs int) Future<Result<int>> {
+            return upgradedWriteToTLS(tlsPtr, data, timeoutNs, stPtr);
+        };
+        u.closeFn = func() Future<void> {
+            return tlsUpgradedClose(tlsPtr);
+        };
+        u.shutdownFn = func() {
+            tcpCopy.Shutdown();
+        };
+        u.hasShutdown = true;
+    } else {
+        uPtr := u;
+        u.readFn = func(maxBytes int, timeoutNs int) Future<Result<[]i8>> {
+            return upgradedReadFromConn(uPtr, connPtr, bufPtr, maxBytes, timeoutNs, stPtr);
+        };
+        u.writeFn = func(data []i8, timeoutNs int) Future<Result<int>> {
+            return upgradedWriteToConn(connPtr, data, timeoutNs, stPtr);
+        };
+        u.closeFn = func() Future<void> {
+            return connClose(connPtr);
+        };
+        u.shutdownFn = func() {
+            tcpCopy.Shutdown();
+        };
+        u.hasShutdown = true;
+        u.rawTcp = tcpCopy;
+        u.hasRawTcp = true;
+        u.drainBufFn = func() []i8 {
+            return bufPtr.takeBytes(0);
+        };
+    }
+
+    // Run the upgrade callback in an isolated child task so any operations
+    // admitted by the callback (e.g., pending Read inside JoinAll when a
+    // sibling panics) run their waker cleanups before u.Close() drains activeOps.
+    _ = runtime.Spawn<bool>(runSafeUpgradeTask(onUpgrade, u, cfg.errorLog)).await();
+    u.Close().await();
+    u.Free();
+    freeRequestChildren(req);
 }
 
 async func serveStreamingResponse(c *asyncConn, cfg *connConfig, state *serverState, req *Request, resPtr *Response, keepAlive bool) bool {
@@ -1091,6 +1430,11 @@ async func handleConnection(connId int, stream net.TcpStream, connCancel *Cancel
         _ = shf.await();
 
         if (state.isClosedOrShuttingDownById(connId)) keepAlive = false;
+
+        if (resPtr.upgrade.hasValue()) {
+            serveUpgradedResponse(conn, buf, cfg, state, req, resPtr).await();
+            break;
+        }
 
         if (resPtr.stream.hasValue()) {
             keep := serveStreamingResponse(conn, cfg, state, req, resPtr, keepAlive).await();
