@@ -309,6 +309,20 @@ func (c *Conn) destroy() {
 
 // ---- Low-level Buffered Frame Reader ----
 
+// wsIoBudgetFuture enforces cooperative per-poll I/O budgeting on direct-TCP
+// non-blocking TryReadInto / TryWriteBuf fast paths (zero heap allocation).
+struct wsIoBudgetFuture {}
+
+func (f *wsIoBudgetFuture) poll(cx *Context) Poll<void> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<void>.pending;
+    }
+    cx.ioCalls++;
+    return Poll<void>.ready;
+}
+
 func (c *Conn) bufferedLen() int {
     return c.readEnd - c.readOff;
 }
@@ -365,6 +379,8 @@ async func connEnsureBytes(c *Conn, need int) Result<bool> {
                 c.readOff = 0;
                 c.readEnd = rem;
             }
+            bf := wsIoBudgetFuture{};
+            bf.await();
             dstPtr := ((c.readBuf.data -> uint) + (c.readEnd -> uint)) -> (buffer<i8>);
             space := len(c.readBuf) - c.readEnd;
             n, wb, errMsg := c.directTcp.TryReadInto(dstPtr, space);
@@ -570,6 +586,8 @@ async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payloa
         maskKey = kRes.unwrap();
     }
     if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
         if (!masked) {
             remLen, errMsg := tryWriteUnmaskedDirect(c, fin, rsv1, opcode, payload);
             if (errMsg != "") {
@@ -767,6 +785,10 @@ async func connReadMessageAsync(c *Conn) Result<Message> {
 
         // Wait for header + payload before advancing c.readOff so outer
         // cancellation during payload reading leaves the cursor at the header.
+        if (hdr.payloadLen < 0 || hdr.payloadLen > 9223372036854775807 - hdr.headerLen) {
+            connFailProtocol(c, CloseMessageTooBig, ErrMessageTooBig).await();
+            return Result<Message>.error(ErrMessageTooBig);
+        }
         if (hdr.payloadLen > 0) {
             ens := connEnsureBytes(c, hdr.headerLen + hdr.payloadLen).await();
             if (ens.hasError()) {

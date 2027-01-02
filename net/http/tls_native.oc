@@ -1674,6 +1674,47 @@ async func tlsReadAsync(c *tlsConn, maxBytes int, timeoutNs int, state *serverSt
     }
 }
 
+struct tlsWriteOnceResult {
+    rc i32;
+    err i32;
+    closed bool;
+}
+
+struct tlsWriteOnceBudgetFuture {
+    c *tlsConn;
+    ptr buffer<const i8>;
+    n int;
+}
+
+func (f *tlsWriteOnceBudgetFuture) poll(cx *Context) Poll<tlsWriteOnceResult> {
+    limit := runtime.IoBudget();
+    if (limit > 0 && cx.ioCalls >= limit) {
+        cx.Waker().wake();
+        return Poll<tlsWriteOnceResult>.pending;
+    }
+    f.c.sslMu.Lock();
+    if (f.c.closing) {
+        f.c.sslMu.Unlock();
+        return Poll<tlsWriteOnceResult>.ready(tlsWriteOnceResult{0, 0, true});
+    }
+    rc, err := sslWriteOnce(f.c.ssl, f.ptr, f.n);
+    f.c.sslMu.Unlock();
+    cx.ioCalls++;
+    return Poll<tlsWriteOnceResult>.ready(tlsWriteOnceResult{rc, err, false});
+}
+
+func tlsAbortWriteConn(c *tlsConn) {
+    c.sslMu.Lock();
+    c.writeCorrupt = true;
+    c.closing = true;
+    stStream := c.stream;
+    wbioWake := c.wbioWaiters;
+    c.wbioWaiters = []Waker{};
+    c.sslMu.Unlock();
+    stStream.Shutdown();
+    for (i := 0; i < len(wbioWake); i++) wbioWake[i].wake();
+}
+
 async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverState) Result<bool> {
     if (len(data) == 0) return Result<bool>.value(true);
     deadline := timeoutNs > 0 ? deadlineFor(timeoutNs) : 0;
@@ -1686,27 +1727,35 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
             if (rem < 0) return Result<bool>.error("http: timeout exceeded");
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
-            c.sslMu.Lock();
-            if (c.closing) {
-                c.sslMu.Unlock();
-                return Result<bool>.error("http: connection closed");
-            }
-            rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
-            c.sslMu.Unlock();
+            wf := tlsWriteOnceBudgetFuture{c: c, ptr: ((data.data -> uint) + (sent -> uint)) -> (buffer<const i8>), n: chunk};
+            wr := wf.await();
+            if (wr.closed) return Result<bool>.error("http: connection closed");
+            rc := wr.rc;
+            err := wr.err;
             if (rc > 0) {
                 sent += rc -> int;
                 continue;
             }
             if (err == sslErrorWantWrite) {
                 w := tlsWaitIO(c.stream, true, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
+                if (w.hasError()) {
+                    // Abandoning a pending SSL_write leaves OpenSSL expecting
+                    // the same record on retry; invalidate the connection so a
+                    // subsequent Write cannot silently send stale bytes.
+                    tlsAbortWriteConn(c);
+                    return Result<bool>.error(w.error());
+                }
                 continue;
             }
             if (err == sslErrorWantRead) {
                 w := tlsWaitIO(c.stream, false, deadline).await();
-                if (w.hasError()) return Result<bool>.error(w.error());
+                if (w.hasError()) {
+                    tlsAbortWriteConn(c);
+                    return Result<bool>.error(w.error());
+                }
                 continue;
             }
+            tlsAbortWriteConn(c);
             return Result<bool>.error("http: TLS write failed");
         }
         if (remainingTimeoutNs(deadline) < 0) return Result<bool>.error("http: timeout exceeded");
@@ -1718,15 +1767,16 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
         }
         chunk := total - sent;
         if (chunk > 16384) chunk = 16384;
-        c.sslMu.Lock();
-        if (c.closing) {
-            c.sslMu.Unlock();
-            return Result<bool>.error("http: connection closed");
-        }
-        rc, err := sslWriteOnce(c.ssl, (&data[sent]) -> (buffer<const i8>), chunk);
-        c.sslMu.Unlock();
+        wf := tlsWriteOnceBudgetFuture{c: c, ptr: ((data.data -> uint) + (sent -> uint)) -> (buffer<const i8>), n: chunk};
+        wr := wf.await();
+        if (wr.closed) return Result<bool>.error("http: connection closed");
+        rc := wr.rc;
+        err := wr.err;
         flushedRes := tlsFlushWbioSerialized(c, deadline).await();
-        if (flushedRes.hasError()) return Result<bool>.error(flushedRes.error());
+        if (flushedRes.hasError()) {
+            tlsAbortWriteConn(c);
+            return Result<bool>.error(flushedRes.error());
+        }
         flushedN := flushedRes.unwrap();
         if (rc > 0) {
             sent += rc -> int;

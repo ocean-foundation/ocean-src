@@ -639,14 +639,47 @@ func (f *h2QueueReadFuture) poll(cx *Context) Poll<Result<[]i8>> {
 async func h2ControlDrainLoop(ws *h2WriteState) bool {
     for (;;) {
         ws.mu.Lock();
-        if (ws.closed || len(ws.ctrlQueue) == 0) {
+        if (ws.closed) {
             ws.ctrlRunning = false;
             ws.ctrlQueue = [][]i8{};
+            ws.pendingConnWin = 0;
+            ws.pendingStreamWins = make(map[int]int);
             ws.mu.Unlock();
             break;
         }
-        frame := ws.ctrlQueue[0];
-        ws.ctrlQueue = ws.ctrlQueue[1:];
+        frame := []i8{};
+        hasFrame := false;
+        if (ws.pendingConnWin > 0 || len(ws.pendingStreamWins) > 0) {
+            // Coalesce all accumulated WINDOW_UPDATE credits into one batch so
+            // frequent small reads never exhaust h2MaxControlQueue.
+            if (ws.pendingConnWin > 0) {
+                inc := ws.pendingConnWin;
+                if (inc > h2MaxWindowSize) inc = h2MaxWindowSize;
+                ws.pendingConnWin -= inc;
+                frame += encodeH2WindowUpdate(0, inc);
+            }
+            nextStreamWins := make(map[int]int);
+            for (sid, swInc := range ws.pendingStreamWins) {
+                if (swInc > 0) {
+                    inc := swInc;
+                    if (inc > h2MaxWindowSize) inc = h2MaxWindowSize;
+                    if (swInc - inc > 0) nextStreamWins[sid] = swInc - inc;
+                    frame += encodeH2WindowUpdate(sid, inc);
+                }
+            }
+            ws.pendingStreamWins = nextStreamWins;
+            hasFrame = len(frame) > 0;
+        }
+        if (!hasFrame) {
+            if (len(ws.ctrlQueue) == 0) {
+                ws.ctrlRunning = false;
+                ws.ctrlQueue = [][]i8{};
+                ws.mu.Unlock();
+                break;
+            }
+            frame = ws.ctrlQueue[0];
+            ws.ctrlQueue = ws.ctrlQueue[1:];
+        }
         ws.mu.Unlock();
         res := h2SendRaw(ws, frame).await();
         if (res.hasError()) {
@@ -656,6 +689,32 @@ async func h2ControlDrainLoop(ws *h2WriteState) bool {
     }
     h2ReleaseWriteState(ws).await();
     return true;
+}
+
+// h2EnqueueWindowCredit coalesces connection and/or stream WINDOW_UPDATE credit
+// without consuming a ctrlQueue slot, preventing false queue-overflow shutdowns
+// when a reader consumes many small messages while outbound DATA holds wlock.
+func h2EnqueueWindowCredit(ws *h2WriteState, streamId int, connInc int, streamInc int) {
+    if (ws == zero(*h2WriteState) || (connInc <= 0 && streamInc <= 0)) return;
+    ws.mu.Lock();
+    if (ws.closed || ws.refCount <= 0) {
+        ws.mu.Unlock();
+        return;
+    }
+    if (connInc > 0) ws.pendingConnWin += connInc;
+    if (streamId > 0 && streamInc > 0) {
+        prev, ok := ws.pendingStreamWins[streamId];
+        ws.pendingStreamWins[streamId] = ok ? (prev + streamInc) : streamInc;
+    }
+    needStart := !ws.ctrlRunning;
+    if (needStart) {
+        ws.ctrlRunning = true;
+        ws.refCount++;
+    }
+    ws.mu.Unlock();
+    if (needStart) {
+        runtime.SpawnDetached<bool>(h2ControlDrainLoop(ws));
+    }
 }
 
 // h2EnqueueControlFrame queues a control frame on the connection's bounded
@@ -775,11 +834,11 @@ async func h2ReadQueueAsync(ws *h2WriteState, streamId int, q *h2StreamQueue, ma
         nRead := len(res.unwrap());
         if (nRead > 0 && ws != zero(*h2WriteState)) {
             // Replenish connection + stream flow-control windows only as bytes
-            // are actually consumed by the reader (true backpressure, no OOM).
+            // are actually consumed by the reader (true backpressure, no OOM),
+            // coalescing credits so many small reads cannot overflow ctrlQueue.
             ws.creditConnRecvWin(nRead);
             q.creditRecvWin(nRead);
-            wu := encodeH2WindowUpdate(0, nRead) + encodeH2WindowUpdate(streamId, nRead);
-            h2SpawnControlFrame(ws, wu);
+            h2EnqueueWindowCredit(ws, streamId, nRead, nRead);
         }
     }
     q.release();
@@ -937,6 +996,9 @@ struct h2WriteState {
     winWaiters []Waker;
     ctrlQueue [][]i8;
     ctrlRunning bool;
+    pendingConnWin int;
+    pendingStreamWins map[int]int;
+    activeHandlers int;
 }
 
 func newH2WriteState(tr wsTransport, ownedUp *http.UpgradedConn, initialRefs int) *h2WriteState {
@@ -952,6 +1014,7 @@ func newH2WriteState(tr wsTransport, ownedUp *http.UpgradedConn, initialRefs int
     ws.streams = make(map[int]*h2StreamQueue);
     ws.winWaiters = []Waker{};
     ws.ctrlQueue = [][]i8{};
+    ws.pendingStreamWins = make(map[int]int);
     return ws;
 }
 
@@ -2101,12 +2164,14 @@ async func h2ServerRunStream(
     wsState.mu.Lock();
     qMap, ok := wsState.streams[sid];
     if (ok) delete(wsState.streams, sid);
+    if (wsState.activeHandlers > 0) wsState.activeHandlers--;
+    delete(wsState.pendingStreamWins, sid);
     wsState.mu.Unlock();
     wsState.removeStreamWin(sid);
     unread := q.drainUnreadBytes();
     if (unread > 0) {
         wsState.creditConnRecvWin(unread);
-        h2SpawnControlFrame(wsState, encodeH2WindowUpdate(0, unread));
+        h2EnqueueWindowCredit(wsState, 0, unread, 0);
     }
     if (ok) qMap.release();
     q.release();
@@ -2296,7 +2361,7 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
                 continue;
             }
             wsState.mu.Lock();
-            tooManyStreams := len(wsState.streams) >= h2MaxConcurrentStreams;
+            tooManyStreams := len(wsState.streams) >= h2MaxConcurrentStreams || wsState.activeHandlers >= h2MaxConcurrentStreams;
             wsState.mu.Unlock();
             if (tooManyStreams) {
                 h2SpawnControlFrame(wsState, encodeH2RstStream(sid, 7)); // REFUSED_STREAM
@@ -2427,6 +2492,7 @@ async func acceptHTTP2TransportAsync(tr wsTransport, ownedUp *http.UpgradedConn,
             wsState.mu.Lock();
             wsState.streams[sid] = q;
             wsState.streamSendWins[sid] = wsState.initialStreamWin;
+            wsState.activeHandlers++;
             wsState.mu.Unlock();
 
             qPtr := q;
