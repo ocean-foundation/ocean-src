@@ -586,8 +586,6 @@ async func connWriteFrameGuarded(c *Conn, fin bool, rsv1 bool, opcode u8, payloa
         maskKey = kRes.unwrap();
     }
     if (c.hasDirectTcp) {
-        bf := wsIoBudgetFuture{};
-        bf.await();
         if (!masked) {
             remLen, errMsg := tryWriteUnmaskedDirect(c, fin, rsv1, opcode, payload);
             if (errMsg != "") {
@@ -639,6 +637,10 @@ async func connSendCloseOnce(c *Conn, code int, reason string) Result<bool> {
     if (payloadRes.hasError()) {
         return Result<bool>.error(payloadRes.error());
     }
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
+    }
     c.writeLock.acquire().await();
 
     c.stateMu.Lock();
@@ -663,6 +665,10 @@ async func connFailProtocol(c *Conn, closeCode int, errMsg string) {
 
 async func connWriteDataAsync(c *Conn, opcode u8, payload []i8) Result<bool> {
     if (c == zero(*Conn) || c.IsClosed()) return Result<bool>.error(ErrClosed);
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
+    }
     c.writeLock.acquire().await();
 
     c.stateMu.Lock();
@@ -686,6 +692,10 @@ async func connWriteControlAsync(c *Conn, opcode u8, payload []i8) Result<bool> 
     if (c == zero(*Conn) || c.IsClosed()) return Result<bool>.error(ErrClosed);
     if (len(payload) > MaxControlPayloadBytes) {
         return Result<bool>.error("ws: control frame payload exceeds 125 bytes");
+    }
+    if (c.hasDirectTcp) {
+        bf := wsIoBudgetFuture{};
+        bf.await();
     }
     c.writeLock.acquire().await();
 

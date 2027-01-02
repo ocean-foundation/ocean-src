@@ -648,7 +648,6 @@ async func h2ControlDrainLoop(ws *h2WriteState) bool {
             break;
         }
         frame := []i8{};
-        hasFrame := false;
         if (ws.pendingConnWin > 0 || len(ws.pendingStreamWins) > 0) {
             // Coalesce all accumulated WINDOW_UPDATE credits into one batch so
             // frequent small reads never exhaust h2MaxControlQueue.
@@ -668,17 +667,18 @@ async func h2ControlDrainLoop(ws *h2WriteState) bool {
                 }
             }
             ws.pendingStreamWins = nextStreamWins;
-            hasFrame = len(frame) > 0;
         }
-        if (!hasFrame) {
-            if (len(ws.ctrlQueue) == 0) {
-                ws.ctrlRunning = false;
-                ws.ctrlQueue = [][]i8{};
-                ws.mu.Unlock();
-                break;
-            }
-            frame = ws.ctrlQueue[0];
+        // Drain one queued control frame alongside any coalesced window credits
+        // so continuous reads cannot starve PING ACK / SETTINGS ACK / RST_STREAM.
+        if (len(ws.ctrlQueue) > 0) {
+            frame += ws.ctrlQueue[0];
             ws.ctrlQueue = ws.ctrlQueue[1:];
+        }
+        if (len(frame) == 0) {
+            ws.ctrlRunning = false;
+            ws.ctrlQueue = [][]i8{};
+            ws.mu.Unlock();
+            break;
         }
         ws.mu.Unlock();
         res := h2SendRaw(ws, frame).await();

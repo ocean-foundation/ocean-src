@@ -1693,7 +1693,7 @@ func (f *tlsWriteOnceBudgetFuture) poll(cx *Context) Poll<tlsWriteOnceResult> {
         return Poll<tlsWriteOnceResult>.pending;
     }
     f.c.sslMu.Lock();
-    if (f.c.closing) {
+    if (f.c.closing || f.c.writeCorrupt) {
         f.c.sslMu.Unlock();
         return Poll<tlsWriteOnceResult>.ready(tlsWriteOnceResult{0, 0, true});
     }
@@ -1721,10 +1721,17 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
     sent := 0;
     total := len(data);
     if (c.directFd) {
+        writePending := false;
         for (sent < total) {
-            if (state != zero(*serverState) && state.isClosed()) return Result<bool>.error(ErrServerClosed);
+            if (state != zero(*serverState) && state.isClosed()) {
+                if (writePending) tlsAbortWriteConn(c);
+                return Result<bool>.error(ErrServerClosed);
+            }
             rem := remainingTimeoutNs(deadline);
-            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+            if (rem < 0) {
+                if (writePending) tlsAbortWriteConn(c);
+                return Result<bool>.error("http: timeout exceeded");
+            }
             chunk := total - sent;
             if (chunk > 16384) chunk = 16384;
             wf := tlsWriteOnceBudgetFuture{c: c, ptr: ((data.data -> uint) + (sent -> uint)) -> (buffer<const i8>), n: chunk};
@@ -1733,10 +1740,12 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
             rc := wr.rc;
             err := wr.err;
             if (rc > 0) {
+                writePending = false;
                 sent += rc -> int;
                 continue;
             }
             if (err == sslErrorWantWrite) {
+                writePending = true;
                 w := tlsWaitIO(c.stream, true, deadline).await();
                 if (w.hasError()) {
                     // Abandoning a pending SSL_write leaves OpenSSL expecting
@@ -1748,6 +1757,7 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
                 continue;
             }
             if (err == sslErrorWantRead) {
+                writePending = true;
                 w := tlsWaitIO(c.stream, false, deadline).await();
                 if (w.hasError()) {
                     tlsAbortWriteConn(c);
@@ -1761,8 +1771,10 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
         if (remainingTimeoutNs(deadline) < 0) return Result<bool>.error("http: timeout exceeded");
         return Result<bool>.value(true);
     }
+    writePending := false;
     for (sent < total) {
         if (state != zero(*serverState) && state.isClosed()) {
+            if (writePending) tlsAbortWriteConn(c);
             return Result<bool>.error(ErrServerClosed);
         }
         chunk := total - sent;
@@ -1779,32 +1791,37 @@ async func tlsWriteAllAsync(c *tlsConn, data []i8, timeoutNs int, state *serverS
         }
         flushedN := flushedRes.unwrap();
         if (rc > 0) {
+            writePending = false;
             sent += rc -> int;
             continue;
         }
         if (err == sslErrorWantRead) {
+            writePending = true;
             rem := remainingTimeoutNs(deadline);
-            if (rem < 0) return Result<bool>.error("http: timeout exceeded");
+            if (rem < 0) { tlsAbortWriteConn(c); return Result<bool>.error("http: timeout exceeded"); }
             rawRes := tcpReadWithTimeout(c.stream, 16384, rem).await();
-            if (rawRes.hasError()) return Result<bool>.error(rawRes.error());
+            if (rawRes.hasError()) { tlsAbortWriteConn(c); return Result<bool>.error(rawRes.error()); }
             raw := rawRes.unwrap();
-            if (len(raw) == 0) return Result<bool>.error("http: TLS write EOF");
+            if (len(raw) == 0) { tlsAbortWriteConn(c); return Result<bool>.error("http: TLS write EOF"); }
             c.sslMu.Lock();
             wOff := 0;
             for (wOff < len(raw)) {
                 nw := sslProcs.bioWrite(c.rbio, (&raw[wOff]) -> (buffer<const i8>), (len(raw) - wOff) -> i32) -> int;
-                if (nw <= 0) { c.sslMu.Unlock(); return Result<bool>.error("http: TLS BIO_write failed"); }
+                if (nw <= 0) { c.sslMu.Unlock(); tlsAbortWriteConn(c); return Result<bool>.error("http: TLS BIO_write failed"); }
                 wOff += nw;
             }
             c.sslMu.Unlock();
             continue;
         }
         if (err == sslErrorWantWrite) {
+            writePending = true;
             if (flushedN == 0) {
+                tlsAbortWriteConn(c);
                 return Result<bool>.error("http: TLS write stalled");
             }
             continue;
         }
+        tlsAbortWriteConn(c);
         return Result<bool>.error("http: TLS write failed");
     }
     return Result<bool>.value(true);
